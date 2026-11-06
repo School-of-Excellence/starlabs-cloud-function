@@ -17,9 +17,9 @@ const {
 } = require("../envelope");
 
 /**
- * Statuses that make a product "the active product", in priority order. PROVISIONAL: same definition
- * the CF projection uses for participant metadata.activeproduct (participantmetadata.js:576). The
- * operator settles the final list from summary.statusBreakdown on real data — change it only here.
+ * Statuses that make a product "the active product", in priority order. Operator decision
+ * (2026-11-06): ongoing, then initiated — the same definition the CF projection uses for
+ * participant metadata.activeproduct (participantmetadata.js:576). Change it only here.
  */
 const ACTIVE_STATUSES = Object.freeze(["ongoing", "initiated"]);
 const ORDER = { ongoing: 0, initiated: 1, not_started: 2, completed: 3 };

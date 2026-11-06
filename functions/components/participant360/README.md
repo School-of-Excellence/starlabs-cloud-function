@@ -27,7 +27,7 @@ tool result that breaks this shape.
 |---|---|---|
 | purchase | — | participant metadata, participantjourneyproduct (`participantproducts[]` → enrollments), participantsproduct, journey/products/package |
 | finance | — | Watson: Participants (`pp_*` = EMI plan), ParticipantPurchases, ParticipantPayments, Payment Schedule — joined by **email** |
-| activeProduct | — | participantsproduct (raw status + every statusdate; `summary.statusBreakdown` counts each status value; active = `ACTIVE_STATUSES`, provisional `ongoing` then `initiated`), participantdeliverysequence, deliverables |
+| activeProduct | — | participantsproduct (raw status + every statusdate; `summary.statusBreakdown` counts each status value; active = `ACTIVE_STATUSES`: `ongoing` then `initiated`, operator decision 2026-11-06), participantdeliverysequence, deliverables |
 | forms | `status` | `firestore-forms`/formsByClient, quizbyclients |
 | appointment | `status` | appointments (bookedby as string or ref), appointmenttype, openviduroom |
 | queue | — | queue_token, queue stage log, queue activity log, live assignment (status/stage/pairing only), cohorts queue planner |
