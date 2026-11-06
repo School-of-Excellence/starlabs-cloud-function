@@ -192,13 +192,26 @@ describe("recommendation / content edge cases", () => {
 });
 
 describe("mode / roles edge cases", () => {
-  test("mode: productmode as strings, no pmd -> falls back to profile.participantmode, widget forms", () => {
-    const d = locked(T("mode").project({ pmd: { productmode: ["m1", { mode: "m2" }, {}] }, profile: { participantmode: "m1" }, widgets: [{ id: "w", mode: "m1", locked: true }, { id: "off", enabled: false }] }, { now: NOW }));
-    expect(d.items.map((i) => [i.mode, i.isPrimary])).toEqual([["m1", true], ["m2", false]]);
-    expect(d.items[0].widgets.map((w) => w.status)).toEqual(["locked", "hidden"]);
+  test("mode: no product carries a mode -> falls back to pmd.productmode names (no product, no config), then profile.participantmode", () => {
+    const d = locked(T("mode").project({ pmd: { productmode: ["m1", { mode: "m2" }, {}, "m1"] }, profile: { participantmode: "m1" }, psps: [{ id: "p", productref: ref("products/p"), status: null }], configs: [{ id: "c", productref: ref("products/p"), mode: "m1", widgets: [{ widgetid: "eiflix" }] }] }, { now: NOW }));
+    expect(d.items.map((i) => [i.mode, i.isPrimary, i.productref, i.config.status])).toEqual([["m1", true, null, "no_product"], ["m2", false, null, "no_product"]]);
+    expect(d.summary.modeSource).toBe("participant metadata.productmode");
+    expect(d.summary.headline).toMatch(/per-product mode unavailable/);
     const e = locked(T("mode").project({ profile: { participantmode: "solo" } }, { now: NOW }));
     expect(e.items).toHaveLength(1);
     expect(e.summary.participantmode).toBe("solo");
+    const none = locked(T("mode").project({}, { now: NOW }));
+    expect(none.items).toHaveLength(0);
+    expect(none.summary).toMatchObject({ modeSource: null, headline: "No mode on record for this profile." });
+  });
+  test("mode: malformed widgets and reference strings are read defensively", () => {
+    const P = ref("products/p");
+    const d = locked(T("mode").project({ psps: [{ id: "pp", productref: P, mode: "m" }], configs: [{ id: "c", productref: P, mode: "m", widgets: [{ widgetid: "generalcontent", reference: ["episodes/e1", null] }, {}, { widgetid: "form", reference: "notarray" }] }] }, { now: NOW }));
+    const ws = d.items[0].widgets;
+    expect(ws[0]).toMatchObject({ references: ["episodes/e1"], hasContent: true });
+    expect(ws[1]).toMatchObject({ widgetid: null, name: null, isContentWidget: false, hasContent: null });
+    expect(ws[2]).toMatchObject({ references: [], hasContent: false });
+    expect(d.items[0].config.status).toBe("configured");
   });
   test("mode: exceptions mark projection unhealthy", () => {
     const d = locked(T("mode").project({ pmd: { participantmode: "m", failed: true }, exceptions: [{ id: "x", err: "boom" }] }, { now: NOW }));

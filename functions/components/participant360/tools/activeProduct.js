@@ -4,7 +4,11 @@
  * Reads: participant metadata (activeproduct/consumedproducts/unconsumedproducts ids) ·
  * participantsproduct · participantdeliverysequence (doc id == profileid, products[]) · deliverables
  * (by participantproductid) · products (names).
- * Product status (CF): not_started | ready | ongoing | completed.
+ * Product status as the Cloud Functions write it on participantsproduct: null (not started) ->
+ * "initiated" (activated; participantproduct.js:19) -> "ongoing" (first deliverable started;
+ * participantproduct.js:560) -> "completed" (last deliverable done; participantproduct.js:598).
+ * "ready" is a DELIVERABLE status, never a product status. Every raw value found is listed in
+ * summary.statusBreakdown and items[].rawStatus, so unknown values show up instead of being dropped.
  */
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
@@ -12,7 +16,21 @@ const {
   toIso, refId, refPath, normalizeStatus, tally, tallyText, plural,
 } = require("../envelope");
 
-const ORDER = { ongoing: 0, ready: 1, not_started: 2, completed: 3 };
+/**
+ * Statuses that make a product "the active product", in priority order. PROVISIONAL: same definition
+ * the CF projection uses for participant metadata.activeproduct (participantmetadata.js:576). The
+ * operator settles the final list from summary.statusBreakdown on real data — change it only here.
+ */
+const ACTIVE_STATUSES = Object.freeze(["ongoing", "initiated"]);
+const ORDER = { ongoing: 0, initiated: 1, not_started: 2, completed: 3 };
+
+/** statusdate is a {status: Timestamp} map on most docs -> every key as ISO; a bare Timestamp -> null here. */
+function projectStatusDates(v) {
+  if (v == null || typeof v !== "object" || typeof v.toDate === "function" || v instanceof Date || typeof v.seconds === "number") return null;
+  const out = {};
+  for (const [k, t] of Object.entries(v)) out[k] = toIso(t);
+  return out;
+}
 
 function nextActionFor(p) {
   if (p.status === "completed") return null;
@@ -51,7 +69,7 @@ function projectProduct(psp, names, seqDoc, deliverables, pmd) {
   return {
     participantproductid: psp.id, productref: refPath(psp.productref), productname: nameDoc ? nameDoc.product || nameDoc.name || nameDoc.title || null : null,
     deliverymode: psp.deliverymode ?? null, deliverytype: psp.deliverytype ?? null, sequenceorder: psp.sequenceorder ?? null,
-    status, statusdate: typeof psp.statusdate?.toDate === "function" ? toIso(psp.statusdate) : (psp.statusdate && typeof psp.statusdate === "object" ? toIso(psp.statusdate[psp.status]) : toIso(psp.statusdate)),
+    status, rawStatus: psp.status ?? null, statusdates: projectStatusDates(psp.statusdate), statusdate: typeof psp.statusdate?.toDate === "function" ? toIso(psp.statusdate) : (psp.statusdate && typeof psp.statusdate === "object" ? toIso(psp.statusdate[psp.status]) : toIso(psp.statusdate)),
     isCurrent: false,
     isUnconsumed: Array.isArray(pmd?.unconsumedproducts) ? pmd.unconsumedproducts.includes(refId(psp.productref)) || pmd.unconsumedproducts.includes(psp.id) : false,
     delivery: {
@@ -69,9 +87,11 @@ function project(raw, opts = {}) {
   const pmd = stripHidden(raw.pmd);
   let products = (raw.psps || []).map((p) => projectProduct(p, raw.names || new Map(), raw.sequence, raw.deliverables || [], pmd));
   products.sort((a, b) => (a.sequenceorder ?? 99) - (b.sequenceorder ?? 99));
-  const current = products.find((p) => p.status === "ongoing") || products.find((p) => p.status === "ready") || products.find((p) => p.status === "not_started") || null;
+  let current = null;
+  for (const st of ACTIVE_STATUSES) { current = products.find((p) => p.status === st) || null; if (current) break; }
   if (current) current.isCurrent = true;
   const total = products.length;
+  const statusBreakdown = tally(products.map((p) => ({ s: p.rawStatus == null ? "null" : String(p.rawStatus) })), "s");
   const items = [...products].sort((a, b) => (a.isCurrent ? -1 : b.isCurrent ? 1 : (ORDER[a.status] ?? 9) - (ORDER[b.status] ?? 9) || (a.sequenceorder ?? 99) - (b.sequenceorder ?? 99))).slice(0, limit);
   const t = tally(products, "status");
   const dls = products.flatMap((p) => p.deliverables);
@@ -80,15 +100,16 @@ function project(raw, opts = {}) {
     now,
     summary: {
       headline: total
-        ? (current ? `Current product ${current.productname || current.participantproductid} (${current.deliverymode || "?"}, ${current.status}${current.delivery.totalSteps ? `, step ${current.delivery.currentStep}/${current.delivery.totalSteps}` : ""}) — ${nextAction}` : "All products completed") + ` · ${plural(total, "product")}: ${tallyText(t)}`
+        ? (current ? `Active product ${current.productname || current.participantproductid} (${current.deliverymode || "?"}, ${current.status}${current.delivery.totalSteps ? `, step ${current.delivery.currentStep}/${current.delivery.totalSteps}` : ""}) — ${nextAction}` : (t.completed === total ? "All products completed" : `No active product (none with status ${ACTIVE_STATUSES.join(" | ")})`)) + ` · ${plural(total, "product")} by status: ${tallyText(statusBreakdown)}`
         : "No product enrollment on record for this profile.",
+      statusBreakdown, activeStatuses: [...ACTIVE_STATUSES],
       currentParticipantproductid: current?.participantproductid ?? null, currentProductName: current?.productname ?? null,
       currentDeliverymode: current?.deliverymode ?? null, currentStatus: current?.status ?? null,
       currentStep: current?.delivery.currentStep ?? null, totalSteps: current?.delivery.totalSteps ?? null,
       nextAction, lastStatusChange: products.map((p) => p.statusdate).filter(Boolean).sort().pop() ?? null,
     },
     counts: {
-      total, completed: t.completed || 0, ongoing: t.ongoing || 0, ready: t.ready || 0, not_started: t.not_started || 0, cancelled: t.cancelled || 0,
+      total, completed: t.completed || 0, ongoing: t.ongoing || 0, initiated: t.initiated || 0, ready: t.ready || 0, not_started: t.not_started || 0, cancelled: t.cancelled || 0,
       unconsumed: products.filter((p) => p.isUnconsumed).length,
       deliverables: dls.length, deliverablesCompleted: dls.filter((d) => d.status === "completed").length,
     },
@@ -110,9 +131,9 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "activeProduct",
-  description: "The product the participant is on right now and every other enrollment: delivery mode, status (not_started | ready | ongoing | completed), step position in the delivery sequence, deliverables, and the next action. NOT for journey/subscription (use purchase).",
+  description: "The product the participant is on right now (status ongoing, else initiated) and every other enrollment: delivery mode, raw status with every status date, a count of each status value found, step position in the delivery sequence, deliverables, and the next action. NOT for journey/subscription (use purchase).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.PSP.name, C.DELIVERY_SEQUENCE.name, C.DELIVERABLES.name, C.PRODUCTS.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project,
+  load, project, ACTIVE_STATUSES,
 });

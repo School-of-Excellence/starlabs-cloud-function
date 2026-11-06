@@ -104,6 +104,42 @@ describe("activeProduct.project", () => {
     expect(d.items.find((p) => p.participantproductid === "pp_a3")).toMatchObject({ status: "not_started", isUnconsumed: true });
     expect(d.summary).toMatchObject({ currentProductName: "Triple ATC", nextAction: "in queue", currentStep: 2, totalSteps: 4 });
     expect(d.counts).toMatchObject({ total: 3, completed: 1, ongoing: 1, not_started: 1, unconsumed: 1, deliverables: 2, deliverablesCompleted: 1 });
+    expect(d.summary).toMatchObject({ statusBreakdown: { completed: 1, ongoing: 1, null: 1 }, activeStatuses: ["ongoing", "initiated"] });
+  });
+  test("initiated (activated, delivery not started) is the active product; every raw status and status date listed", () => {
+    const d = expectLocked(T("activeProduct").project({
+      psps: [
+        { id: "pp_k", productref: ref("products/kick"), status: "completed", sequenceorder: 1, statusdate: { initiated: ts("2026-02-01T00:00:00Z"), ongoing: ts("2026-02-03T00:00:00Z"), completed: ts("2026-03-01T00:00:00Z") } },
+        { id: "pp_w", productref: ref("products/wish"), status: "initiated", sequenceorder: 2, deliverymode: "appointment", statusdate: { initiated: ts("2026-08-11T05:00:00Z") } },
+        { id: "pp_x", productref: ref("products/x"), status: "Shifted", sequenceorder: 3 },
+        { id: "pp_n", productref: ref("products/n"), status: null, sequenceorder: 4 },
+      ],
+      names: new Map([["products/wish", { product: "WiSH" }]]),
+    }, { now: NOW }));
+    expect(d.summary).toMatchObject({ currentParticipantproductid: "pp_w", currentProductName: "WiSH", currentStatus: "initiated", nextAction: "book appointment",
+      statusBreakdown: { completed: 1, initiated: 1, Shifted: 1, null: 1 } });
+    expect(d.summary.headline).toMatch(/^Active product WiSH .* by status: /);
+    expect(d.items[0]).toMatchObject({ participantproductid: "pp_w", isCurrent: true, rawStatus: "initiated", statusdates: { initiated: "2026-08-11T05:00:00.000Z" }, statusdate: "2026-08-11T05:00:00.000Z" });
+    expect(d.items.find((p) => p.participantproductid === "pp_k").statusdates).toEqual({ initiated: "2026-02-01T00:00:00.000Z", ongoing: "2026-02-03T00:00:00.000Z", completed: "2026-03-01T00:00:00.000Z" });
+    expect(d.items.find((p) => p.participantproductid === "pp_x")).toMatchObject({ rawStatus: "Shifted", status: "shifted", isCurrent: false });
+    expect(d.items.find((p) => p.participantproductid === "pp_n")).toMatchObject({ rawStatus: null, status: "not_started", statusdates: null });
+    expect(d.counts).toMatchObject({ total: 4, initiated: 1, completed: 1 });
+  });
+  test("ongoing beats initiated; only not-started / completed products -> no active product (no fallback)", () => {
+    const both = T("activeProduct").project({ psps: [
+      { id: "a", productref: ref("products/a"), status: "initiated", sequenceorder: 1 },
+      { id: "b", productref: ref("products/b"), status: "ongoing", sequenceorder: 2 },
+    ] }, { now: NOW }).data;
+    expect(both.summary.currentParticipantproductid).toBe("b");
+    const none = expectLocked(T("activeProduct").project({ psps: [
+      { id: "c", productref: ref("products/c"), status: "completed", sequenceorder: 1 },
+      { id: "d", productref: ref("products/d"), status: null, sequenceorder: 2 },
+    ] }, { now: NOW }));
+    expect(none.summary).toMatchObject({ currentParticipantproductid: null, currentStatus: null, nextAction: null });
+    expect(none.summary.headline).toMatch(/^No active product \(none with status ongoing \| initiated\)/);
+    expect(none.items.every((p) => p.isCurrent === false)).toBe(true);
+    const done = T("activeProduct").project({ psps: [{ id: "e", productref: ref("products/e"), status: "completed" }] }, { now: NOW }).data;
+    expect(done.summary.headline).toMatch(/^All products completed/);
   });
 });
 
@@ -261,20 +297,57 @@ describe("content.project", () => {
 });
 
 describe("mode.project", () => {
+  const WISH = ref("products/wish"), ATC = ref("products/up_triple_atc"), EIFLIX = ref("products/eiflix"), KICK = ref("products/up_kickoff");
   const raw = {
-    pmd: { participantmode: "up_mode_2", productmode: [{ productref: ref("products/up_triple_atc"), mode: "up_mode_2" }, { productref: ref("products/eiflix"), mode: "content_active" }], updatedAt: ts("2026-09-15T21:11:04Z"), atcsummary: "NO" },
-    profile: { participantmode: "up_mode_2" },
-    modes: new Map([["up_mode_2", { label: "In Sessions" }]]),
-    widgets: [{ id: "w_next", name: "Next Session", modes: ["up_mode_2"] }, { id: "w_book", name: "Book", modes: ["up_mode_1"] }, { id: "w_all", name: "Always" }, { id: "w_off", name: "Off", active: false }],
+    // pmd.productmode is names only (what participantmode.js:218 writes) — must NOT drive the items
+    pmd: { participantmode: "Preparation Mode", productmode: ["Preparation Mode", "Priority Mode"], updatedAt: ts("2026-09-15T21:11:04Z"), atcsummary: "NO" },
+    profile: { participantmode: "Preparation Mode" },
+    modes: new Map([["Preparation Mode", { label: "Preparing", sequence: 3 }]]),
+    psps: [
+      { id: "pp_w", productref: WISH, status: "initiated", mode: "Preparation Mode", previousmode: "Early Preparation Mode", nextmode: "Priority Mode", sequenceorder: 2 },
+      { id: "pp_a", productref: ATC, status: "ongoing", mode: "Priority Mode", nextmode: "Integration Mode", sequenceorder: 1 },
+      { id: "pp_e", productref: EIFLIX, status: null, mode: "Journey Planning Mode", sequenceorder: 3 },
+      { id: "pp_k", productref: KICK, status: "completed", mode: "Integration Mode", sequenceorder: 4 },
+      { id: "pp_none", productref: ref("products/nomode"), status: null }, // no mode -> not an item
+    ],
+    names: new Map([["products/wish", { product: "WiSH" }], ["products/up_triple_atc", { name: "Triple ATC" }]]),
+    configs: [
+      { id: "pmc_w", productref: WISH, mode: "Preparation Mode", modetips: ["Watch daily"], lastupdate: ts("2026-08-01T00:00:00Z"),
+        widgets: [{ widgetid: "eiflix", title: "EiFlix Playlist", reference: [ref("recommended mix playlist/r1"), ref("recommended mix playlist/r2")], mandatory: true, dos: ["a"], donts: [] }, { widgetid: "dodont", title: "Dos & Don'ts" }] },
+      { id: "pmc_w_other_mode", productref: WISH, mode: "Priority Mode", widgets: [{ widgetid: "form", reference: [] }] }, // other mode — must not match
+      { id: "pmc_a", productref: ATC, mode: "Priority Mode", widgets: [{ widgetid: "solarvoice", title: "Solar Voice Playlist", reference: [] }] },
+      { id: "pmc_e", productref: EIFLIX, mode: "Journey Planning Mode", widgets: [] },
+    ],
     exceptions: [],
   };
-  test("widgets per mode with reason", () => {
+  test("one item per product mode, read from participantsproduct, ordered by sequence", () => {
     const d = expectLocked(T("mode").project(raw, { now: NOW }));
-    expect(d.items[0]).toMatchObject({ mode: "up_mode_2", modeLabel: "In Sessions", isPrimary: true, counts: { widgets: 4, visible: 2, hidden: 2, locked: 0 } });
-    expect(d.items[0].widgets.find((w) => w.widgetid === "w_book")).toMatchObject({ status: "hidden", reason: expect.stringMatching(/not in widget modes/) });
-    expect(d.summary).toMatchObject({ participantmode: "up_mode_2", participantmodeLabel: "In Sessions", projectionHealthy: true, lastRebuilt: "2026-09-15T21:11:04.000Z" });
-    expect(d.counts).toMatchObject({ total: 2, widgets: 8, widgetsVisible: 3, widgetsHidden: 5 });
+    expect(d.summary).toMatchObject({ participantmode: "Preparation Mode", participantmodeLabel: "Preparing", modeSource: "participantsproduct", projectionHealthy: true, lastRebuilt: "2026-09-15T21:11:04.000Z" });
+    expect(d.items.map((i) => [i.participantproductid, i.mode, i.config.status])).toEqual([
+      ["pp_a", "Priority Mode", "content_missing"], ["pp_w", "Preparation Mode", "configured"], ["pp_e", "Journey Planning Mode", "no_widgets"], ["pp_k", "Integration Mode", "no_config"],
+    ]);
+    expect(d.counts).toMatchObject({ total: 4, returned: 4, configured: 1, contentMissing: 1, noWidgets: 1, noConfig: 1, widgets: 3 });
     expect(JSON.stringify(d)).not.toMatch(/atcsummary/);
+  });
+  test("WiSH: mode, previous/next mode and the product mode config widgets for THAT mode", () => {
+    const w = expectLocked(T("mode").project(raw, { now: NOW })).items.find((i) => i.participantproductid === "pp_w");
+    expect(w).toMatchObject({ productref: "products/wish", productname: "WiSH", productStatus: "initiated", mode: "Preparation Mode", modeLabel: "Preparing", modeSequence: 3,
+      previousmode: "Early Preparation Mode", nextmode: "Priority Mode", isPrimary: true,
+      config: { source: "product mode config", configid: "pmc_w", status: "configured", modetips: ["Watch daily"], lastupdate: "2026-08-01T00:00:00.000Z" },
+      counts: { widgets: 2, mandatory: 1, contentWidgets: 1, withContent: 1 } });
+    expect(w.widgets[0]).toMatchObject({ widgetid: "eiflix", name: "EiFlix Playlist", mandatory: true, isContentWidget: true, referenceCount: 2, hasContent: true, references: ["recommended mix playlist/r1", "recommended mix playlist/r2"], dos: 1, donts: 0 });
+    expect(w.widgets[1]).toMatchObject({ widgetid: "dodont", isContentWidget: false, hasContent: null, referenceCount: 0 });
+  });
+  test("configFor matches product AND mode; configStatus covers every branch", () => {
+    const m = T("mode");
+    expect(m.configFor(raw.configs, WISH, "Priority Mode").id).toBe("pmc_w_other_mode");
+    expect(m.configFor(raw.configs, WISH, "Integration Mode")).toBeNull();
+    expect(m.configFor(raw.configs, null, "Preparation Mode")).toBeNull();
+    expect(m.configStatus(null, [])).toBe("no_config");
+    expect(m.configStatus({}, [])).toBe("no_widgets");
+    expect(m.configStatus({}, [{ isContentWidget: true, hasContent: false }])).toBe("content_missing");
+    expect(m.configStatus({}, [{ isContentWidget: false, hasContent: null }])).toBe("configured");
+    expect(m.sources).not.toContain("eiflixhomewidgets");
   });
 });
 

@@ -27,7 +27,7 @@ tool result that breaks this shape.
 |---|---|---|
 | purchase | — | participant metadata, participantjourneyproduct (`participantproducts[]` → enrollments), participantsproduct, journey/products/package |
 | finance | — | Watson: Participants (`pp_*` = EMI plan), ParticipantPurchases, ParticipantPayments, Payment Schedule — joined by **email** |
-| activeProduct | — | participantsproduct, participantdeliverysequence, deliverables |
+| activeProduct | — | participantsproduct (raw status + every statusdate; `summary.statusBreakdown` counts each status value; active = `ACTIVE_STATUSES`, provisional `ongoing` then `initiated`), participantdeliverysequence, deliverables |
 | forms | `status` | `firestore-forms`/formsByClient, quizbyclients |
 | appointment | `status` | appointments (bookedby as string or ref), appointmenttype, openviduroom |
 | queue | — | queue_token, queue stage log, queue activity log, live assignment (status/stage/pairing only), cohorts queue planner |
@@ -35,7 +35,7 @@ tool result that breaks this shape.
 | communication | `channel` | wati logs (by phone), email logs (by email), notificationrecord (profileid[]), notifications/{uid}/logs, FCM_token |
 | recommendation | — | recommended mix playlist, content analytics (progress), episodes, procedure_recommend |
 | content | `type` | content analytics, episodes, participant workshop |
-| mode | — | participant metadata (productmode[]), modes, eiflixhomewidgets, participantmetadata exception |
+| mode | — | participantsproduct (per-product mode / previousmode / nextmode), product mode config (widgets + playlists per product + mode), participant metadata (participantmode; productmode[] names only as fallback), modes, participantmetadata exception |
 | roles | `includeDenied` | profile_data.role_ref → users_roles, eisroles, dashboard (route ACL) |
 | videoAsk | `kind` | arenavideoask, participantvideoask |
 | evolutionMapping | — | liveevolutionmapping, evolutionmappingvideo, accelerated evolution level, participant AEL, evolutionwishlistlog |

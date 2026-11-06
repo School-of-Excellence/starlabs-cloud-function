@@ -21,7 +21,7 @@ function goldenSeed() {
       participantjourneyproduct: { pjp1: { profileid: PID, journeyref: ref("journey/uP"), journeystatus: "ongoing", onboarded: true, subscriptionstart: ts("2026-03-02T00:00:00Z"), subscriptionend: ts("2027-03-01T23:59:59Z"), participantproducts: [{ participantproductid: "pp1", productref: ref("products/kick") }, { participantproductid: "pp2", productref: ref("products/tatc") }] } },
       participantsproduct: {
         pp1: { profileid: PID, productref: ref("products/kick"), packageref: ref("package/gold"), status: "completed", sequenceorder: 1, deliverymode: "appointment" },
-        pp2: { profileid: PID, productref: ref("products/tatc"), packageref: ref("package/gold"), status: "ongoing", sequenceorder: 2, deliverymode: "queue" },
+        pp2: { profileid: PID, productref: ref("products/tatc"), packageref: ref("package/gold"), status: "ongoing", sequenceorder: 2, deliverymode: "queue", mode: "up_mode_2", previousmode: "up_mode_1", nextmode: "Integration Mode" },
         ppOther: { profileid: "SOMEONE_ELSE", productref: ref("products/kick"), status: "ongoing" },
       },
       journey: { uP: { journey: "uP! Journey 2026" } }, products: { kick: { name: "Kick-off" }, tatc: { name: "Triple ATC" }, live: { name: "Live Event" }, eiflix: { name: "EiFlix" } }, package: { gold: { name: "uP! Gold" } },
@@ -57,6 +57,11 @@ function goldenSeed() {
       procedure_recommend: { pr1: { profileid: PID, procedureref: ref("procedures/proc1"), date: ts("2026-06-20T09:00:00Z") } }, procedures: { proc1: { name: "Reflect" } },
       "participant workshop": { pw1: { profileid: PID, name: "EI Masterclass", status: "enrolled", created: ts("2026-07-14T00:00:00Z") } },
       modes: { m1: { mode: "up_mode_2", label: "In Sessions" } }, eiflixhomewidgets: { w_next: { name: "Next Session", modes: ["up_mode_2"] }, w_book: { name: "Book", modes: ["up_mode_1"] } },
+      "product mode config": {
+        pmc1: { productref: ref("products/tatc"), mode: "up_mode_2", widgets: [{ widgetid: "eiflix", title: "EiFlix Playlist", reference: [ref("recommended mix playlist/rmp1")], mandatory: true }, { widgetid: "dodont", title: "Dos & Don'ts" }], modetips: ["tip"] },
+        pmc2: { productref: ref("products/tatc"), mode: "up_mode_1", widgets: [] },
+        pmcOther: { productref: ref("products/kick"), mode: "up_mode_2", widgets: [{ widgetid: "form" }] },
+      },
       "participantmetadata exception": {},
       dashboard: { big: { route: "big-dashboard", roles: ["big_participant"], label: "BIG" }, ops: { children: [{ route: "/dynamicqueuemanager", roles: ["operator"], label: "Queue" }] } },
       eisroles: {},
@@ -225,10 +230,13 @@ describe("tool.load() against the golden seed", () => {
     expect(d.items.map((i) => i.kind)).toEqual(["activity", "activity", "workshop"]);
   });
 
-  test("mode: modes config keyed by id and by mode field; widgets evaluated", async () => {
+  test("mode: per-product mode from participantsproduct, widgets from product mode config (product + mode), eiflixhomewidgets ignored", async () => {
     const d = okData(await tool("mode").load(PID, opts));
-    expect(d.summary).toMatchObject({ participantmode: "up_mode_2", participantmodeLabel: "In Sessions", projectionHealthy: true });
-    expect(d.items[0].widgets.map((w) => [w.widgetid, w.status])).toEqual([["w_next", "visible"], ["w_book", "hidden"]]);
+    expect(d.summary).toMatchObject({ participantmode: "up_mode_2", participantmodeLabel: "In Sessions", projectionHealthy: true, modeSource: "participantsproduct" });
+    expect(d.items).toHaveLength(1); // pp1 has no mode; ppOther belongs to someone else
+    expect(d.items[0]).toMatchObject({ participantproductid: "pp2", productname: "Triple ATC", mode: "up_mode_2", previousmode: "up_mode_1", nextmode: "Integration Mode", config: { configid: "pmc1", status: "configured", modetips: ["tip"] } });
+    expect(d.items[0].widgets.map((w) => [w.widgetid, w.hasContent])).toEqual([["eiflix", true], ["dodont", null]]);
+    expect(JSON.stringify(d)).not.toMatch(/w_next|Next Session/);
   });
   test("mode: neither pmd nor profile -> empty", async () => {
     expect((await tool("mode").load("NOBODY", opts)).data.summary.headline).toMatch(/No mode on record/);
