@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* global process, __filename */
 /**
- * probe-all.js — run ALL 16 participant360 tools for one real participant against the TEST Firebase
+ * probe-all.js — run ALL 17 participant360 tools for one real participant against the TEST Firebase
  * project (starlabs-test, the Firestore project behind starlabs-test-19.web.app) and write one JSON
  * report containing every tool's response.
  *
@@ -16,7 +16,7 @@
  *     --sa <path>        service-account JSON for the test project (default: $STARLABS_TEST_SA, then
  *                        $GOOGLE_APPLICATION_CREDENTIALS)
  *     --project <id>     expected project id (default: starlabs-test); must be allow-listed AND match the key
- *     --tools a,b,c      run only these tools, in this order (default: all 16, cheapest first)
+ *     --tools a,b,c      run only these tools, in this order (default: all 17, cheapest first)
  *     --limit <n>        items cap per tool (default 20)
  *     --since <ISO>      only items on/after this date (tools with time-ordered items)
  *     --out <file>       write the JSON report here (default: probe-output/participant360-<profileid>.json,
@@ -29,7 +29,7 @@
  *     npm run p360:probe:all -- IoHmVM93pSw9SQ4KBzUn --sa C:\keys\starlabs-test.json
  *
  * OUTPUT
- *   stdout = one summary line per tool + "n/16 tools ok". stderr = progress + audit lines.
+ *   stdout = one summary line per tool + "n/17 tools ok". stderr = progress + audit lines.
  *   The JSON report (--out) has: { ok, project, key, participant, generatedAt, tools[], results{tool: envelope} }.
  *
  * SAFETY

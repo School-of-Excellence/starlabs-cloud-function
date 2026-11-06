@@ -6,7 +6,7 @@
  * print the JSON the Cloud Function would return.
  *
  * READ-ONLY. Goes through the exact production path (resolve -> runTool -> load -> project -> assertShape).
- * No HTTP, no emulator, no writes. Never touches firestore-atc. To run all 16 tools use probe-all.js.
+ * No HTTP, no emulator, no writes. Never touches firestore-atc. To run all 17 tools use probe-all.js.
  *
  * USAGE  (run from  starlabs-cloud-function/functions):
  *
@@ -16,7 +16,7 @@
  *     --sa <path>        service-account JSON for the test project (default: $STARLABS_TEST_SA, then
  *                        $GOOGLE_APPLICATION_CREDENTIALS)
  *     --project <id>     expected project id (default: starlabs-test); must be allow-listed AND match the key
- *     --tool <name>      any of the 16 tools (default: purchase)
+ *     --tool <name>      any of the 17 tools (default: purchase)
  *     --limit <n>        items cap (default 20)
  *     --since <ISO>      only items on/after this date
  *     --out <file>       also write the JSON to a file (relative paths resolve under functions/probe-output/)

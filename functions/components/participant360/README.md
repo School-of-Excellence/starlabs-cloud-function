@@ -1,6 +1,6 @@
 # participant360 — read-only participant lookup tools
 
-16 tools that answer "what is going on with this participant" from the collections the Cloud
+17 tools that answer "what is going on with this participant" from the collections the Cloud
 Functions already maintain. One HTTP function for Angular / Postman / QA; the same handlers are
 exposed as a Messages-API tool registry for an AI support agent.
 
@@ -28,6 +28,7 @@ tool result that breaks this shape.
 | purchase | — | participant metadata, participantjourneyproduct (`participantproducts[]` → enrollments), participantsproduct, journey/products/package |
 | finance | — | Watson: Participants (`pp_*` = EMI plan), ParticipantPurchases, ParticipantPayments, Payment Schedule — joined by **email** |
 | activeProduct | — | participantsproduct (raw status + every statusdate; `summary.statusBreakdown` counts each status value; active = `ACTIVE_STATUSES`: `ongoing` then `initiated`, operator decision 2026-11-06), participantdeliverysequence, deliverables |
+| journeyPlanning | — | participantsproduct (`tentativestart` = plan month, in IST), participantplanning (monthly content + `lasteditedon` / `lasteditedby`), participantdeliverysequence, productToDeliverySequence (steps of not-yet-activated products), products / package / profile_data names |
 | forms | `status` | `firestore-forms`/formsByClient, quizbyclients |
 | appointment | `status` | appointments (bookedby as string or ref), appointmenttype, openviduroom |
 | queue | — | queue_token, queue stage log, queue activity log, live assignment (status/stage/pairing only), cohorts queue planner |
@@ -78,7 +79,7 @@ const { toolDefinitions, runTool, toToolResult } = require("./components/partici
 ## Probing the test database (read-only)
 
 ```
-node scripts/participant360/probe-all.js <profileid|email> --sa <starlabs-test key.json>          # all 16 tools -> probe-output/participant360-<pid>.json
+node scripts/participant360/probe-all.js <profileid|email> --sa <starlabs-test key.json>          # all 17 tools -> probe-output/participant360-<pid>.json
 node scripts/participant360/probe-purchase.js <profileid|email> --sa <key.json> --raw --out o.json  # one tool (default purchase) + raw docs
 npm run p360:probe:all -- <profileid> --sa <key.json>     ·     npm run p360:probe -- <profileid> --sa <key.json>
 ```

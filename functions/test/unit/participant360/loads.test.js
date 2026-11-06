@@ -63,6 +63,11 @@ function goldenSeed() {
         pmcOther: { productref: ref("products/kick"), mode: "up_mode_2", widgets: [{ widgetid: "form" }] },
       },
       "participantmetadata exception": {},
+      participantplanning: {
+        [`${PID}_08_2026`]: { profileid: PID, lasteditedon: ts("2026-08-24T06:00:00Z"), lasteditedby: "EIS1", solarvoice: [{ playlist: ref("solar voice playlist/sv1"), preferredday: "all", preferredtime: "07:00" }], eiflix: [], generalcontent: [], workshop: [] },
+        OTHER_08_2026: { profileid: "SOMEONE_ELSE", lasteditedon: ts("2026-09-01T00:00:00Z"), lasteditedby: "EIS1", eiflix: [{ playlist: ref("series/s9") }] },
+      },
+      "solar voice playlist": { sv1: { name: "Morning Walk" } },
       dashboard: { big: { route: "big-dashboard", roles: ["big_participant"], label: "BIG" }, ops: { children: [{ route: "/dynamicqueuemanager", roles: ["operator"], label: "Queue" }] } },
       eisroles: {},
       arenavideoask: { av1: { profileid: PID, videoaskid: "va1", title: "Day 3", eventref: ref("event collection/evBig"), submittedon: ts("2025-03-23T11:40:00Z") } },
@@ -237,6 +242,17 @@ describe("tool.load() against the golden seed", () => {
     expect(d.items[0]).toMatchObject({ participantproductid: "pp2", productname: "Triple ATC", mode: "up_mode_2", previousmode: "up_mode_1", nextmode: "Integration Mode", config: { configid: "pmc1", status: "configured", modetips: ["tip"] } });
     expect(d.items[0].widgets.map((w) => [w.widgetid, w.hasContent])).toEqual([["eiflix", true], ["dodont", null]]);
     expect(JSON.stringify(d)).not.toMatch(/w_next|Next Session/);
+  });
+  test("journeyPlanning: participantplanning by profileid, editor + playlist names via getAll, delivery from participantdeliverysequence", async () => {
+    const d = okData(await tool("journeyPlanning").load(PID, opts));
+    expect(d.items.map((m) => m.month)).toEqual(["2026-08"]); // the other participant's plan is ignored
+    expect(d.items[0]).toMatchObject({ planningid: `${PID}_08_2026`, lasteditedby: { profileid: "EIS1", name: "Ravi" } });
+    expect(d.items[0].content.solarvoice[0]).toMatchObject({ playlist: "solar voice playlist/sv1", name: "Morning Walk" });
+    expect(d.summary).toMatchObject({ planStatus: "expired", planLastEditedBy: { name: "Ravi" }, activeProduct: { participantproductid: "pp2", productname: "Triple ATC" },
+      lastCompletedProduct: { participantproductid: "pp1", productname: "Kick-off", completedAt: null }, unplannedProducts: 0 });
+  });
+  test("journeyPlanning: nobody -> empty envelope", async () => {
+    expect((await tool("journeyPlanning").load("NOBODY", opts)).data.summary.headline).toMatch(/No journey plan or products on record/);
   });
   test("mode: neither pmd nor profile -> empty", async () => {
     expect((await tool("mode").load("NOBODY", opts)).data.summary.headline).toMatch(/No mode on record/);

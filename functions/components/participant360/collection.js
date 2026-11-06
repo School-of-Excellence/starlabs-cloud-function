@@ -140,6 +140,7 @@ const C = Object.freeze({
   MODES: { db: "default", name: "modes" },
   HOME_WIDGETS: { db: "default", name: "eiflixhomewidgets" },
   PRODUCT_MODE_CONFIG: { db: "default", name: "product mode config" },
+  PARTICIPANT_PLANNING: { db: "default", name: "participantplanning" },
 
   // scheduling
   APPOINTMENTS: { db: "default", name: "appointments" },

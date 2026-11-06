@@ -64,7 +64,7 @@ describe("participant360 HTTP handler", () => {
     expect((await call(idx, fakeReq({ method: "DELETE", path: "/purchase/P1" }))).statusCode).toBe(405);
     const res = await call(idx, fakeReq({ path: "/" }));
     expect(res.statusCode).toBe(200);
-    expect(res.body.tools.map((t) => t.name)).toHaveLength(16);
+    expect(res.body.tools.map((t) => t.name)).toHaveLength(17);
     expect(res.body.tools.find((t) => t.name === "forms").filters).toEqual(["status"]);
   });
   test("401 / 403 come from the guard before any tool runs", async () => {

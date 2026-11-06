@@ -201,6 +201,91 @@ describe("appointment.project", () => {
   });
 });
 
+describe("journeyPlanning.project", () => {
+  const JP = () => T("journeyPlanning");
+  const raw = {
+    psps: [
+      { id: "pp_k", productref: ref("products/kick"), packageref: ref("package/gold"), status: "completed", sequenceorder: 1, tentativestart: ts("2026-05-31T18:30:00Z"), // = 1 Jun IST
+        statusdate: { initiated: ts("2026-06-02T05:00:00Z"), completed: ts("2026-06-12T05:00:00Z") } },
+      { id: "pp_sv", productref: ref("products/sv"), packageref: ref("package/gold"), status: "ongoing", sequenceorder: 2, tentativestart: ts("2026-08-14T00:00:00Z"),
+        statusdate: { initiated: ts("2026-08-20T05:00:00Z"), ongoing: ts("2026-08-21T05:00:00Z") } },
+      { id: "pp_w", productref: ref("products/wish"), status: null, sequenceorder: 3, tentativestart: ts("2026-10-04T00:00:00Z") },
+      { id: "pp_late", productref: ref("products/late"), status: null, sequenceorder: 4, tentativestart: ts("2026-09-01T00:00:00Z") },
+      { id: "pp_un", productref: ref("products/un"), status: null, sequenceorder: 5 },
+    ],
+    plans: [
+      { id: "P_08_2026", profileid: "P", lasteditedon: ts("2026-08-24T06:00:00Z"), lasteditedby: "EIS_7",
+        solarvoice: [{ playlist: ref("solar voice playlist/sv1"), preferredday: "all", preferredtime: "07:00", completedcontent: ["a", "b"], completedplaylist: [] }],
+        eiflix: [{ playlist: ref("series/s1"), preferredday: "Mon", preferredtime: "all" }], generalcontent: [], workshop: [ref("workshopconfiguration/w1")] },
+      { id: "P_07_2026", profileid: "P", lasteditedon: ts("2026-07-02T06:00:00Z"), lasteditedby: "EIS_8", eiflix: [{ playlist: ref("series/s1") }] },
+    ],
+    sequence: { products: [{ participantproductid: "pp_sv", delivery: [{ status: "completed", label: "Kick-off" }, { status: "ready", label: "Session 2" }, { status: null, label: "Session 3" }] }] },
+    templates: [{ product: ref("products/wish"), deliveryoptions: [{ deliverytype: "a", deliverysequence: [{ label: "A1" }] }, { deliverytype: "b", deliverysequence: [{ label: "B1" }, { label: "B2" }] }] }],
+    names: new Map([
+      ["products/kick", { name: "Kick-off" }], ["products/sv", { name: "Solar Voice" }], ["products/wish", { product: "WiSH" }], ["package/gold", { package: "uP! Gold" }],
+      ["profile_data/EIS_7", { name: "Shree Harini" }], ["solar voice playlist/sv1", { name: "Morning Walk" }], ["series/s1", { title: "Owning" }], ["workshopconfiguration/w1", { name: "EI Masterclass" }],
+    ]),
+  };
+  test("months from tentativestart (IST) and participantplanning, newest first; summary answers the Query 2 branches", () => {
+    const d = expectLocked(JP().project(raw, { now: NOW }));
+    expect(d.items.map((m) => [m.month, m.isPast, m.isCurrent, m.counts.products])).toEqual([
+      ["2026-10", false, false, 1], ["2026-09", false, true, 1], ["2026-08", true, false, 1], ["2026-07", true, false, 0], ["2026-06", true, false, 1],
+    ]);
+    expect(d.summary).toMatchObject({
+      planStatus: "current", planLastEditedOn: "2026-08-24T06:00:00.000Z", planLastEditedBy: { profileid: "EIS_7", name: "Shree Harini" },
+      firstPlannedMonth: "2026-06", lastPlannedMonth: "2026-10",
+      currentMonth: { month: "2026-09", products: ["products/late"] },
+      nextPlannedProduct: { participantproductid: "pp_w", productname: "WiSH", status: null, tentativestart: "2026-10-04T00:00:00.000Z" },
+      lastCompletedProduct: { participantproductid: "pp_k", productname: "Kick-off", completedAt: "2026-06-12T05:00:00.000Z" },
+      activeProduct: { participantproductid: "pp_sv", productname: "Solar Voice", status: "ongoing" }, unplannedProducts: 1,
+    });
+    expect(d.summary.headline).toMatch(/^Plan last updated 2026-08-24 by Shree Harini · 2026-06 – 2026-10: /);
+    expect(d.summary.headline).toMatch(/last completed: Kick-off \(2026-06-12\) · next planned: WiSH \(2026-10-04\) · 1 product not planned$/);
+    expect(d.counts).toMatchObject({ total: 5, returned: 5, pastMonths: 3, currentAndFutureMonths: 2, plannedProducts: 4, productsCompleted: 1, productsActive: 1, productsNotStarted: 3, overdueProducts: 1, unplannedProducts: 1 });
+  });
+  test("month item: products with package, plan adherence, delivery; content with names and editor", () => {
+    const d = JP().project(raw, { now: NOW }).data;
+    const aug = d.items.find((m) => m.month === "2026-08");
+    expect(aug).toMatchObject({ planningid: "P_08_2026", lasteditedon: "2026-08-24T06:00:00.000Z", lasteditedby: { profileid: "EIS_7", name: "Shree Harini" },
+      counts: { products: 1, solarvoice: 1, eiflix: 1, generalcontent: 0, workshop: 1 } });
+    expect(aug.products[0]).toMatchObject({ participantproductid: "pp_sv", packagename: "uP! Gold", status: "ongoing", startedOnPlan: true, isOverdue: false,
+      statusdates: { initiated: "2026-08-20T05:00:00.000Z", ongoing: "2026-08-21T05:00:00.000Z" },
+      delivery: { source: "participantdeliverysequence", completedSteps: 1, totalSteps: 3, currentStep: "Session 2", currentStepStatus: "ready" } });
+    expect(aug.content.solarvoice[0]).toEqual({ playlist: "solar voice playlist/sv1", name: "Morning Walk", preferredday: "all", preferredtime: "07:00", completedcontent: 2, completedplaylist: 0 });
+    expect(aug.content.eiflix[0]).toMatchObject({ name: "Owning", completedcontent: 0 });
+    expect(aug.content.workshop).toEqual([{ ref: "workshopconfiguration/w1", name: "EI Masterclass" }]);
+    expect(d.items.find((m) => m.month === "2026-07").lasteditedby).toEqual({ profileid: "EIS_8", name: null });
+    const oct = d.items.find((m) => m.month === "2026-10");
+    expect(oct.content).toBeNull();
+    expect(oct.products[0].delivery).toEqual({ source: "productToDeliverySequence", completedSteps: 0, totalSteps: 2, currentStep: "B1", currentStepStatus: null }); // no deliverytype -> last option
+    expect(d.items.find((m) => m.month === "2026-09").products[0]).toMatchObject({ isOverdue: true, startedOnPlan: null });
+    expect(d.items.find((m) => m.month === "2026-06").products[0].startedOnPlan).toBe(true); // 1 Jun IST plan, started 2 Jun
+  });
+  test("expired plan (only past months) and no plan at all", () => {
+    const exp = expectLocked(JP().project({ psps: [raw.psps[0]], plans: [raw.plans[1]], names: raw.names }, { now: NOW }));
+    expect(exp.summary.planStatus).toBe("expired");
+    expect(exp.summary.headline).toMatch(/no plan from 2026-09/);
+    const none = expectLocked(JP().project({ psps: [raw.psps[4]] }, { now: NOW }));
+    expect(none.summary).toMatchObject({ planStatus: "none", planLastEditedBy: null, firstPlannedMonth: null, unplannedProducts: 1 });
+    expect(none.summary.headline).toMatch(/^No journey plan on record · 1 product not planned$/);
+    expect(none.items).toEqual([]);
+  });
+  test("IST month buckets, planning month from doc id, matching deliverytype option, limit/since", () => {
+    const jp = JP();
+    expect(jp.monthKeyOf(new Date("2026-07-31T18:30:00Z"))).toBe("2026-08");
+    expect(jp.monthKeyOf(new Date("2026-07-31T18:29:00Z"))).toBe("2026-07");
+    expect(jp.monthKeyOf(null)).toBeNull();
+    expect(jp.planningMonthOf({ id: "PID_X_11_2026" })).toBe("2026-11");
+    expect(jp.planningMonthOf({ id: "odd", monthstartdate: ts("2026-12-01T00:00:00Z") })).toBe("2026-12");
+    expect(jp.deliveryOf({ id: "x", productref: ref("products/wish"), deliverytype: "a" }, null, raw.templates)).toMatchObject({ totalSteps: 1, currentStep: "A1" });
+    expect(jp.deliveryOf({ id: "x", productref: ref("products/none") }, null, [])).toEqual({ source: null, completedSteps: 0, totalSteps: null, currentStep: null, currentStepStatus: null });
+    const lim = expectLocked(jp.project(raw, { now: NOW, limit: 2 }));
+    expect(lim.items.map((m) => m.month)).toEqual(["2026-10", "2026-09"]);
+    expect(lim.counts.total).toBe(5);
+    expect(jp.project(raw, { now: NOW, since: "2026-08-15" }).data.items.map((m) => m.month)).toEqual(["2026-10", "2026-09"]);
+  });
+});
+
 describe("queue.project", () => {
   const raw = {
     tokens: [

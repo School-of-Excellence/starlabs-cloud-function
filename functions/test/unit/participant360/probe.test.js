@@ -128,12 +128,12 @@ describe("probe-lib: service account & project safety", () => {
 });
 
 describe("probe-lib: tool discovery & selection", () => {
-  test("listTools reads the real tools folder and finds all 16", () => {
+  test("listTools reads the real tools folder and finds all 17", () => {
     const tools = lib.listTools();
-    expect(tools).toHaveLength(16);
+    expect(tools).toHaveLength(17);
     expect(tools).toEqual([...tools].sort());
     expect(tools).toEqual(expect.arrayContaining(["purchase", "finance", "profileAuthentication"]));
-    expect(lib.ALL_ORDER).toHaveLength(16);
+    expect(lib.ALL_ORDER).toHaveLength(17);
     expect([...lib.ALL_ORDER].sort()).toEqual(tools);
   });
   test("listTools ignores non-js files (injected fs)", () => {
@@ -219,9 +219,9 @@ describe("probe-lib: runOne / runMany against the real registry with fake Firest
     expect(lib.exitCodeFor([results[1]])).toBe(0);
     expect(lib.exitCodeFor([])).toBe(1);
   });
-  test("runMany over ALL 16 tools: every tool answers for a participant with no data (headline, zero counts)", async () => {
+  test("runMany over ALL 17 tools: every tool answers for a participant with no data (headline, zero counts)", async () => {
     const results = await lib.runMany(p360, lib.ALL_ORDER, participant, { limit: 20, since: null });
-    expect(results).toHaveLength(16);
+    expect(results).toHaveLength(17);
     for (const r of results) {
       expect(r.ok).toBe(true);
       expect(typeof r.response.data.summary.headline).toBe("string");
@@ -229,7 +229,7 @@ describe("probe-lib: runOne / runMany against the real registry with fake Firest
     }
     expect(results.find((r) => r.tool === "finance").response.data.summary.headline).toMatch(/Watson service account not configured/);
     expect(lib.exitCodeFor(results)).toBe(0);
-    expect(lib.summaryTable(results)).toMatch(/16\/16 tools ok$/);
+    expect(lib.summaryTable(results)).toMatch(/17\/17 tools ok$/);
   });
   test("buildReport attaches raw when given", () => {
     const report = lib.buildReport({ project: "p", participant, key: "k", results: [], raw: { x: 1 } });

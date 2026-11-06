@@ -20,6 +20,7 @@ const TOOLS = Object.freeze([
   require("./tools/purchase"),
   require("./tools/finance"),
   require("./tools/activeProduct"),
+  require("./tools/journeyPlanning"),
   require("./tools/forms"),
   require("./tools/appointment"),
   require("./tools/queue"),
@@ -44,8 +45,8 @@ function toolDefinitions() {
 
 /**
  * Single-router tool definition: ONE Messages-API tool named "participant360" that takes { tool, participantid }
- * and dispatches to the 16 readers. Use this when the agent should see one tool instead of sixteen;
- * runRouterTool() executes it. (toolDefinitions() remains the 16-separate-tools form.)
+ * and dispatches to the 17 readers. Use this when the agent should see one tool instead of seventeen;
+ * runRouterTool() executes it. (toolDefinitions() remains the 17-separate-tools form.)
  */
 function routerToolDefinition() {
   const names = TOOLS.map((t) => t.name);
