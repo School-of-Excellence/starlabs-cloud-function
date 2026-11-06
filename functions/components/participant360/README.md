@@ -1,6 +1,6 @@
 # participant360 — read-only participant lookup tools
 
-17 tools that answer "what is going on with this participant" from the collections the Cloud
+18 tools that answer "what is going on with this participant" from the collections the Cloud
 Functions already maintain. One HTTP function for Angular / Postman / QA; the same handlers are
 exposed as a Messages-API tool registry for an AI support agent.
 
@@ -33,6 +33,7 @@ tool result that breaks this shape.
 | appointment | `status` | appointments (bookedby as string or ref), appointmenttype, openviduroom |
 | queue | — | queue_token, queue stage log, queue activity log, live assignment (status/stage/pairing only), cohorts queue planner |
 | events | `kind` | event participation request, event collection, e-ticket eligibility, biginvitation, arena participant, event zones |
+| calendar | `calendarKind` | upcoming entries, same for everyone (no eligibility yet): event collection (+ arena events parts, `addtocalendar != false`), workshopcampaigncalendar (`showinapp` and not `deleted`; type/location names from newusertags), queue generation. Not the appointment calendar (/mycalendar → appointment) |
 | communication | `channel` | wati logs (by phone), email logs (by email), notificationrecord (profileid[]), notifications/{uid}/logs, FCM_token |
 | recommendation | — | recommended mix playlist, content analytics (progress), episodes, procedure_recommend |
 | content | `type` | content analytics, episodes, participant workshop |
@@ -79,7 +80,7 @@ const { toolDefinitions, runTool, toToolResult } = require("./components/partici
 ## Probing the test database (read-only)
 
 ```
-node scripts/participant360/probe-all.js <profileid|email> --sa <starlabs-test key.json>          # all 17 tools -> probe-output/participant360-<pid>.json
+node scripts/participant360/probe-all.js <profileid|email> --sa <starlabs-test key.json>          # all 18 tools -> probe-output/participant360-<pid>.json
 node scripts/participant360/probe-purchase.js <profileid|email> --sa <key.json> --raw --out o.json  # one tool (default purchase) + raw docs
 npm run p360:probe:all -- <profileid> --sa <key.json>     ·     npm run p360:probe -- <profileid> --sa <key.json>
 ```

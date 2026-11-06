@@ -286,6 +286,64 @@ describe("journeyPlanning.project", () => {
   });
 });
 
+describe("calendar.project", () => {
+  const CAL = () => T("calendar");
+  const raw = {
+    events: [
+      { id: "ev1", name: "uP! Live Dec", event_id: "up!_live_chennai_3", venue: "Chennai", address: "Anna Nagar", start_date: ts("2026-12-12T03:30:00Z"), end_date: ts("2026-12-14T12:30:00Z"),
+        lastregistrationdate: ts("2026-12-01T00:00:00Z"), hosts: [ref("profile_data/EIS_1")], arenaeventidlist: ["ae1", "ae2", "aeDel", "aeMissing"], addtocalendar: true },
+      { id: "evHidden", name: "Hidden", start_date: ts("2026-10-01T00:00:00Z"), end_date: ts("2026-10-02T00:00:00Z"), addtocalendar: false },
+      { id: "evPast", name: "Past", start_date: ts("2026-08-01T00:00:00Z"), end_date: ts("2026-09-01T00:00:00Z") },
+      { id: "evRunning", name: "Readiness", venue: "Zoom", start_date: ts("2026-09-16T00:00:00Z"), end_date: ts("2026-09-18T00:00:00Z") },
+    ],
+    parts: new Map([
+      ["arena events/ae1", { id: "ae1", title: "Day 2", productref: ref("products/live"), startdate: ts("2026-12-13T03:30:00Z"), enddate: ts("2026-12-13T12:30:00Z"), heroevent: true }],
+      ["arena events/ae2", { id: "ae2", title: "Day 1", startdate: ts("2026-12-12T03:30:00Z") }],
+      ["arena events/aeDel", { id: "aeDel", title: "Removed", delete: true }],
+    ]),
+    workshops: [
+      { id: "w1", title: "EI Masterclass", type: "t1", location: "l1", note: "Bring a notebook", startdate: ts("2026-10-05T00:00:00Z"), enddate: ts("2026-10-05T00:00:00Z"), allday: true, showinapp: true, deleted: false },
+      { id: "wHidden", title: "Internal", startdate: ts("2026-10-06T00:00:00Z"), showinapp: false, deleted: false },
+      { id: "wDel", title: "Deleted", startdate: ts("2026-10-07T00:00:00Z"), showinapp: true, deleted: true },
+      { id: "wRaw", title: "Campaign", type: "Unmapped Type", startdate: ts("2026-11-01T00:00:00Z"), showinapp: true },
+    ],
+    queues: [{ id: "q1", queuename: "uP! Queue Nov", venue: "Mumbai", queuestartdate: ts("2026-11-20T00:00:00Z"), queueenddate: ts("2026-11-21T00:00:00Z"), lastregistrationdate: ts("2026-09-10T00:00:00Z"), eventid: "ev1" }],
+    names: new Map([["profile_data/EIS_1", { name: "Ravi" }], ["products/live", { name: "uP! Live" }], ["newusertags/t1", { name: "Workshop" }], ["newusertags/l1", { name: "Chennai Centre" }]]),
+  };
+  test("every calendar except appointments, upcoming only, earliest first; hidden / deleted / past entries dropped", () => {
+    const d = expectLocked(CAL().project(raw, { now: NOW }));
+    expect(d.items.map((i) => [i.kind, i.id])).toEqual([["event", "evRunning"], ["workshop", "w1"], ["workshop", "wRaw"], ["queue", "q1"], ["event", "ev1"]]);
+    expect(d.counts).toEqual({ total: 5, returned: 5, ongoing: 1, event: 2, workshop: 2, queue: 1 });
+    expect(d.summary).toMatchObject({ nextEntry: { kind: "workshop", id: "w1", name: "EI Masterclass", venue: "Chennai Centre", daysUntil: 18 }, window: { from: NOW.toISOString() }, eligibilityApplied: false });
+    expect(d.summary.headline).toBe("5 upcoming calendar entries (2 event, 2 workshop, 1 queue) · 1 running now · next: EI Masterclass on 2026-10-05 (Chennai Centre)");
+  });
+  test("item shapes: event parts + hosts + registration, workshop tag names, queue link to its event", () => {
+    const d = CAL().project(raw, { now: NOW }).data;
+    const ev = d.items.find((i) => i.id === "ev1");
+    expect(ev).toMatchObject({ source: "event collection", name: "uP! Live Dec", event_id: "up!_live_chennai_3", venue: "Chennai", address: "Anna Nagar", start: "2026-12-12T03:30:00.000Z", end: "2026-12-14T12:30:00.000Z",
+      isOngoing: false, registrationOpen: true, hosts: [{ profileid: "EIS_1", name: "Ravi" }] });
+    expect(ev.parts).toEqual([
+      { arenaeventid: "ae2", title: "Day 1", productref: null, productname: null, startdate: "2026-12-12T03:30:00.000Z", enddate: null, heroevent: false },
+      { arenaeventid: "ae1", title: "Day 2", productref: "products/live", productname: "uP! Live", startdate: "2026-12-13T03:30:00.000Z", enddate: "2026-12-13T12:30:00.000Z", heroevent: true },
+    ]);
+    expect(d.items.find((i) => i.id === "evRunning")).toMatchObject({ isOngoing: true, daysUntil: 0, registrationOpen: null });
+    expect(d.items.find((i) => i.id === "w1")).toMatchObject({ source: "workshopcampaigncalendar", type: "Workshop", location: "Chennai Centre", note: "Bring a notebook", allday: true });
+    expect(d.items.find((i) => i.id === "wRaw")).toMatchObject({ type: "Unmapped Type", location: null, end: "2026-11-01T00:00:00.000Z" });
+    expect(d.items.find((i) => i.id === "q1")).toMatchObject({ source: "queue generation", name: "uP! Queue Nov", venue: "Mumbai", registrationOpen: false, eventids: ["ev1"] });
+  });
+  test("calendarKind filter, since window, limit, empty", () => {
+    const c = CAL();
+    expect(c.project(raw, { now: NOW, calendarKind: "workshop" }).data.items.map((i) => i.id)).toEqual(["w1", "wRaw"]);
+    expect(c.project(raw, { now: NOW, since: "2026-11-01" }).data.items.map((i) => i.id)).toEqual(["wRaw", "q1", "ev1"]);
+    const lim = expectLocked(c.project(raw, { now: NOW, limit: 2 }));
+    expect(lim.items.map((i) => i.id)).toEqual(["evRunning", "w1"]);
+    expect(lim.counts.total).toBe(5);
+    expect(c.input_schema.properties.calendarKind.enum).toEqual(["event", "workshop", "queue"]);
+    const none = expectLocked(c.project({}, { now: NOW }));
+    expect(none.summary).toMatchObject({ headline: "No upcoming calendar entries.", nextEntry: null });
+  });
+});
+
 describe("queue.project", () => {
   const raw = {
     tokens: [

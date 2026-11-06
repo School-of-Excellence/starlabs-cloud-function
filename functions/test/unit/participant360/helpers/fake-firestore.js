@@ -6,7 +6,8 @@
  * module under test is required fresh (jest.resetModules) so collection.js caches start empty.
  *
  * Supported query surface (what the tools actually call):
- *   db.collection(name).where(f, "=="|"in"|"array-contains", v).orderBy(f, dir).limit(n).get()
+ *   db.collection(name).where(f, "=="|"in"|"array-contains"|">="|">"|"<="|"<", v).orderBy(f, dir).limit(n).get()
+ *   (range ops compare Timestamps / Dates by epoch ms; a missing field never matches a range)
  *   db.collection(name).doc(id).get() / .collection(sub)   db.doc(path)   db.getAll(...refs)
  * Seeds are keyed by collection path: { "profile_data": { id: data }, "notifications/uid1/logs": {...} }
  */
@@ -19,6 +20,7 @@ const ts = (iso) => new FakeTimestamp(iso);
 function keyOf(v) {
   if (v == null) return v;
   if (v instanceof FakeTimestamp) return v._ms;
+  if (v instanceof Date) return v.getTime();
   if (typeof v === "object" && typeof v.path === "string") return "ref:" + v.path;
   return v;
 }
@@ -56,6 +58,11 @@ function makeFirestore(seed = {}) {
               if (o.op === "==") return eq(val, o.v);
               if (o.op === "in") return Array.isArray(o.v) && o.v.some((x) => eq(x, val));
               if (o.op === "array-contains") return Array.isArray(val) && val.some((x) => eq(x, o.v));
+              if ([">=", ">", "<=", "<"].includes(o.op)) {
+                if (val == null) return false;
+                const a = keyOf(val), b = keyOf(o.v);
+                return o.op === ">=" ? a >= b : o.op === ">" ? a > b : o.op === "<=" ? a <= b : a < b;
+              }
               throw new Error(`fake firestore: unsupported op ${o.op}`);
             });
           } else if (o.t === "orderBy") {

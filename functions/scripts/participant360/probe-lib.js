@@ -112,7 +112,7 @@ function selectTools({ tool, tools }, available) {
 }
 
 /** Canonical run order for probe-all: cheapest / most certain first, Watson-dependent last. */
-const ALL_ORDER = Object.freeze(["roles", "mode", "purchase", "activeProduct", "journeyPlanning", "appointment", "queue", "events", "videoAsk", "evolutionMapping", "content", "recommendation", "communication", "forms", "profileAuthentication", "finance", "systemBilling"]);
+const ALL_ORDER = Object.freeze(["roles", "mode", "purchase", "activeProduct", "journeyPlanning", "appointment", "queue", "events", "calendar", "videoAsk", "evolutionMapping", "content", "recommendation", "communication", "forms", "profileAuthentication", "finance", "systemBilling"]);
 
 // ─── running ─────────────────────────────────────────────────────────────────────────────────
 /** Firestore Timestamp → ISO, DocumentReference → "<ref path>", everything else untouched. */

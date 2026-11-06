@@ -10,7 +10,7 @@ const env = requireFresh("envelope");
 const T = (n) => requireFresh(`tools/${n}`);
 const NOW = new Date("2026-09-17T10:00:00.000Z");
 const ref = (p) => ({ path: p, id: p.split("/").pop() });
-const NAMES = ["purchase", "finance", "activeProduct", "journeyPlanning", "forms", "appointment", "queue", "events", "communication", "recommendation", "content", "mode", "roles", "videoAsk", "evolutionMapping", "systemBilling", "profileAuthentication"];
+const NAMES = ["purchase", "finance", "activeProduct", "journeyPlanning", "forms", "appointment", "queue", "events", "calendar", "communication", "recommendation", "content", "mode", "roles", "videoAsk", "evolutionMapping", "systemBilling", "profileAuthentication"];
 
 const locked = (r) => {
   expect(Object.keys(r)).toEqual(["ok", "version", "generatedAt", "data"]);

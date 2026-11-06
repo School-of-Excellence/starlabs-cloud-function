@@ -254,6 +254,25 @@ describe("tool.load() against the golden seed", () => {
   test("journeyPlanning: nobody -> empty envelope", async () => {
     expect((await tool("journeyPlanning").load("NOBODY", opts)).data.summary.headline).toMatch(/No journey plan or products on record/);
   });
+  test("calendar: range queries on each calendar, arena parts + host + tag names via getAll, past entries not fetched", async () => {
+    dbs.default._store.set("event collection", new Map([
+      ["evUp", { name: "uP! Live Dec", venue: "Chennai", start_date: ts("2026-12-12T03:30:00Z"), end_date: ts("2026-12-14T12:30:00Z"), hosts: ["EIS1"], arenaeventidlist: ["ae1"] }],
+      ["evOld", { name: "Old", start_date: ts("2026-05-01T00:00:00Z"), end_date: ts("2026-05-02T00:00:00Z") }],
+    ]));
+    dbs.default._store.set("arena events", new Map([["ae1", { title: "Day 1", productref: ref("products/live"), startdate: ts("2026-12-12T03:30:00Z") }]]));
+    dbs.default._store.set("workshopcampaigncalendar", new Map([["w1", { id: "w1", title: "EI Masterclass", type: "t1", startdate: ts("2026-10-05T00:00:00Z"), enddate: ts("2026-10-05T00:00:00Z"), showinapp: true, deleted: false }]]));
+    dbs.default._store.set("newusertags", new Map([["t1", { name: "Workshop", type: "wccalendar" }]]));
+    dbs.default._store.set("queue generation", new Map([["qg", { queuename: "No dates" }], ["q2", { queuename: "uP! Queue Nov", queuestartdate: ts("2026-11-20T00:00:00Z"), queueenddate: ts("2026-11-21T00:00:00Z") }]]));
+    const d = okData(await tool("calendar").load(PID, opts));
+    expect(d.items.map((i) => [i.kind, i.id])).toEqual([["workshop", "w1"], ["queue", "q2"], ["event", "evUp"]]);
+    expect(d.items[0].type).toBe("Workshop");
+    expect(d.items[2]).toMatchObject({ hosts: [{ profileid: "EIS1", name: "Ravi" }], parts: [{ arenaeventid: "ae1", title: "Day 1", productname: "Live Event" }] });
+  });
+  test("calendar: nothing upcoming -> empty envelope", async () => {
+    dbs.default._store.set("event collection", new Map());
+    dbs.default._store.set("queue generation", new Map());
+    expect((await tool("calendar").load(PID, opts)).data.summary.headline).toBe("No upcoming calendar entries.");
+  });
   test("mode: neither pmd nor profile -> empty", async () => {
     expect((await tool("mode").load("NOBODY", opts)).data.summary.headline).toMatch(/No mode on record/);
   });
