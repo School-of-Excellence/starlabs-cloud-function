@@ -176,7 +176,28 @@ describe("appointment.project", () => {
     expect(Object.fromEntries(d.items.map((i) => [i.appointmentid, i.status]))).toEqual({ ap_up: "upcoming", ap_att: "attended", ap_can: "cancelled", ap_miss: "missed" });
     expect(d.items[0]).toMatchObject({ appointmenttype: "Kick-off", productname: "Prod", durationMin: 45, hosts: [{ profileid: "EIS_1", name: "Ravi" }], video: { provider: "zoom", roomid: "zm1" } });
     expect(d.summary).toMatchObject({ nextAppointmentId: "ap_up", nextHost: "Ravi", lastAttendedType: "Kick-off", attendanceRatePct: 50 });
-    expect(d.counts).toMatchObject({ total: 4, attended: 1, cancelled: 1, upcoming: 1, missed: 1 });
+    expect(d.counts).toMatchObject({ total: 4, attended: 1, cancelled: 1, upcoming: 1, missed: 1, journeyCoach: 0 });
+    expect(d.items.every((i) => i.callType === null && i.journeycoach === false)).toBe(true);
+    expect(d.summary.latestJourneyCoachCall).toBeNull();
+    expect(d.summary.headline).toMatch(/no Journey Coach call on record/);
+  });
+  test("Journey Coach calls: journeycoach flag, onboarding vs coaching, latest of each with status and host", () => {
+    const d = expectLocked(T("appointment").project({
+      appointments: [
+        { id: "onb", journeycoach: true, onboarding: true, starttime: ts("2026-08-24T06:00:00Z"), hosts: ["EIS_1"], attended: true, cancelled: false },
+        { id: "jc_old", journeycoach: true, starttime: ts("2026-06-10T06:00:00Z"), hosts: ["EIS_1"], attended: true, cancelled: false },
+        { id: "jc_new", journeycoach: true, onboarding: null, starttime: ts("2026-09-10T06:00:00Z"), created: ts("2026-09-01T00:00:00Z"), hosts: ["EIS_1"], attended: false, cancelled: false },
+        { id: "other", starttime: ts("2026-09-15T06:00:00Z"), attended: true, cancelled: false }, // not a Journey Coach call
+        { id: "flag_only_onb", onboarding: true, starttime: ts("2026-09-16T06:00:00Z") }, // onboarding without journeycoach -> not counted
+      ],
+      names, rooms: new Map(),
+    }, { now: NOW }));
+    expect(Object.fromEntries(d.items.map((i) => [i.appointmentid, i.callType]))).toEqual({ flag_only_onb: null, other: null, jc_new: "journey_coaching", onb: "onboarding", jc_old: "journey_coaching" });
+    expect(d.summary.latestJourneyCoachCall).toEqual({ appointmentid: "jc_new", callType: "journey_coaching", starttime: "2026-09-10T06:00:00.000Z", created: "2026-09-01T00:00:00.000Z", status: "missed", host: "Ravi" });
+    expect(d.summary.latestOnboardingCall).toMatchObject({ appointmentid: "onb", status: "attended", host: "Ravi" });
+    expect(d.summary.latestCoachingCall.appointmentid).toBe("jc_new");
+    expect(d.summary.headline).toMatch(/latest Journey Coach call: journey_coaching on 2026-09-10 \(missed\) with Ravi/);
+    expect(d.counts).toMatchObject({ journeyCoach: 3, onboarding: 1, coaching: 2 });
   });
 });
 

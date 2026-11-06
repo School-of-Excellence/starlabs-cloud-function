@@ -4,7 +4,11 @@
  * Reads: appointments (bookedby == profileid, matched as string or DocumentReference) ·
  * appointmenttype / products / profile_data (names, one getAll) · openviduroom (video provider).
  * Derived status: cancelled -> "cancelled"; attended -> "attended"; starttime in future -> "upcoming";
- * otherwise "missed". Raw `attended` / `cancelled` booleans are kept alongside.
+ * otherwise "missed" (past, never marked attended or cancelled = "no status"). Raw `attended` /
+ * `cancelled` booleans are kept alongside. Completion is `attended: true`, marked by the host.
+ * Journey Coach calls: appointments carry `journeycoach: true`; among those `onboarding: true` is the
+ * Journey Onboarding call, anything else a Journey Coaching call — the same split the Journey Coach
+ * dashboard uses (journeycoach-dashboard.component.ts:716/730).
  */
 const { C, col, docsOf, getAllByRef } = require("../collection");
 const {
@@ -18,6 +22,16 @@ function deriveStatus(a, now) {
   const start = toMs(a.starttime);
   if (start != null && start > now.getTime()) return "upcoming";
   return "missed";
+}
+
+/** "onboarding" | "journey_coaching" for Journey Coach appointments, null for every other appointment. */
+function callTypeOf(a) {
+  if (a.journeycoach !== true) return null;
+  return a.onboarding === true ? "onboarding" : "journey_coaching";
+}
+
+function callSummary(i) {
+  return i ? { appointmentid: i.appointmentid, callType: i.callType, starttime: i.starttime, created: i.created, status: i.status, host: i.hosts[0]?.name ?? null } : null;
 }
 
 function projectAppointment(a, names, rooms, now) {
@@ -41,6 +55,7 @@ function projectAppointment(a, names, rooms, now) {
     created: toIso(a.created),
     hosts, bookedby: refId(a.bookedby),
     attended: a.attended === true, cancelled: a.cancelled === true,
+    journeycoach: a.journeycoach === true, onboarding: a.onboarding === true, callType: callTypeOf(a),
     status: deriveStatus(a, now), video,
   };
 }
@@ -59,18 +74,26 @@ function project(raw, opts = {}) {
   const upcoming = [...by("upcoming")].sort((a, b) => (a.starttime || "").localeCompare(b.starttime || ""));
   const next = upcoming[0] || null, lastAttended = by("attended")[0] || null;
   const decided = by("attended").length + by("missed").length;
+  // all is newest-first by starttime, so the first match is the most recent call (upcoming included)
+  const jc = all.filter((i) => i.callType != null);
+  const latestCall = jc[0] || null;
+  const latestOnboarding = jc.find((i) => i.callType === "onboarding") || null;
+  const latestCoaching = jc.find((i) => i.callType === "journey_coaching") || null;
   return envelope({
     now,
     summary: {
       headline: all.length
         ? `${plural(all.length, "appointment")}: ${by("attended").length} attended, ${by("cancelled").length} cancelled, ${by("missed").length} missed, ${upcoming.length} upcoming` +
-          (next ? ` · next ${next.appointmenttype || "appointment"} on ${next.starttime?.slice(0, 10)}${next.hosts[0]?.name ? " with " + next.hosts[0].name : ""}` : "")
+          (next ? ` · next ${next.appointmenttype || "appointment"} on ${next.starttime?.slice(0, 10)}${next.hosts[0]?.name ? " with " + next.hosts[0].name : ""}` : "") +
+          (latestCall ? ` · latest Journey Coach call: ${latestCall.callType} on ${latestCall.starttime?.slice(0, 10) ?? "?"} (${latestCall.status})${latestCall.hosts[0]?.name ? " with " + latestCall.hosts[0].name : ""}` : " · no Journey Coach call on record")
         : "No appointments on record for this profile.",
+      latestJourneyCoachCall: callSummary(latestCall), latestOnboardingCall: callSummary(latestOnboarding), latestCoachingCall: callSummary(latestCoaching),
       nextAppointmentId: next?.appointmentid ?? null, nextStarttime: next?.starttime ?? null, nextType: next?.appointmenttype ?? null, nextHost: next?.hosts[0]?.name ?? null,
       lastAttendedAt: lastAttended?.starttime ?? null, lastAttendedType: lastAttended?.appointmenttype ?? null,
       attendanceRatePct: decided ? Math.round((by("attended").length / decided) * 100) : null,
     },
-    counts: { total, attended: by("attended").length, cancelled: by("cancelled").length, upcoming: upcoming.length, missed: by("missed").length },
+    counts: { total, attended: by("attended").length, cancelled: by("cancelled").length, upcoming: upcoming.length, missed: by("missed").length,
+      journeyCoach: jc.length, onboarding: jc.filter((i) => i.callType === "onboarding").length, coaching: jc.filter((i) => i.callType === "journey_coaching").length },
     items,
   });
 }
@@ -96,9 +119,9 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "appointment",
-  description: "All appointment history for the participant with status upcoming | attended | cancelled | missed, hosts, type, product and video provider. Filter status=…",
+  description: "All appointment history for the participant with status upcoming | attended | cancelled | missed (past, never marked = no status), hosts, type, product and video provider. Journey Coach calls are tagged callType onboarding | journey_coaching, with the latest of each in the summary. Filter status=…",
   input_schema: withFilter("status", { type: "string", enum: ["upcoming", "attended", "cancelled", "missed"] }),
   sources: [C.APPOINTMENTS.name, C.APPOINTMENT_TYPE.name, C.PRODUCTS.name, C.PROFILE.name, C.OPENVIDU_ROOM.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, deriveStatus,
+  load, project, deriveStatus, callTypeOf,
 });
