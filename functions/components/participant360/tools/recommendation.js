@@ -5,11 +5,13 @@
  * Reads: participant metadata (playlist -> video-id map per type, written by RecommendedPlaylistTrigger_to_pmd)
  * · recommended mix playlist (profileid; list[], personalised, type, date) · content analytics (progress
  * per videoid) · episodes (titles) · procedure_recommend / procedures.
+ * Playlist validity: `expiredate` (set on the Manage Recommended Playlist screen) -> isExpired /
+ * daysLeft; playlists soft-deleted there (`delete: true`) are left out and only counted.
  */
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
-  toIso, refId, refPath, plural, newestFirst, tally, tallyText,
+  toIso, toMs, daysUntil, refId, refPath, plural, newestFirst, tally, tallyText,
 } = require("../envelope");
 
 const COMPLETE_RATIO = 0.9;
@@ -38,14 +40,22 @@ function projectVideo(entry, progress, episodes) {
   return { videoid: id, title: entry?.title ?? ep?.title ?? null, type: entry?.type ?? (String(id).startsWith("sv_") ? "solarvoice" : "eiflixcontent"), totaltimespend: p.totaltimespend, lastWatched: p.lastWatched, status };
 }
 
-function projectPlaylist(pl, progress, episodes) {
+/** expiredate -> { expiredate, isExpired, daysLeft }; no expiredate = open-ended (isExpired false, daysLeft null). */
+function validityOf(pl, now) {
+  const exp = toMs(pl?.expiredate);
+  if (exp == null) return { expiredate: null, isExpired: false, daysLeft: null };
+  const isExpired = exp < now.getTime();
+  return { expiredate: toIso(pl.expiredate), isExpired, daysLeft: isExpired ? 0 : daysUntil(new Date(exp), now) };
+}
+
+function projectPlaylist(pl, progress, episodes, now = new Date()) {
   const videos = (pl.list || []).map((e) => projectVideo(e, progress, episodes));
   const t = tally(videos, "status");
   const done = t.completed || 0;
   return {
     kind: pl.personalised === true ? "personal" : "modeBased",
     playlistid: pl.id, procedureid: null, title: pl.title ?? null, type: pl.type ?? null, mode: pl.mode ?? pl.participantmode ?? null,
-    date: toIso(pl.date), bufferdocref: refPath(pl.bufferdocref), personalised: pl.personalised === true,
+    date: toIso(pl.date), ...validityOf(pl, now), bufferdocref: refPath(pl.bufferdocref), personalised: pl.personalised === true,
     progressPct: videos.length ? Math.round((done / videos.length) * 100) : 0,
     counts: { videos: videos.length, completed: done, inProgress: t.inProgress || 0, notStarted: t.notStarted || 0 },
     videos,
@@ -57,7 +67,7 @@ function projectProcedure(pr, procedures) {
   return {
     kind: "procedure", playlistid: null, procedureid: refId(pr.procedureref) ?? pr.procedureid ?? pr.id,
     title: d?.name ?? d?.title ?? pr.name ?? null, type: "procedure", mode: pr.mode ?? null, date: toIso(pr.date ?? pr.created ?? pr.recommendedAt),
-    bufferdocref: null, personalised: false, progressPct: pr.completed === true ? 100 : 0,
+    expiredate: null, isExpired: false, daysLeft: null, bufferdocref: null, personalised: false, progressPct: pr.completed === true ? 100 : 0,
     counts: { videos: 0, completed: 0, inProgress: 0, notStarted: 0 }, videos: [],
   };
 }
@@ -67,8 +77,10 @@ function project(raw, opts = {}) {
   const { limit, now } = parseOptions(opts);
   const progress = progressMap(raw.analytics);
   const episodes = raw.episodes || new Map();
+  const live = (raw.playlists || []).filter((p) => p.delete !== true);
+  const deleted = (raw.playlists || []).length - live.length;
   const all = newestFirst([
-    ...(raw.playlists || []).map((p) => projectPlaylist(p, progress, episodes)),
+    ...live.map((p) => projectPlaylist(p, progress, episodes, now)),
     ...(raw.procedureRecs || []).map((p) => projectProcedure(p, raw.procedures || new Map())),
   ], "date");
   const total = all.length;
@@ -77,17 +89,23 @@ function project(raw, opts = {}) {
   const tv = tally(videos, "status"), tk = tally(all, "kind");
   const latest = all.find((p) => p.kind !== "procedure") || null;
   const lastWatched = videos.filter((v) => v.lastWatched).sort((a, b) => b.lastWatched.localeCompare(a.lastWatched))[0] || null;
+  const pls = all.filter((p) => p.kind !== "procedure");
+  const expired = pls.filter((p) => p.isExpired).length;
+  const expiring = pls.filter((p) => !p.isExpired && p.daysLeft != null).sort((a, b) => a.daysLeft - b.daysLeft)[0] || null;
   return envelope({
     now,
     summary: {
       headline: total
-        ? `${plural(total, "recommendation")} (${tallyText(tk)}); ${plural(videos.length, "video")}: ${tallyText(tv)}` + (latest ? ` · latest "${latest.title || latest.playlistid}" ${latest.progressPct}% done` : "")
+        ? `${plural(total, "recommendation")} (${tallyText(tk)}); ${plural(videos.length, "video")}: ${tallyText(tv)}` + (latest ? ` · latest "${latest.title || latest.playlistid}" ${latest.progressPct}% done${latest.isExpired ? ", expired " + latest.expiredate.slice(0, 10) : latest.daysLeft != null ? `, ${latest.daysLeft} days left` : ""}` : "") +
+          (expired ? ` · ${expired} expired` : "")
         : "No recommendations on record for this profile.",
       latestPlaylistId: latest?.playlistid ?? null, latestPlaylistTitle: latest?.title ?? null, latestPlaylistDate: latest?.date ?? null,
+      latestPlaylistExpiredate: latest?.expiredate ?? null, latestPlaylistIsExpired: latest ? latest.isExpired : null,
+      nextExpiringPlaylist: expiring ? { playlistid: expiring.playlistid, title: expiring.title, expiredate: expiring.expiredate, daysLeft: expiring.daysLeft } : null,
       overallProgressPct: videos.length ? Math.round(((tv.completed || 0) / videos.length) * 100) : null,
       lastWatchedVideoid: lastWatched?.videoid ?? null, lastWatchedAt: lastWatched?.lastWatched ?? null,
     },
-    counts: { total, personal: tk.personal || 0, modeBased: tk.modeBased || 0, procedures: tk.procedure || 0, videos: videos.length, videosCompleted: tv.completed || 0, videosInProgress: tv.inProgress || 0, videosNotStarted: tv.notStarted || 0 },
+    counts: { total, personal: tk.personal || 0, modeBased: tk.modeBased || 0, procedures: tk.procedure || 0, expired, deleted, videos: videos.length, videosCompleted: tv.completed || 0, videosInProgress: tv.inProgress || 0, videosNotStarted: tv.notStarted || 0 },
     items,
   });
 }
@@ -110,9 +128,9 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "recommendation",
-  description: "All recommended content — personal playlists and mode-based playlists — with per-video progress (notStarted | inProgress | completed), plus recommended procedures. NOT for what they watched outside recommendations (use content).",
+  description: "All recommended content — personal playlists and mode-based playlists — with per-video progress (notStarted | inProgress | completed) and validity (expiredate, isExpired, daysLeft; deleted playlists left out), plus recommended procedures. NOT for what they watched outside recommendations (use content).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.RECOMMENDED_PLAYLIST.name, C.CONTENT_ANALYTICS.name, C.EPISODES.name, C.PROCEDURE_RECOMMEND.name, C.PROCEDURES.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, progressMap,
+  load, project, progressMap, projectPlaylist, validityOf, COMPLETE_RATIO,
 });

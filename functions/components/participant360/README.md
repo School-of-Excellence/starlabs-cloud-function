@@ -1,6 +1,6 @@
 # participant360 — read-only participant lookup tools
 
-18 tools that answer "what is going on with this participant" from the collections the Cloud
+19 tools that answer "what is going on with this participant" from the collections the Cloud
 Functions already maintain. One HTTP function for Angular / Postman / QA; the same handlers are
 exposed as a Messages-API tool registry for an AI support agent.
 
@@ -35,7 +35,8 @@ tool result that breaks this shape.
 | events | `kind` | event participation request, event collection, e-ticket eligibility, biginvitation, arena participant, event zones |
 | calendar | `calendarKind` | upcoming entries, same for everyone (no eligibility yet): event collection (+ arena events parts, `addtocalendar != false`), workshopcampaigncalendar (`showinapp` and not `deleted`; type/location names from newusertags), queue generation. Not the appointment calendar (/mycalendar → appointment) |
 | communication | `channel` | wati logs (by phone), email logs (by email), notificationrecord (profileid[]), notifications/{uid}/logs, FCM_token |
-| recommendation | — | recommended mix playlist, content analytics (progress), episodes, procedure_recommend |
+| recommendation | — | recommended mix playlist (`expiredate` → isExpired / daysLeft; `delete: true` left out), content analytics (progress), episodes, procedure_recommend |
+| eiflixAccess | — | participant metadata (`tier[]`, journey, `consumedproducts`), tier access config (rules re-evaluated exactly like eiflix-tier.js → expected tier + mismatch), tier, big aggregate level, series (`tier[]` ∩ current/expected tiers; progress per series from `sequence[]`), content analytics (raw views), episodes, recommended mix playlist (with expiry). Never writes the tier |
 | content | `type` | content analytics, episodes, participant workshop |
 | mode | — | participantsproduct (per-product mode / previousmode / nextmode), product mode config (widgets + playlists per product + mode), participant metadata (participantmode; productmode[] names only as fallback), modes, participantmetadata exception |
 | roles | `includeDenied` | profile_data.role_ref → users_roles, eisroles, dashboard (route ACL) |
@@ -80,7 +81,7 @@ const { toolDefinitions, runTool, toToolResult } = require("./components/partici
 ## Probing the test database (read-only)
 
 ```
-node scripts/participant360/probe-all.js <profileid|email> --sa <starlabs-test key.json>          # all 18 tools -> probe-output/participant360-<pid>.json
+node scripts/participant360/probe-all.js <profileid|email> --sa <starlabs-test key.json>          # all 19 tools -> probe-output/participant360-<pid>.json
 node scripts/participant360/probe-purchase.js <profileid|email> --sa <key.json> --raw --out o.json  # one tool (default purchase) + raw docs
 npm run p360:probe:all -- <profileid> --sa <key.json>     ·     npm run p360:probe -- <profileid> --sa <key.json>
 ```

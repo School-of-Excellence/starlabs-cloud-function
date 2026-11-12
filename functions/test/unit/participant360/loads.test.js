@@ -273,6 +273,25 @@ describe("tool.load() against the golden seed", () => {
     dbs.default._store.set("queue generation", new Map());
     expect((await tool("calendar").load(PID, opts)).data.summary.headline).toBe("No upcoming calendar entries.");
   });
+  test("eiflixAccess: rules + tiers loaded, series by array-contains-any on tier refs, names via getAll, views from content analytics", async () => {
+    dbs.default._store.set("participant metadata", new Map([[PID, { profileid: PID, activejourney: "uP", consumedproducts: ["kick"], tier: ["T1"] }]]));
+    dbs.default._store.set("tier access config", new Map([["r1", { tierid: "T1", tieraccessby: "product", productaccess: { uP: [{ productid: "kick", count: 1 }] } }]]));
+    dbs.default._store.set("tier", new Map([["T1", { id: "T1", tier: "uP Tier" }], ["T9", { id: "T9", tier: "BiG", tiereligibilitymessage: "BiG only" }]]));
+    dbs.default._store.set("series", new Map([
+      ["s1", { seriesName: "Owning Series", tier: [ref("tier/T1")], sequence: [ref("episodes/ep1"), ref("episodes/ep2")] }],
+      ["s9", { seriesName: "BiG Series", tier: [ref("tier/T9")], sequence: [ref("episodes/ep2")] }],
+    ]));
+    const d = okData(await tool("eiflixAccess").load(PID, opts));
+    expect(d.summary).toMatchObject({ currentTiers: [{ tierid: "T1", name: "uP Tier" }], tierMismatch: false, basisJourney: { journeyid: "uP", name: "uP! Journey 2026" },
+      eligibleSeriesNames: ["Owning Series"], lockedTiers: [{ tierid: "T9", name: "BiG", eligibilitymessage: "BiG only" }] });
+    expect(d.items.filter((i) => i.kind === "series").map((s) => s.seriesid)).toEqual(["s1"]); // s9 not fetched: its tier is neither held nor expected
+    expect(d.items.find((i) => i.kind === "series")).toMatchObject({ totalEpisodes: 2, watchedEpisodes: 1, completedEpisodes: 1, status: "inProgress" }); // ep1: 612 s of 640 s >= 90% -> completed
+    expect(d.items.find((i) => i.kind === "rule")).toMatchObject({ met: true, requirements: [{ productid: "kick", productname: "Kick-off", consumed: 1 }] });
+    expect(d.items.find((i) => i.kind === "playlist")).toMatchObject({ playlistid: "rmp1", isExpired: false, daysLeft: null });
+  });
+  test("eiflixAccess: no participant metadata -> empty envelope", async () => {
+    expect((await tool("eiflixAccess").load("NOBODY", opts)).data.summary.headline).toMatch(/EiFlix tier unknown/);
+  });
   test("mode: neither pmd nor profile -> empty", async () => {
     expect((await tool("mode").load("NOBODY", opts)).data.summary.headline).toMatch(/No mode on record/);
   });

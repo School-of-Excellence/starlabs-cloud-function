@@ -1,0 +1,235 @@
+/**
+ * eiflixAccess — what EiFlix content the participant can watch and why: their tier, the tier the
+ * rules say they should have, every tier rule evaluated for them, the series their tier unlocks with
+ * progress per series, the raw viewing rows, and their recommended playlists with validity.
+ *
+ * Reads:
+ *   participant metadata — tier[] (tier ids, WRITTEN by eiflix-tier.js updateParticipantMetadataTierAccess,
+ *     re-run on profile / journey / product / big-level changes and for everyone when the tier config
+ *     changes), activejourney, lastcompletedjourney, consumedproducts[] (product ids, one per completion).
+ *   tier access config — rules { tierid, tieraccessby: "biglevel" | "product",
+ *     biglevel[{ atcmodel, biglevelid[] }], productaccess{ journeyid: [{ productid, count }] } }.
+ *   tier — { id, tier (name), tiereligibilitymessage, tierUpgrademessage, tierdowngrademessage }.
+ *   big aggregate level — the participant's B!G levels { atcmodel, level -> biglevel }.
+ *   series — { seriesName, tier[] -> tier, sequence[] -> episodes } (only series whose tier[] holds
+ *     one of the participant's current or expected tiers).
+ *   content analytics (profileid) · episodes (duration) · recommended mix playlist (profileid) ·
+ *   journey / products / biglevel (names).
+ *
+ * expectedTiers re-runs the SAME rules as eiflix-tier.js (including its fallback tiers) so a tier the
+ * Cloud Function would change shows as tierMismatch. This tool never writes the tier.
+ * atcmodel is used only to match B!G-level rules (reference config); it is never returned.
+ */
+const { C, col, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
+const {
+  PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
+  toIso, refId, refPath, plural,
+} = require("../envelope");
+const { progressMap, projectPlaylist, COMPLETE_RATIO } = require("./recommendation");
+
+/** Fallback tiers hard-coded in eiflix-tier.js (ids of `tier` docs). */
+const DEFAULT_TIER_ACTIVE = "2yDtPQVMVqe80S8cB2DR";      // journey, but no product rule met / nothing consumed
+const DEFAULT_TIER_NO_JOURNEY = "2UjrsgbxwY2nitzMSxRN";  // no active or last completed journey
+const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
+const nameOf = (d) => (d ? first(d.tier, d.seriesName, d.journey, d.product, d.name, d.title, d.level) : null);
+
+/** Same algorithm as eiflix-tier.js updateParticipantMetadataTierAccess, as data. */
+function evaluateTiers(pmd, rules, bigLevels) {
+  const expected = [];
+  const add = (tierid, reason, ruleid) => { if (tierid && !expected.some((e) => e.tierid === tierid)) expected.push({ tierid, reason, ruleid }); };
+  const results = [];
+  const levels = bigLevels || [];
+  // 1. B!G level rules (only when the participant has any level)
+  for (const r of (rules || []).filter((x) => x.tieraccessby === "biglevel")) {
+    const reqs = (Array.isArray(r.biglevel) ? r.biglevel : []).map((b) => {
+      const ids = Array.isArray(b?.biglevelid) ? b.biglevelid.map(refId) : [];
+      const matched = levels.filter((e) => e.atcmodel === b?.atcmodel && ids.includes(refId(e.level))).map((e) => refId(e.level));
+      return { biglevelids: ids, matchedLevels: matched, met: matched.length > 0 };
+    });
+    const met = levels.length > 0 && reqs.some((q) => q.met);
+    results.push({ ruleid: r.id ?? null, tierid: r.tierid ?? null, by: "biglevel", evaluated: levels.length > 0, met, requirements: reqs });
+    if (met) add(r.tierid, "big level rule", r.id ?? null);
+  }
+  const byLevel = expected.length > 0;
+  // 2. product rules for the basis journey (only when no level rule gave a tier)
+  const basis = pmd?.activejourney || pmd?.lastcompletedjourney || null;
+  const consumed = Array.isArray(pmd?.consumedproducts) ? pmd.consumedproducts.map(String) : [];
+  const productStage = !!basis && consumed.length > 0 && !byLevel;
+  let productMet = false;
+  for (const r of (rules || []).filter((x) => x.tieraccessby === "product")) {
+    const list = basis && r.productaccess && Object.prototype.hasOwnProperty.call(r.productaccess, basis) ? r.productaccess[basis] : null;
+    const reqs = (Array.isArray(list) ? list : []).map((q) => {
+      const n = consumed.filter((p) => p === String(q?.productid)).length;
+      return { productid: q?.productid ?? null, count: Number(q?.count) || 0, consumed: n, met: n >= (Number(q?.count) || 0) };
+    });
+    const met = productStage && reqs.some((q) => q.met);
+    results.push({ ruleid: r.id ?? null, tierid: r.tierid ?? null, by: "product", appliesToJourney: list != null, evaluated: productStage && list != null, met, requirements: reqs });
+    if (met) { add(r.tierid, "product rule", r.id ?? null); productMet = true; }
+  }
+  // 3. fallbacks — exactly as the Cloud Function (the else-branch also runs after a level match)
+  if (productStage) { if (!productMet) add(DEFAULT_TIER_ACTIVE, "default: journey, no product rule met", null); }
+  else if (!basis) add(DEFAULT_TIER_NO_JOURNEY, "default: no active or completed journey", null);
+  else add(DEFAULT_TIER_ACTIVE, consumed.length ? "default: journey (big level matched)" : "default: journey, nothing consumed yet", null);
+  return { expected, results, basis, consumedCount: consumed.length };
+}
+
+function seriesProgress(s, progress, episodes) {
+  const ids = (Array.isArray(s.sequence) ? s.sequence : []).map(refId).filter(Boolean);
+  const watched = [];
+  let completed = 0;
+  for (const id of ids) {
+    const p = progress.get(id);
+    if (!p || !p.totaltimespend) continue;
+    const ep = episodes.get(`episodes/${id}`) || null;
+    const dur = Number(ep?.duration) || null;
+    const status = dur && p.totaltimespend >= dur * COMPLETE_RATIO ? "completed" : "inProgress";
+    if (status === "completed") completed += 1;
+    watched.push({ videoid: id, title: ep?.title ?? null, totaltimespend: p.totaltimespend, lastWatched: p.lastWatched, status });
+  }
+  const total = ids.length;
+  const status = !watched.length ? "notStarted" : total && completed === total ? "completed" : "inProgress";
+  return {
+    totalEpisodes: total, watchedEpisodes: watched.length, completedEpisodes: completed, notStartedEpisodes: total - watched.length,
+    progressPct: total ? Math.round((completed / total) * 100) : 0, status,
+    lastWatched: watched.map((w) => w.lastWatched).filter(Boolean).sort().pop() ?? null,
+    watched: watched.sort((a, b) => (b.lastWatched || "").localeCompare(a.lastWatched || "")),
+  };
+}
+
+/** Pure projection. raw = { pmd, rules[], tiers: Map(id -> tier doc), bigLevels[], series[], analytics[], episodes: Map, playlists[], names: Map } */
+function project(raw, opts = {}) {
+  const { limit, now } = parseOptions(opts);
+  const pmd = stripHidden(raw.pmd) || {};
+  const tiers = raw.tiers || new Map(), names = raw.names || new Map(), episodes = raw.episodes || new Map();
+  const tierName = (id) => nameOf(tiers.get(String(id))) ?? null;
+  const current = (Array.isArray(pmd.tier) ? pmd.tier : []).map(refId).filter(Boolean);
+  const ev = evaluateTiers(pmd, raw.rules || [], raw.bigLevels || []);
+  const expectedIds = ev.expected.map((e) => e.tierid);
+  const missing = expectedIds.filter((t) => !current.includes(t)), extra = current.filter((t) => !expectedIds.includes(t));
+  const mismatch = missing.length > 0 || extra.length > 0;
+
+  const tierItems = [...tiers.values()].map((t) => {
+    const id = String(t.id);
+    const held = current.includes(id), exp = ev.expected.find((e) => e.tierid === id) || null;
+    return { kind: "tier", tierid: id, name: nameOf(t), status: held ? "held" : exp ? "expected_not_held" : "locked", expectedReason: exp?.reason ?? null,
+      eligibilitymessage: t.tiereligibilitymessage || null, upgrademessage: t.tierUpgrademessage || null };
+  }).sort((a, b) => ["held", "expected_not_held", "locked"].indexOf(a.status) - ["held", "expected_not_held", "locked"].indexOf(b.status));
+
+  const ruleItems = ev.results.map((r) => ({
+    kind: "rule", ...r, tiername: tierName(r.tierid),
+    requirements: r.requirements.map((q) => (r.by === "product"
+      ? { ...q, productname: nameOf(names.get(`products/${q.productid}`)) }
+      : { ...q, biglevels: q.biglevelids.map((id) => nameOf(names.get(`biglevel/${id}`)) ?? id), matchedLevels: q.matchedLevels.map((id) => nameOf(names.get(`biglevel/${id}`)) ?? id) })),
+  }));
+
+  const progress = progressMap(raw.analytics);
+  const seriesIdsByVideo = new Map();
+  const seriesItems = (raw.series || []).map((s) => {
+    const tierIds = (Array.isArray(s.tier) ? s.tier : []).map(refId);
+    for (const v of (s.sequence || []).map(refId)) seriesIdsByVideo.set(v, [...(seriesIdsByVideo.get(v) || []), s.id]);
+    return {
+      kind: "series", seriesid: s.id, name: s.seriesName ?? s.name ?? null,
+      eligibleNow: tierIds.some((t) => current.includes(t)), eligibleWithExpectedTier: tierIds.some((t) => expectedIds.includes(t)),
+      viaTiers: tierIds.filter((t) => current.includes(t) || expectedIds.includes(t)).map((t) => ({ tierid: t, name: tierName(t) })),
+      ...seriesProgress(s, progress, episodes),
+    };
+  });
+  const ORDER = { inProgress: 0, completed: 1, notStarted: 2 };
+  seriesItems.sort((a, b) => (ORDER[a.status] - ORDER[b.status]) || (b.lastWatched || "").localeCompare(a.lastWatched || "") || String(a.name).localeCompare(String(b.name)));
+  const eligible = seriesItems.filter((s) => s.eligibleNow);
+
+  const livePlaylists = (raw.playlists || []).filter((p) => p.delete !== true);
+  const playlistItems = livePlaylists.map((p) => { const pl = projectPlaylist(p, progress, episodes, now); return { ...pl, kind: "playlist", playlistKind: pl.kind }; })
+    .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+
+  const viewRows = (raw.analytics || []).filter((r) => /eiflix/i.test(String(r.type ?? "")) || seriesIdsByVideo.has(refId(r.videoid)))
+    .map((r) => ({ kind: "view", logdate: toIso(r.logdate), videoid: refId(r.videoid), videoname: r.videoname ?? null, type: r.type ?? null,
+      totaltimespend: Number(r.totaltimespend) || 0, seriesids: seriesIdsByVideo.get(refId(r.videoid)) || [] }))
+    .sort((a, b) => (b.logdate || "").localeCompare(a.logdate || ""));
+
+  const fixed = [...tierItems, ...ruleItems, ...seriesItems, ...playlistItems];
+  const items = [...fixed, ...viewRows.slice(0, limit)];
+  const basisName = ev.basis ? nameOf(names.get(`journey/${ev.basis}`)) : null;
+  const tn = (ids) => ids.map((t) => tierName(t) || t);
+  const inProg = eligible.filter((s) => s.status === "inProgress"), done = eligible.filter((s) => s.status === "completed"), notStarted = eligible.filter((s) => s.status === "notStarted");
+  const expiredPl = playlistItems.filter((p) => p.isExpired).length;
+  const locked = tierItems.filter((t) => t.status === "locked");
+  const head = [
+    `Tier ${current.length ? tn(current).join(", ") : "none"}${mismatch ? ` — MISMATCH: rules give ${tn(expectedIds).join(", ")}` : " (matches the rules)"}`,
+    `${pmd.activejourney ? "active" : "NOT active"} subscriber${basisName || ev.basis ? `, basis journey ${basisName || ev.basis}` : ""}`,
+    `${eligible.length} eligible series: ${inProg.length} in progress, ${done.length} completed, ${notStarted.length} not started` +
+      (inProg[0] ? ` (latest: ${inProg[0].name} ${inProg[0].watchedEpisodes}/${inProg[0].totalEpisodes})` : ""),
+  ];
+  if (playlistItems.length) head.push(`${plural(playlistItems.length, "playlist")}${expiredPl ? ` (${expiredPl} expired)` : ""}`);
+  if (locked.length) head.push(`locked tiers: ${locked.map((t) => t.name || t.tierid).join(", ")}`);
+
+  return envelope({
+    now,
+    summary: {
+      headline: head.join(" · "),
+      isActiveSubscriber: !!pmd.activejourney,
+      basisJourney: ev.basis ? { journeyid: ev.basis, name: basisName, source: pmd.activejourney ? "activejourney" : "lastcompletedjourney" } : null,
+      consumedProductCount: ev.consumedCount,
+      currentTiers: current.map((t) => ({ tierid: t, name: tierName(t) })),
+      expectedTiers: ev.expected.map((e) => ({ tierid: e.tierid, name: tierName(e.tierid), reason: e.reason, ruleid: e.ruleid })),
+      tierMismatch: mismatch, missingTiers: tn(missing), extraTiers: tn(extra),
+      lockedTiers: locked.map((t) => ({ tierid: t.tierid, name: t.name, eligibilitymessage: t.eligibilitymessage })),
+      eligibleSeriesNames: eligible.map((s) => s.name),
+      seriesInProgress: inProg.map((s) => ({ name: s.name, watched: s.watchedEpisodes, total: s.totalEpisodes })),
+      playlistsActive: playlistItems.filter((p) => !p.isExpired).length, playlistsExpired: expiredPl,
+    },
+    counts: {
+      total: fixed.length + viewRows.length, returned: items.length,
+      tiers: tierItems.length, rules: ruleItems.length, series: seriesItems.length, eligibleSeries: eligible.length,
+      seriesInProgress: inProg.length, seriesCompleted: done.length, seriesNotStarted: notStarted.length,
+      playlists: playlistItems.length, playlistsExpired: expiredPl, playlistsDeleted: (raw.playlists || []).length - livePlaylists.length,
+      views: viewRows.length, viewsReturned: Math.min(viewRows.length, limit),
+    },
+    items,
+  });
+}
+
+async function load(profileid, opts = {}) {
+  const [pmd, rules, tierDocs, bigLevels, analytics, playlists] = await Promise.all([
+    docById(C.PMD, profileid),
+    docsOf(C.TIER_ACCESS).catch(() => []),
+    docsOf(C.TIER).catch(() => []),
+    docsOf(C.BIG_AGGREGATE_LEVEL, (c) => c.where("profileid", "==", profileid)).catch(() => []),
+    docsOf(C.CONTENT_ANALYTICS, (c) => c.where("profileid", "==", profileid).orderBy("logdate", "desc").limit(1000))
+      .catch(() => docsOf(C.CONTENT_ANALYTICS, (c) => c.where("profileid", "==", profileid).limit(1000))).catch(() => []),
+    docsOf(C.RECOMMENDED_PLAYLIST, (c) => c.where("profileid", "==", profileid)).catch(() => []),
+  ]);
+  if (!pmd) return emptyEnvelope("No participant metadata for this profile — EiFlix tier unknown.", parseOptions(opts).now);
+  // tier docs keyed by doc id AND their `id` field (eiflix-tier.js maps by the field)
+  const tiers = new Map();
+  for (const t of tierDocs) { tiers.set(String(t.id), t); if (t._path) tiers.set(t._path.split("/").pop(), t); }
+  const ev = evaluateTiers(pmd, rules, bigLevels);
+  const tierIds = [...new Set([...(Array.isArray(pmd.tier) ? pmd.tier : []).map(refId), ...ev.expected.map((e) => e.tierid)].filter(Boolean))];
+  const chunks = [];
+  for (let i = 0; i < tierIds.length; i += 30) chunks.push(tierIds.slice(i, i + 30).map((id) => col(C.TIER).doc(id)));
+  const seriesLists = await Promise.all(chunks.map((refs) => docsOf(C.SERIES, (c) => c.where("tier", "array-contains-any", refs)).catch(() => [])));
+  const seen = new Set();
+  const series = seriesLists.flat().filter((s) => (seen.has(s.id) ? false : seen.add(s.id)));
+  const watchedIds = new Set(analytics.map((r) => refId(r.videoid)).filter(Boolean));
+  const playlistIds = playlists.flatMap((p) => (p.list || []).map((e) => (typeof e === "string" ? e : refId(e?.id ?? e?.videoid ?? e?.ref)))).filter(Boolean);
+  const nameRefs = [];
+  if (ev.basis) nameRefs.push(`journey/${ev.basis}`);
+  for (const r of ev.results) for (const q of r.requirements) {
+    if (r.by === "product" && q.productid) nameRefs.push(`products/${q.productid}`);
+    if (r.by === "biglevel") for (const id of q.biglevelids) nameRefs.push(`biglevel/${id}`);
+  }
+  const [episodes, names] = await Promise.all([
+    getAllByRef([...new Set([...watchedIds, ...playlistIds])].slice(0, 500).map((id) => `episodes/${id}`)),
+    getAllByRef(nameRefs),
+  ]);
+  return project({ pmd, rules, tiers, bigLevels, series, analytics, episodes, playlists, names }, opts);
+}
+
+module.exports = Object.freeze({
+  name: "eiflixAccess",
+  description: "What EiFlix content the participant can watch and why: current tier vs the tier the rules give (mismatch flag), every tier rule evaluated for them (big level / consumed products), locked tiers with their eligibility message, every eligible series with episodes watched / completed / not started, raw viewing rows, and recommended playlists with expiry (isExpired, daysLeft). Read-only — never changes the tier.",
+  input_schema: PARTICIPANT_INPUT_SCHEMA,
+  sources: [C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.SERIES.name, C.CONTENT_ANALYTICS.name, C.EPISODES.name, C.RECOMMENDED_PLAYLIST.name, C.JOURNEY.name, C.PRODUCTS.name, C.BIG_LEVEL.name],
+  handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
+  load, project, evaluateTiers, seriesProgress, DEFAULT_TIER_ACTIVE, DEFAULT_TIER_NO_JOURNEY,
+});

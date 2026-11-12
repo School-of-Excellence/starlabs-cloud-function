@@ -143,6 +143,10 @@ const C = Object.freeze({
   PARTICIPANT_PLANNING: { db: "default", name: "participantplanning" },
   WORKSHOP_CALENDAR: { db: "default", name: "workshopcampaigncalendar" },
   NEW_USER_TAGS: { db: "default", name: "newusertags" },
+  TIER: { db: "default", name: "tier" },
+  SERIES: { db: "default", name: "series" },
+  BIG_AGGREGATE_LEVEL: { db: "default", name: "big aggregate level" },
+  BIG_LEVEL: { db: "default", name: "biglevel" },
 
   // scheduling
   APPOINTMENTS: { db: "default", name: "appointments" },

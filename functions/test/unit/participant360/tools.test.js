@@ -344,6 +344,123 @@ describe("calendar.project", () => {
   });
 });
 
+describe("recommendation: playlist validity", () => {
+  test("expiredate -> isExpired / daysLeft, soft-deleted playlists left out and counted", () => {
+    const d = expectLocked(T("recommendation").project({ playlists: [
+      { id: "p_exp", title: "BiG taster", personalised: true, date: ts("2026-08-01T00:00:00Z"), expiredate: ts("2026-09-10T00:00:00Z"), list: ["e1"] },
+      { id: "p_live", title: "Mode list", date: ts("2026-09-01T00:00:00Z"), expiredate: ts("2026-09-27T10:00:00Z"), list: ["e2"] },
+      { id: "p_open", title: "No end", date: ts("2026-07-01T00:00:00Z"), list: [] },
+      { id: "p_del", title: "Removed", date: ts("2026-09-15T00:00:00Z"), delete: true, list: [] },
+    ] }, { now: NOW }));
+    expect(d.items.map((p) => [p.playlistid, p.isExpired, p.daysLeft])).toEqual([["p_live", false, 10], ["p_exp", true, 0], ["p_open", false, null]]);
+    expect(d.items.find((p) => p.playlistid === "p_exp").expiredate).toBe("2026-09-10T00:00:00.000Z");
+    expect(d.counts).toMatchObject({ total: 3, expired: 1, deleted: 1 });
+    expect(d.summary).toMatchObject({ latestPlaylistId: "p_live", latestPlaylistIsExpired: false, latestPlaylistExpiredate: "2026-09-27T10:00:00.000Z",
+      nextExpiringPlaylist: { playlistid: "p_live", title: "Mode list", daysLeft: 10 } });
+    expect(d.summary.headline).toMatch(/latest "Mode list" 0% done, 10 days left · 1 expired$/);
+  });
+});
+
+describe("eiflixAccess.project", () => {
+  const EA = () => T("eiflixAccess");
+  const eps = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => ref(`episodes/e${from + i}`));
+  const rules = [
+    { id: "r_big", tierid: "T_BIG", tieraccessby: "biglevel", biglevel: [{ atcmodel: "m1", biglevelid: ["L2", "L3"] }] },
+    { id: "r_cpm", tierid: "T_SILVER", tieraccessby: "product", productaccess: { ftm: [{ productid: "cpm", count: 1 }], big: [{ productid: "acc", count: 1 }] } },
+    { id: "r_gold", tierid: "T_GOLD", tieraccessby: "product", productaccess: { ftm: [{ productid: "cpm", count: 3 }] } },
+    { id: "r_lyl", tierid: "T_LYL", tieraccessby: "product", productaccess: { lyl: [{ productid: "x", count: 1 }] } },
+  ];
+  const tiers = new Map([
+    ["T_SILVER", { id: "T_SILVER", tier: "Silver" }],
+    ["T_GOLD", { id: "T_GOLD", tier: "Gold", tiereligibilitymessage: "Complete CPM three times" }],
+    ["T_BIG", { id: "T_BIG", tier: "BiG", tiereligibilitymessage: "BiG participants who completed at least one Accelerator" }],
+    ["T_LYL", { id: "T_LYL", tier: "LYL" }],
+  ]);
+  const series = [
+    { id: "s_jan", seriesName: "CPM - Jan'19", tier: [ref("tier/T_SILVER")], sequence: eps(1, 7) },
+    { id: "s_prep", seriesName: "CPM - Preparation", tier: [ref("tier/T_SILVER")], sequence: eps(8, 9) },
+    { id: "s_done", seriesName: "Intro to CPM", tier: [ref("tier/T_SILVER"), ref("tier/T_GOLD")], sequence: eps(10, 10) },
+    { id: "s_gold", seriesName: "Gold only", tier: [ref("tier/T_GOLD")], sequence: eps(11, 11) },
+  ];
+  const episodes = new Map([["episodes/e1", { title: "Ep 1", duration: 600 }], ["episodes/e2", { title: "Ep 2", duration: 600 }], ["episodes/e3", { title: "Ep 3", duration: 600 }], ["episodes/e10", { title: "Intro", duration: 500 }]]);
+  const analytics = [
+    { videoid: "e1", videoname: "Ep 1", type: "eiflixcontent", totaltimespend: 600, logdate: ts("2026-07-10T00:00:00Z") },
+    { videoid: "e2", videoname: "Ep 2", type: "eiflixcontent", totaltimespend: 100, logdate: ts("2026-07-11T00:00:00Z") },
+    { videoid: "e3", videoname: "Ep 3", type: "eiflixcontent", totaltimespend: 300, logdate: ts("2026-07-12T00:00:00Z") },
+    { videoid: "e3", videoname: "Ep 3", type: "eiflixcontent", totaltimespend: 300, logdate: ts("2026-07-13T00:00:00Z") },
+    { videoid: "e10", videoname: "Intro", type: "eiflixcontent", totaltimespend: 500, logdate: ts("2026-06-01T00:00:00Z") },
+    { videoid: "sv1", videoname: "Walk", type: "solarvoice", totaltimespend: 900, logdate: ts("2026-09-01T00:00:00Z") }, // not EiFlix -> not a view
+  ];
+  const playlists = [
+    { id: "p1", title: "BiG taster", personalised: true, date: ts("2026-08-01T00:00:00Z"), expiredate: ts("2026-09-10T00:00:00Z"), list: ["e11"] },
+    { id: "p2", title: "Mode list", date: ts("2026-09-01T00:00:00Z"), expiredate: ts("2026-09-27T10:00:00Z"), list: ["e8"] },
+    { id: "p3", title: "Gone", delete: true, list: [] },
+  ];
+  const names = new Map([["journey/ftm", { journey: "FTM" }], ["products/cpm", { name: "Conversational Programming Mastery" }], ["biglevel/L2", { name: "Level 2" }]]);
+  const raw = (pmd, extra = {}) => ({ pmd, rules, tiers, bigLevels: [], series, analytics, episodes, playlists, names, ...extra });
+
+  test("right tier: rules re-run, eligible series with progress per series, locked tiers with their message, playlists with expiry", () => {
+    const d = expectLocked(EA().project(raw({ activejourney: "ftm", consumedproducts: ["cpm", "cpm", "kick"], tier: ["T_SILVER"] }), { now: NOW }));
+    expect(d.summary).toMatchObject({
+      isActiveSubscriber: true, basisJourney: { journeyid: "ftm", name: "FTM", source: "activejourney" }, consumedProductCount: 3,
+      currentTiers: [{ tierid: "T_SILVER", name: "Silver" }], expectedTiers: [{ tierid: "T_SILVER", name: "Silver", reason: "product rule", ruleid: "r_cpm" }],
+      tierMismatch: false, missingTiers: [], extraTiers: [],
+      eligibleSeriesNames: ["CPM - Jan'19", "Intro to CPM", "CPM - Preparation"],
+      seriesInProgress: [{ name: "CPM - Jan'19", watched: 3, total: 7 }], playlistsActive: 1, playlistsExpired: 1,
+    });
+    expect(d.summary.lockedTiers).toEqual([
+      { tierid: "T_GOLD", name: "Gold", eligibilitymessage: "Complete CPM three times" },
+      { tierid: "T_BIG", name: "BiG", eligibilitymessage: "BiG participants who completed at least one Accelerator" },
+      { tierid: "T_LYL", name: "LYL", eligibilitymessage: null },
+    ]);
+    expect(d.summary.headline).toBe("Tier Silver (matches the rules) · active subscriber, basis journey FTM · 3 eligible series: 1 in progress, 1 completed, 1 not started (latest: CPM - Jan'19 3/7) · 2 playlists (1 expired) · locked tiers: Gold, BiG, LYL");
+    expect(d.counts).toMatchObject({ tiers: 4, rules: 4, series: 4, eligibleSeries: 3, seriesInProgress: 1, seriesCompleted: 1, seriesNotStarted: 1, playlists: 2, playlistsExpired: 1, playlistsDeleted: 1, views: 5, viewsReturned: 5 });
+  });
+  test("item kinds: series progress (raw + per series), rules with requirements, views, playlists", () => {
+    const d = EA().project(raw({ activejourney: "ftm", consumedproducts: ["cpm", "cpm"], tier: ["T_SILVER"] }), { now: NOW }).data;
+    const jan = d.items.find((i) => i.kind === "series" && i.seriesid === "s_jan");
+    expect(jan).toMatchObject({ name: "CPM - Jan'19", eligibleNow: true, eligibleWithExpectedTier: true, viaTiers: [{ tierid: "T_SILVER", name: "Silver" }],
+      totalEpisodes: 7, watchedEpisodes: 3, completedEpisodes: 2, notStartedEpisodes: 4, progressPct: 29, status: "inProgress", lastWatched: "2026-07-13T00:00:00.000Z" });
+    expect(jan.watched.map((w) => [w.videoid, w.status, w.totaltimespend])).toEqual([["e3", "completed", 600], ["e2", "inProgress", 100], ["e1", "completed", 600]]);
+    expect(d.items.find((i) => i.seriesid === "s_gold")).toMatchObject({ eligibleNow: false, eligibleWithExpectedTier: false, status: "notStarted", viaTiers: [] });
+    expect(d.items.filter((i) => i.kind === "series").map((s) => s.seriesid)).toEqual(["s_jan", "s_done", "s_prep", "s_gold"]);
+    const cpm = d.items.find((i) => i.kind === "rule" && i.ruleid === "r_cpm");
+    expect(cpm).toMatchObject({ by: "product", tiername: "Silver", appliesToJourney: true, evaluated: true, met: true,
+      requirements: [{ productid: "cpm", productname: "Conversational Programming Mastery", count: 1, consumed: 2, met: true }] });
+    expect(d.items.find((i) => i.ruleid === "r_gold")).toMatchObject({ met: false, requirements: [{ count: 3, consumed: 2, met: false }] });
+    expect(d.items.find((i) => i.ruleid === "r_lyl")).toMatchObject({ appliesToJourney: false, evaluated: false, met: false, requirements: [] });
+    expect(d.items.find((i) => i.ruleid === "r_big")).toMatchObject({ by: "biglevel", evaluated: false, met: false, requirements: [{ biglevels: ["Level 2", "L3"], matchedLevels: [], met: false }] });
+    const views = d.items.filter((i) => i.kind === "view");
+    expect(views.map((v) => [v.videoid, v.logdate.slice(0, 10), v.seriesids])).toEqual([["e3", "2026-07-13", ["s_jan"]], ["e3", "2026-07-12", ["s_jan"]], ["e2", "2026-07-11", ["s_jan"]], ["e1", "2026-07-10", ["s_jan"]], ["e10", "2026-06-01", ["s_done"]]]);
+    const pls = d.items.filter((i) => i.kind === "playlist");
+    expect(pls.map((p) => [p.playlistid, p.playlistKind, p.isExpired, p.daysLeft])).toEqual([["p2", "modeBased", false, 10], ["p1", "personal", true, 0]]);
+    expect(JSON.stringify(d)).not.toMatch(/atcmodel|"m1"/);
+  });
+  test("wrong tier: mismatch flagged, series the expected tier would unlock marked, limit caps raw views only", () => {
+    const d = expectLocked(EA().project(raw({ activejourney: "ftm", consumedproducts: ["cpm", "cpm", "cpm"], tier: ["T_SILVER"] }), { now: NOW, limit: 2 }));
+    expect(d.summary).toMatchObject({ tierMismatch: true, missingTiers: ["Gold"], extraTiers: [] });
+    expect(d.summary.headline).toMatch(/^Tier Silver — MISMATCH: rules give Silver, Gold · /);
+    expect(d.items.find((i) => i.seriesid === "s_gold")).toMatchObject({ eligibleNow: false, eligibleWithExpectedTier: true, viaTiers: [{ tierid: "T_GOLD", name: "Gold" }] });
+    expect(d.items.find((i) => i.kind === "tier" && i.tierid === "T_GOLD")).toMatchObject({ status: "expected_not_held", expectedReason: "product rule" });
+    expect(d.items.filter((i) => i.kind === "view")).toHaveLength(2);
+    expect(d.counts).toMatchObject({ views: 5, viewsReturned: 2, returned: d.items.length });
+  });
+  test("evaluateTiers mirrors eiflix-tier.js: big level first (+ the active fallback), product rules, every fallback, lastcompletedjourney", () => {
+    const ev = EA().evaluateTiers;
+    const A = EA().DEFAULT_TIER_ACTIVE, N = EA().DEFAULT_TIER_NO_JOURNEY;
+    const lvl = ev({ activejourney: "big", consumedproducts: ["acc"] }, rules, [{ atcmodel: "m1", level: ref("biglevel/L2") }]);
+    expect(lvl.expected.map((e) => e.tierid)).toEqual(["T_BIG", A]); // product stage skipped, CF still adds the active fallback
+    expect(lvl.results.find((r) => r.ruleid === "r_cpm")).toMatchObject({ appliesToJourney: true, evaluated: false, met: false });
+    expect(ev({ activejourney: "big", consumedproducts: ["acc"] }, rules, [{ atcmodel: "OTHER", level: ref("biglevel/L2") }]).expected.map((e) => e.tierid)).toEqual(["T_SILVER"]);
+    expect(ev({}, rules, []).expected).toEqual([{ tierid: N, reason: "default: no active or completed journey", ruleid: null }]);
+    expect(ev({ activejourney: "ftm", consumedproducts: [] }, rules, []).expected).toEqual([{ tierid: A, reason: "default: journey, nothing consumed yet", ruleid: null }]);
+    expect(ev({ activejourney: "ftm", consumedproducts: ["kick"] }, rules, []).expected).toEqual([{ tierid: A, reason: "default: journey, no product rule met", ruleid: null }]);
+    const last = EA().project(raw({ lastcompletedjourney: "ftm", consumedproducts: ["cpm"], tier: ["T_SILVER"] }), { now: NOW }).data.summary;
+    expect(last).toMatchObject({ isActiveSubscriber: false, basisJourney: { journeyid: "ftm", source: "lastcompletedjourney" }, tierMismatch: false });
+    expect(last.headline).toMatch(/NOT active subscriber/);
+  });
+});
+
 describe("queue.project", () => {
   const raw = {
     tokens: [

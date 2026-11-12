@@ -58,6 +58,7 @@ function makeFirestore(seed = {}) {
               if (o.op === "==") return eq(val, o.v);
               if (o.op === "in") return Array.isArray(o.v) && o.v.some((x) => eq(x, val));
               if (o.op === "array-contains") return Array.isArray(val) && val.some((x) => eq(x, o.v));
+              if (o.op === "array-contains-any") return Array.isArray(val) && Array.isArray(o.v) && val.some((x) => o.v.some((y) => eq(x, y)));
               if ([">=", ">", "<=", "<"].includes(o.op)) {
                 if (val == null) return false;
                 const a = keyOf(val), b = keyOf(o.v);
