@@ -111,7 +111,50 @@ function headline(active, past, unlinked, totalJourneys, shown) {
   return parts.join(" · ");
 }
 
-/** Pure projection. raw = { pmd, pjps[], psps[], names: Map(path -> doc) } */
+const norm = (s) => String(s ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+const docName = (d) => (d ? d.product || d.journey || d.name || d.title || null : null);
+const STATUS_RANK = { ongoing: 0, initiated: 1, completed: 2 };
+
+/**
+ * eligibleProducts — the ONLY eligibility data the system stores: the basis journey's `addonproducts[]`
+ * and `journeyupgrades[]`, free-text chips typed on Product Designer > Add Journey
+ * (journey-entry.component.ts:169-171) and read by nothing else in the app. No rule engine exists, so
+ * this is "what the journey is configured to offer", matched by exact (case/space-insensitive) name to
+ * `products` / `journey` docs and to the participant's own enrollments.
+ * Basis journey = participant metadata.activejourney, else the active purchase's journey, else lastcompletedjourney.
+ */
+function eligibleProductsOf(pmd, activeJourneyId, catalog, psps) {
+  const journeys = catalog?.journeys || [], products = catalog?.products || [];
+  const basisId = pmd?.activejourney || activeJourneyId || pmd?.lastcompletedjourney || null;
+  const basis = basisId ? journeys.find((j) => j.id === basisId) || null : null;
+  const addonNames = Array.isArray(basis?.addonproducts) ? basis.addonproducts.map((s) => String(s).trim()).filter(Boolean) : [];
+  const upgradeNames = Array.isArray(basis?.journeyupgrades) ? basis.journeyupgrades.map((s) => String(s).trim()).filter(Boolean) : [];
+  const byProductName = new Map(products.filter((p) => docName(p)).map((p) => [norm(docName(p)), p]));
+  const byJourneyName = new Map(journeys.filter((j) => docName(j)).map((j) => [norm(docName(j)), j]));
+  const unmatched = [];
+  const addons = addonNames.map((name) => {
+    const p = byProductName.get(norm(name)) || null;
+    if (!p) unmatched.push(name);
+    const held = p ? (psps || []).filter((e) => refId(e.productref) === p.id) : [];
+    const best = held.map((e) => e.status ?? null).sort((a, b) => (STATUS_RANK[a] ?? 3) - (STATUS_RANK[b] ?? 3))[0];
+    return { name, productid: p ? p.id : null, alreadyHeld: held.length > 0, status: held.length ? best ?? null : null };
+  });
+  const upgrades = upgradeNames.map((name) => {
+    const j = byJourneyName.get(norm(name)) || null;
+    if (!j) unmatched.push(name);
+    return { name, journeyid: j ? j.id : null, isCurrentJourney: j ? j.id === basisId : false };
+  });
+  return {
+    source: "journey.addonproducts + journey.journeyupgrades",
+    basisJourney: basisId ? { journeyid: basisId, name: docName(basis), source: pmd?.activejourney ? "activejourney" : activeJourneyId ? "active purchase" : "lastcompletedjourney" } : null,
+    configured: addonNames.length + upgradeNames.length > 0,
+    addons, upgrades,
+    notYetHeld: addons.filter((x) => !x.alreadyHeld).map((x) => x.name),
+    unmatchedNames: unmatched,
+  };
+}
+
+/** Pure projection. raw = { pmd, pjps[], psps[], names: Map(path -> doc), catalog?: { journeys[], products[] } } */
 function project(raw, opts = {}) {
   const { limit, since, now } = parseOptions(opts);
   const pmd = stripHidden(raw.pmd);
@@ -126,11 +169,17 @@ function project(raw, opts = {}) {
   const allProducts = journeys.flatMap((j) => j.products);
   const tj = tally(journeys, "journeystatus"), tp = tally(allProducts, "status");
   const a = active[0] || null;
+  const eligible = eligibleProductsOf(pmd, a ? refId(a.journeyref) : null, raw.catalog, raw.psps);
+  let head = headline(active, past, unlinked, total, journeys.length);
+  if (eligible.basisJourney) {
+    head += !eligible.configured ? ` · no add-ons / upgrades configured for ${eligible.basisJourney.name || eligible.basisJourney.journeyid}`
+      : eligible.notYetHeld.length ? ` · can add: ${eligible.notYetHeld.join(", ")}` : " · holds every configured add-on";
+  }
 
   return envelope({
     now,
     summary: {
-      headline: headline(active, past, unlinked, total, journeys.length),
+      headline: head,
       activeJourneyId: a ? a.participantjourneyproductid : null, activeJourneyName: a ? a.journeyname : null,
       journeystatus: a ? a.journeystatus : null, subscriptionStatus: a ? a.subscriptionStatus : null,
       subscriptionstart: a ? a.subscriptionstart : null, subscriptionend: a ? a.subscriptionend : null,
@@ -138,6 +187,7 @@ function project(raw, opts = {}) {
       customerstatus: pmd?.customerstatus ?? null, onboarded: a ? a.onboarded : null,
       lastsubscribedjourney: pmd?.lastsubscribedjourney ?? null, lastcompletedjourney: pmd?.lastcompletedjourney ?? null,
       higherorderpurchase: pmd?.higherorderpurchase ?? null,
+      eligibleProducts: eligible,
     },
     counts: {
       total, initiated: tj.initiated || 0, ongoing: tj.ongoing || 0, completed: tj.completed || 0, upgraded: tj.upgraded || 0, cancelled: tj.cancelled || 0,
@@ -161,15 +211,20 @@ async function load(profileid, opts = {}) {
   const refs = [];
   for (const j of pjps) { refs.push(j.journeyref); for (const pp of j.participantproducts || []) refs.push(pp.productref); }
   for (const e of psps) refs.push(e.productref, e.packageref);
-  const names = await getAllByRef(refs);
-  return project({ pmd, pjps, psps, names }, opts);
+  // journey + products catalogues (small reference collections) to match add-on / upgrade names
+  const [names, journeys, products] = await Promise.all([
+    getAllByRef(refs),
+    docsOf(C.JOURNEY).catch(() => []),
+    docsOf(C.PRODUCTS).catch(() => []),
+  ]);
+  return project({ pmd, pjps, psps, names, catalog: { journeys, products } }, opts);
 }
 
 module.exports = Object.freeze({
   name: "purchase",
-  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | ready | ongoing | completed). NOT for amounts paid or EMI (use finance) or the delivery steps of the running product (use activeProduct).",
+  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | ready | ongoing | completed). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. NOT for amounts paid or EMI (use finance) or the delivery steps of the running product (use activeProduct).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, ACTIVE_JOURNEY_STATUS,
+  load, project, ACTIVE_JOURNEY_STATUS, eligibleProductsOf,
 });

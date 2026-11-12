@@ -25,7 +25,7 @@ tool result that breaks this shape.
 
 | Tool | Filter | Reads |
 |---|---|---|
-| purchase | — | participant metadata, participantjourneyproduct (`participantproducts[]` → enrollments), participantsproduct, journey/products/package |
+| purchase | — | participant metadata, participantjourneyproduct (`participantproducts[]` → enrollments), participantsproduct, journey/products/package. `summary.eligibleProducts` = the basis journey's `addonproducts[]` / `journeyupgrades[]` (free-text, no eligibility rules exist) matched by name to products / journey and to the participant's enrollments |
 | finance | — | Watson: Participants (`pp_*` = EMI plan), ParticipantPurchases, ParticipantPayments, Payment Schedule — joined by **email** |
 | activeProduct | — | participantsproduct (raw status + every statusdate; `summary.statusBreakdown` counts each status value; active = `ACTIVE_STATUSES`: `ongoing` then `initiated`, operator decision 2026-11-06), participantdeliverysequence, deliverables |
 | journeyPlanning | — | participantsproduct (`tentativestart` = plan month, in IST), participantplanning (monthly content + `lasteditedon` / `lasteditedby`), participantdeliverysequence, productToDeliverySequence (steps of not-yet-activated products), products / package / profile_data names |

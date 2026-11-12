@@ -292,6 +292,16 @@ describe("tool.load() against the golden seed", () => {
   test("eiflixAccess: no participant metadata -> empty envelope", async () => {
     expect((await tool("eiflixAccess").load("NOBODY", opts)).data.summary.headline).toMatch(/EiFlix tier unknown/);
   });
+  test("purchase: eligibleProducts from the active purchase's journey, matched against the products and journey catalogues", async () => {
+    dbs.default._store.set("journey", new Map([["uP", { journey: "uP! Journey 2026", addonproducts: ["Live Event", "Kick-off"], journeyupgrades: ["BiG"] }], ["big", { journey: "BiG" }]]));
+    const d = okData(await tool("purchase").load(PID, opts));
+    expect(d.summary.eligibleProducts).toMatchObject({
+      basisJourney: { journeyid: "uP", name: "uP! Journey 2026", source: "active purchase" }, configured: true,
+      addons: [{ name: "Live Event", productid: "live", alreadyHeld: false }, { name: "Kick-off", productid: "kick", alreadyHeld: true, status: "completed" }],
+      upgrades: [{ name: "BiG", journeyid: "big" }], notYetHeld: ["Live Event"], unmatchedNames: [],
+    });
+    expect(d.summary.headline).toMatch(/ · can add: Live Event$/);
+  });
   test("mode: neither pmd nor profile -> empty", async () => {
     expect((await tool("mode").load("NOBODY", opts)).data.summary.headline).toMatch(/No mode on record/);
   });

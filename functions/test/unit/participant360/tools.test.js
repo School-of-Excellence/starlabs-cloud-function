@@ -461,6 +461,51 @@ describe("eiflixAccess.project", () => {
   });
 });
 
+describe("purchase: eligibleProducts (journey add-ons / upgrades)", () => {
+  const catalog = {
+    journeys: [
+      { id: "big", journey: "BiG", addonproducts: ["A&H Expanding Horizon Consultation", "WiSH  Diagnostics", "Typo Product"], journeyupgrades: ["Legacy Journey", "Nope"] },
+      { id: "lyl", journey: "Legacy Journey" },
+      { id: "bare", journey: "Bare" },
+    ],
+    products: [{ id: "ehc", product: "A&H Expanding Horizon Consultation" }, { id: "wish", name: "wish diagnostics" }],
+  };
+  const psps = [
+    { id: "pp1", productref: ref("products/wish"), status: "completed" },
+    { id: "pp2", productref: ref("products/wish"), status: "initiated" },
+  ];
+  test("configured add-ons matched by name to products and the participant's enrollments; upgrades matched to journeys", () => {
+    const d = expectLocked(T("purchase").project({ pmd: { activejourney: "big" }, psps, catalog }, { now: NOW }));
+    expect(d.summary.eligibleProducts).toEqual({
+      source: "journey.addonproducts + journey.journeyupgrades",
+      basisJourney: { journeyid: "big", name: "BiG", source: "activejourney" },
+      configured: true,
+      addons: [
+        { name: "A&H Expanding Horizon Consultation", productid: "ehc", alreadyHeld: false, status: null },
+        { name: "WiSH  Diagnostics", productid: "wish", alreadyHeld: true, status: "initiated" }, // case / spacing ignored; best status wins
+        { name: "Typo Product", productid: null, alreadyHeld: false, status: null },
+      ],
+      upgrades: [{ name: "Legacy Journey", journeyid: "lyl", isCurrentJourney: false }, { name: "Nope", journeyid: null, isCurrentJourney: false }],
+      notYetHeld: ["A&H Expanding Horizon Consultation", "Typo Product"],
+      unmatchedNames: ["Typo Product", "Nope"],
+    });
+    expect(d.summary.headline).toMatch(/ · can add: A&H Expanding Horizon Consultation, Typo Product$/);
+  });
+  test("basis journey fallbacks, nothing configured, everything held, no journey", () => {
+    const ep = T("purchase").eligibleProductsOf;
+    expect(ep({}, "big", catalog, []).basisJourney).toEqual({ journeyid: "big", name: "BiG", source: "active purchase" });
+    expect(ep({ lastcompletedjourney: "big" }, null, catalog, []).basisJourney.source).toBe("lastcompletedjourney");
+    expect(ep({}, null, catalog, [])).toMatchObject({ basisJourney: null, configured: false, addons: [], upgrades: [], notYetHeld: [] });
+    const bare = T("purchase").project({ pmd: { activejourney: "bare" }, psps, catalog }, { now: NOW }).data.summary;
+    expect(bare.eligibleProducts).toMatchObject({ configured: false, addons: [], upgrades: [] });
+    expect(bare.headline).toMatch(/ · no add-ons \/ upgrades configured for Bare$/);
+    const allHeld = T("purchase").project({ pmd: { activejourney: "big" }, psps: [...psps, { id: "pp3", productref: ref("products/ehc"), status: "ongoing" }],
+      catalog: { ...catalog, journeys: [{ id: "big", journey: "BiG", addonproducts: ["A&H Expanding Horizon Consultation", "WiSH Diagnostics"] }] } }, { now: NOW }).data.summary;
+    expect(allHeld.headline).toMatch(/ · holds every configured add-on$/);
+    expect(T("purchase").project({ pmd: {}, psps }, { now: NOW }).data.summary.eligibleProducts.basisJourney).toBeNull(); // no catalog, no journey -> still a valid shape
+  });
+});
+
 describe("queue.project", () => {
   const raw = {
     tokens: [
