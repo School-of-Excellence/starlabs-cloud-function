@@ -5,7 +5,9 @@
  * Reads: participant metadata (projection, first) · participantjourneyproduct (record of truth; its
  * participantproducts[] = [{participantproductid, productref}] links to enrollments — see
  * participantproduct.js:267) · participantsproduct · journey / products / package (names, one getAll).
- * journeystatus vocabulary (CF): initiated | ongoing | completed. Product status: not_started | ready | ongoing | completed.
+ * journeystatus vocabulary (CF): initiated | ongoing | completed. Product status (participantsproduct, as the CF writes
+ * it): null -> not_started | initiated (activated, delivery not started) | ongoing | completed. "ready" is a DELIVERABLE
+ * status, never a product status. Any other value is counted under `other` so it stays visible.
  */
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
@@ -14,6 +16,9 @@ const {
 } = require("../envelope");
 
 const ACTIVE_JOURNEY_STATUS = new Set(["initiated", "ongoing"]);
+/** Product statuses with their own count; everything else (a typo, a new value) lands in `other`. */
+const KNOWN_PRODUCT_STATUS = Object.freeze(["not_started", "initiated", "ongoing", "completed", "cancelled", "missing_enrollment"]);
+const otherCount = (t) => Object.entries(t).filter(([k]) => !KNOWN_PRODUCT_STATUS.includes(k)).reduce((a, [, n]) => a + n, 0);
 
 function nameOf(names, ref) {
   const d = names.get(refPath(ref));
@@ -92,7 +97,7 @@ function projectJourney(pjp, enrollments, names, pmd, linked, now) {
     subscriptionstart: start, subscriptionend: end,
     subscriptionStatus: subscriptionStatus(start, end, now), daysRemaining: Math.max(0, daysUntil(end, now) ?? 0),
     package: { packageref: refPath(pkgRef), packagename: nameOf(names, pkgRef) },
-    counts: { products: products.length, completed: t.completed || 0, ongoing: t.ongoing || 0, ready: t.ready || 0, not_started: t.not_started || 0, cancelled: t.cancelled || 0, missing_enrollment: t.missing_enrollment || 0 },
+    counts: { products: products.length, completed: t.completed || 0, ongoing: t.ongoing || 0, initiated: t.initiated || 0, not_started: t.not_started || 0, cancelled: t.cancelled || 0, missing_enrollment: t.missing_enrollment || 0, other: otherCount(t) },
     products,
   };
 }
@@ -193,7 +198,7 @@ function project(raw, opts = {}) {
       total, initiated: tj.initiated || 0, ongoing: tj.ongoing || 0, completed: tj.completed || 0, upgraded: tj.upgraded || 0, cancelled: tj.cancelled || 0,
       expired: journeys.filter((j) => j.subscriptionStatus === "expired").length,
       products: allProducts.length, productsCompleted: tp.completed || 0, productsOngoing: tp.ongoing || 0,
-      productsReady: tp.ready || 0, productsNotStarted: tp.not_started || 0, productsCancelled: tp.cancelled || 0,
+      productsInitiated: tp.initiated || 0, productsNotStarted: tp.not_started || 0, productsCancelled: tp.cancelled || 0, productsOther: otherCount(tp),
       addons: allProducts.filter((p) => p.kind === "addon").length,
       unlinkedProducts: unlinked, missingEnrollments: tp.missing_enrollment || 0,
     },
@@ -222,7 +227,7 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "purchase",
-  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | ready | ongoing | completed). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. NOT for amounts paid or EMI (use finance) or the delivery steps of the running product (use activeProduct).",
+  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. NOT for amounts paid or EMI (use finance) or the delivery steps of the running product (use activeProduct).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),

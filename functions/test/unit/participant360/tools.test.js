@@ -461,6 +461,21 @@ describe("eiflixAccess.project", () => {
   });
 });
 
+describe("purchase: product status counts", () => {
+  test("initiated counted (activated, not started), no 'ready' bucket, unknown values land in other", () => {
+    const P = (id, status) => ({ id, productref: ref(`products/${id}`), status, sequenceorder: 1 });
+    const d = expectLocked(T("purchase").project({
+      pjps: [{ id: "pjp1", journeyref: ref("journey/big"), journeystatus: "ongoing", subscriptionend: ts("2027-01-01T00:00:00Z"),
+        participantproducts: ["a", "b", "c", "d", "e", "f", "gone"].map((x) => ({ participantproductid: x, productref: ref(`products/${x}`) })) }],
+      psps: [P("a", null), P("b", "initiated"), P("c", "ongoing"), P("d", "completed"), P("e", "Shifted"), P("f", "ready")],
+    }, { now: NOW }));
+    expect(d.items[0].counts).toEqual({ products: 7, completed: 1, ongoing: 1, initiated: 1, not_started: 1, cancelled: 0, missing_enrollment: 1, other: 2 });
+    expect(d.counts).toMatchObject({ products: 7, productsCompleted: 1, productsOngoing: 1, productsInitiated: 1, productsNotStarted: 1, productsCancelled: 0, productsOther: 2, missingEnrollments: 1 });
+    expect(d.counts).not.toHaveProperty("productsReady");
+    expect(d.items[0].counts).not.toHaveProperty("ready");
+  });
+});
+
 describe("purchase: eligibleProducts (journey add-ons / upgrades)", () => {
   const catalog = {
     journeys: [
