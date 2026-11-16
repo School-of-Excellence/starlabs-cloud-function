@@ -251,7 +251,8 @@ describe("journeyPlanning.project", () => {
     expect(aug.products[0]).toMatchObject({ participantproductid: "pp_sv", packagename: "uP! Gold", status: "ongoing", startedOnPlan: true, isOverdue: false,
       statusdates: { initiated: "2026-08-20T05:00:00.000Z", ongoing: "2026-08-21T05:00:00.000Z" },
       delivery: { source: "participantdeliverysequence", completedSteps: 1, totalSteps: 3, currentStep: "Session 2", currentStepStatus: "ready" } });
-    expect(aug.content.solarvoice[0]).toEqual({ playlist: "solar voice playlist/sv1", name: "Morning Walk", preferredday: "all", preferredtime: "07:00", completedcontent: 2, completedplaylist: 0 });
+    expect(aug.content.solarvoice[0]).toEqual({ playlist: "solar voice playlist/sv1", name: "Morning Walk", preferredday: "all", preferredtime: "07:00", completedcontent: 2, completedplaylist: 0,
+      liveProgress: { totalItems: 0, watched: 0, completed: null, pct: 0, lastWatched: null, watchedInPlannedMonth: 0 } }); // no sequence / no views in this fixture
     expect(aug.content.eiflix[0]).toMatchObject({ name: "Owning", completedcontent: 0 });
     expect(aug.content.workshop).toEqual([{ ref: "workshopconfiguration/w1", name: "EI Masterclass" }]);
     expect(d.items.find((m) => m.month === "2026-07").lasteditedby).toEqual({ profileid: "EIS_8", name: null });
@@ -260,6 +261,33 @@ describe("journeyPlanning.project", () => {
     expect(oct.products[0].delivery).toEqual({ source: "productToDeliverySequence", completedSteps: 0, totalSteps: 2, currentStep: "B1", currentStepStatus: null }); // no deliverytype -> last option
     expect(d.items.find((m) => m.month === "2026-09").products[0]).toMatchObject({ isOverdue: true, startedOnPlan: null });
     expect(d.items.find((m) => m.month === "2026-06").products[0].startedOnPlan).toBe(true); // 1 Jun IST plan, started 2 Jun
+  });
+  test("live plan progress from content analytics: series / Solar Voice playlist / general content items, completed only where duration is known", () => {
+    const d = expectLocked(JP().project({
+      plans: [{ id: "P_09_2026", lasteditedon: ts("2026-09-01T06:00:00Z"), lasteditedby: "EIS_7",
+        eiflix: [{ playlist: ref("series/s1"), completedcontent: [] }], solarvoice: [{ playlist: ref("solar voice playlist/sv1") }], generalcontent: [{ playlist: ref("content_urls/c1") }] }],
+      names: new Map([
+        ["series/s1", { seriesName: "Owning", sequence: [ref("episodes/e1"), ref("episodes/e2"), ref("episodes/e3")] }],
+        ["solar voice playlist/sv1", { name: "Morning Walk", sequence: [ref("audio/a1"), "a2"] }],
+        ["content_urls/c1", { title: "Article" }],
+      ]),
+      analytics: [
+        { videoid: "e1", totaltimespend: 600, logdate: ts("2026-09-10T05:00:00Z") },
+        { videoid: "e2", totaltimespend: 100, logdate: ts("2026-08-20T05:00:00Z") }, // watched before the planned month
+        { videoid: "e3", totaltimespend: 0, logdate: ts("2026-09-11T05:00:00Z") },   // opened, nothing watched
+        { videoid: "a1", totaltimespend: 50, logdate: ts("2026-09-12T05:00:00Z") },
+        { videoid: "c1", totaltimespend: 30, logdate: ts("2026-09-01T05:00:00Z") },
+        { videoid: "zz", totaltimespend: 999, logdate: ts("2026-09-01T05:00:00Z") }, // not in the plan
+      ],
+      episodes: new Map([["episodes/e1", { duration: 600 }], ["episodes/e2", { duration: 600 }]]),
+    }, { now: NOW }));
+    const sep = d.items.find((m) => m.month === "2026-09");
+    expect(sep.content.eiflix[0].liveProgress).toEqual({ totalItems: 3, watched: 2, completed: 1, pct: 67, lastWatched: "2026-09-10T05:00:00.000Z", watchedInPlannedMonth: 1 });
+    expect(sep.content.solarvoice[0].liveProgress).toEqual({ totalItems: 2, watched: 1, completed: null, pct: 50, lastWatched: "2026-09-12T05:00:00.000Z", watchedInPlannedMonth: 1 });
+    expect(sep.content.generalcontent[0].liveProgress).toMatchObject({ totalItems: 1, watched: 1, completed: null, pct: 100, watchedInPlannedMonth: 1 });
+    expect(sep.contentProgress).toEqual({ totalItems: 6, watched: 4, pct: 67, watchedInPlannedMonth: 3 });
+    expect(d.summary.currentMonth.contentProgress).toEqual(sep.contentProgress);
+    expect(JP().project({ plans: [{ id: "P_09_2026" }] }, { now: NOW }).data.items[0].contentProgress).toBeNull(); // empty plan doc -> no content
   });
   test("expired plan (only past months) and no plan at all", () => {
     const exp = expectLocked(JP().project({ psps: [raw.psps[0]], plans: [raw.plans[1]], names: raw.names }, { now: NOW }));
