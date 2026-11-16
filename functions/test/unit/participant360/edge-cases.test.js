@@ -96,10 +96,12 @@ describe("purchase edge cases", () => {
 });
 
 describe("finance edge cases", () => {
-  test("no Watson participant -> headline says so; payments without purchaseid attach to every purchase; failed payment counted", () => {
+  test("no Watson participant -> headline says so; unlinked payment with 2 purchases stays unallocated (never copied into each); failed payment counted", () => {
     const d = locked(T("finance").project({ participant: null, purchases: [{ id: "A" }, { id: "B" }], payments: [{ id: "p", amount: "100", status: "FAILED" }], schedule: [] }, { now: NOW }));
     expect(d.summary.headline).toMatch(/No Watson finance record/);
-    expect(d.items.map((i) => i.payments.length)).toEqual([1, 1]);
+    expect(d.items.map((i) => i.payments.length)).toEqual([0, 0]);
+    expect(d.summary.unallocatedPayments.map((p) => p.id)).toEqual(["p"]);
+    expect(d.counts.unallocatedPayments).toBe(1);
     expect(d.counts.paymentsFailed).toBe(1);
     expect(d.summary.totalPaid).toBe(0);
   });

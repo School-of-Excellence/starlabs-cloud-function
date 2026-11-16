@@ -25,8 +25,8 @@ tool result that breaks this shape.
 
 | Tool | Filter | Reads |
 |---|---|---|
-| purchase | — | participant metadata, participantjourneyproduct (`participantproducts[]` → enrollments), participantsproduct, journey/products/package. `summary.eligibleProducts` = the basis journey's `addonproducts[]` / `journeyupgrades[]` (free-text, no eligibility rules exist) matched by name to products / journey and to the participant's enrollments. `summary.journeyFamily` = BiG / LYL / FTM / uP / other from the journey name (journey `type` DFU / NDFU / Eco system returned as-is) for reply wording |
-| finance | — | Watson: Participants (`pp_*` = EMI plan), ParticipantPurchases, ParticipantPayments, Payment Schedule — joined by **email** |
+| purchase | — | participant metadata, participantjourneyproduct (`participantproducts[]` → enrollments), participantsproduct, journey/products/package. `summary.eligibleProducts` = the basis journey's `addonproducts[]` / `journeyupgrades[]` (free-text, no eligibility rules exist) matched by name to products / journey and to the participant's enrollments. `summary.journeyFamily` = BiG / LYL / FTM / uP / other from the journey name (journey `type` DFU / NDFU / Eco system returned as-is) for reply wording. `approval` per journey = salesleads.`initialpaymentapproved` via `salesleadsref` (only that flag is read) |
+| finance | — | Watson (joined by **email**): Participants (`pp_*` = EMI plan + totals), ParticipantPurchases (`fee` + `gst` = `gross`, `product`, `purchasestatus` active / upgrade / downgrade / addons / cancelled, `purchasetype`, `installmentstartmonth`), ParticipantPayments (`receipt` + `fee` / `gst`; no purchaseid → allocated only to a single live purchase, else `unallocatedPayments`), Payment Schedule (fields still to confirm). Plus participant metadata `financialstatus` / `financedata` (next EMI) — returned even when Watson is not configured |
 | activeProduct | — | participantsproduct (raw status + every statusdate; `summary.statusBreakdown` counts each status value; active = `ACTIVE_STATUSES`: `ongoing` then `initiated`, operator decision 2026-11-06), participantdeliverysequence, deliverables |
 | journeyPlanning | — | participantsproduct (`tentativestart` = plan month, in IST; `participanttentativedate`), participantplanning (monthly content + `lasteditedon` / `lasteditedby`), content analytics + episodes (LIVE `liveProgress` per planned playlist: series / Solar Voice `sequence[]`, general content item; month `contentProgress`), participantdeliverysequence, productToDeliverySequence (steps of not-yet-activated products), products / package / profile_data names |
 | forms | `status` | `firestore-forms`/formsByClient, quizbyclients |
@@ -42,7 +42,7 @@ tool result that breaks this shape.
 | roles | `includeDenied` | profile_data.role_ref → users_roles, eisroles, dashboard (route ACL) |
 | videoAsk | `kind` | arenavideoask, participantvideoask |
 | evolutionMapping | — | liveevolutionmapping, evolutionmappingvideo, accelerated evolution level, participant AEL, evolutionwishlistlog |
-| systemBilling | — | Watson ledger (variant a — participant side; org-side vendor billing has no data source) |
+| systemBilling | — | Watson ledger (variant a — participant side; org-side vendor billing has no data source). Built from finance.ledgerOf so every payment appears once (incl. unallocated) |
 | profileAuthentication | — | auth.getUser, profile_data, new_user_data, emailOTPs, timeline log, firestore_audit_log, FCM_token |
 
 ## Layout

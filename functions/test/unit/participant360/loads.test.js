@@ -135,6 +135,14 @@ describe("tool.load() against the golden seed", () => {
     const b = await tool("systemBilling").load(PID, opts, { participant });
     expect(b.data.summary).toMatchObject({ headline: expect.stringMatching(/not configured/), variant: "a:participant-ledger" });
   });
+  test("finance: Watson not configured -> StarLabs participant metadata still answers the finance status", async () => {
+    boot({ secrets: {} });
+    dbs.default._store.set("participant metadata", new Map([[PID, { profileid: PID, financialstatus: "defaulted", paymentplan: "emi", currentemi: "18300", financedata: { date: ts("2026-10-05T00:00:00Z"), status: "schedule", computedamount: 18300 } }]]));
+    const d = (await tool("finance").load(PID, opts, { participant })).data;
+    expect(d.summary.headline).toBe("Finance unavailable: Watson service account not configured. · finance status defaulted (participant metadata)");
+    expect(d.summary).toMatchObject({ financialstatus: "defaulted", watsonparticipantid: null, starlabs: { financialstatus: "defaulted", currentemi: 18300, nextEmi: { computedamount: 18300, status: "schedule" } } });
+    expect(d.items).toEqual([]);
+  });
   test("systemBilling: ledger from the same Watson raw", async () => {
     const d = okData(await tool("systemBilling").load(PID, opts, { participant }));
     expect(d.items.map((i) => i.status)).toEqual(["upcoming", "paid"]);

@@ -1,31 +1,50 @@
 /**
- * finance — EMI plan, total paid, purchase value. Watson project (joined by EMAIL, never by profileid:
- * profileid != Watson participantid). Watson `Participants.pp_*` IS the EMI plan.
+ * finance — purchases (with GST split and purchase status), payments, EMI plan, balance and next due.
  *
- * Reads: watson Participants · ParticipantPurchases · ParticipantPayments · Payment Schedule
- * (all by Watson participantid). Requires the WATSON_SERVICE_ACCOUNT secret; without it the tool
- * returns an empty envelope whose headline says so.
- * Field names amount/mode on payments and amount/status on schedule are read defensively (not yet
- * observed on a real doc — see spec §7).
+ * Watson project (joined by EMAIL, never by profileid: profileid != Watson participantid).
+ * Field names are the ones the onboarding screen WRITES into Watson
+ * (starlabs-angular create-watson-profile.component.ts ~1745-1965):
+ *   ParticipantPurchases { fee (base, without GST), gst (18%), gross (fee + gst), originalfee, product (label),
+ *     purchasestatus: active | upgrade | downgrade | addons | cancelled, purchasetype: journey | addons,
+ *     status: "Fully Paid" | "due", cancelled, installmentamount, installmentstartmonth "YYYY-MM", paymentday,
+ *     installmentsData[], purchasedate ("YYYY-MM-DD") / purchasedate_ts, salesperson }
+ *   ParticipantPayments { receipt (amount received incl. GST), fee, gst, date / paymentdate, type, p_type,
+ *     newpaymentamount, scheduleamount, additionalamount, bulkamount } — NO purchaseid: payments are not linked
+ *     to a purchase, so they are allocated only when the link is unambiguous (see allocate()).
+ *   Participants.pp_* = the EMI plan + totals (pp_totalpurchasevalue, pp_totalpaid, pp_balance, pp_status, …).
+ *   Payment Schedule is generated on the Watson side (not in these repos): date / amount / status are still
+ *   read defensively — TO CONFIRM against the Watson code.
+ * Older guessed names (totalPurchaseValue, purchaselabel, amount, installmentstartdate, …) stay as fallbacks.
+ *
+ * StarLabs side (always read, also when Watson is not configured): participant metadata.financialstatus,
+ * paymentplan, lastpaymentdate, pp_totalpaid, pp_totalpurchasevalue, currentemi, financedata (next EMI) —
+ * a copy Watson pushes through dashboardPaymentplanWatsonRequest.
  */
-const { C, docsOf, dbFor } = require("../collection");
+const { C, docsOf, docById, dbFor } = require("../collection");
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
-  toIso, toDay, daysUntil, refId, normalizeStatus, newestFirst, sinceFilter,
+  toIso, toDay, daysUntil, refId, normalizeStatus, newestFirst, sinceFilter, tally,
 } = require("../envelope");
 
 const num = (...vals) => { for (const v of vals) { const n = Number(v); if (v != null && v !== "" && Number.isFinite(n)) return n; } return 0; };
+const numOrNull = (...vals) => { for (const v of vals) { const n = Number(v); if (v != null && v !== "" && Number.isFinite(n)) return n; } return null; };
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
+const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN");
+const isPaid = (p) => p.status === "success" || p.status === "paid";
 
 function projectPayment(p) {
+  const amount = num(p.receipt, p.amount, p.paidamount, p.paymentamount);
+  const fee = numOrNull(p.fee), gst = numOrNull(p.gst);
   return {
     id: p.id,
     paymentdate: toIso(first(p.paymentdate, p.date, p.paidon, p.created)),
-    amount: num(p.amount, p.paidamount, p.paymentamount),
+    amount, fee, gst,
     mode: first(p.paymentmode, p.mode, p.method),
+    type: p.type ?? null, ptype: p.p_type ?? null,
     status: normalizeStatus(first(p.status, p.paymentstatus, "success")),
     installmentNo: first(p.installmentno, p.installmentNo, p.emino) ?? null,
     purchaseid: first(p.purchaseid, refId(p.purchaseref)),
+    applied: { newpayment: num(p.newpaymentamount), schedule: num(p.scheduleamount), additional: num(p.additionalamount), bulk: num(p.bulkamount) },
   };
 }
 
@@ -43,22 +62,54 @@ function projectSchedule(s, now) {
   };
 }
 
-function projectPurchase(pu, payments, schedule, now) {
-  const pays = payments.filter((p) => !p.purchaseid || p.purchaseid === pu.id);
-  const sch = schedule.filter((s) => !s.purchaseid || s.purchaseid === pu.id);
-  const paid = pays.filter((p) => p.status === "success" || p.status === "paid").reduce((a, p) => a + p.amount, 0);
-  const value = num(pu.totalPurchaseValue, pu.totalpurchasevalue, pu.purchasevalue, pu.amount);
+/**
+ * Rows carry purchaseid only when Watson links them. Unlinked rows go to the single live purchase when there
+ * is exactly one; otherwise they stay unallocated (they are NOT copied into every purchase any more).
+ */
+function allocate(rows, purchases) {
+  const live = purchases.filter((pu) => pu.cancelled !== true && pu.purchasestatus !== "cancelled");
+  const single = live.length === 1 ? live[0].id : purchases.length === 1 ? purchases[0].id : null;
+  const by = new Map(purchases.map((pu) => [pu.id, []]));
+  const unallocated = [];
+  for (const r of rows) {
+    const target = r.purchaseid && by.has(r.purchaseid) ? r.purchaseid : !r.purchaseid ? single : null;
+    if (target) by.get(target).push(r); else unallocated.push(r);
+  }
+  return { by, unallocated };
+}
+
+function projectPurchase(pu, pays, sch) {
+  const fee = numOrNull(pu.fee), gst = numOrNull(pu.gst);
+  const gross = numOrNull(pu.gross) ?? (fee != null ? fee + (gst ?? 0) : null);
+  const value = gross ?? num(pu.totalPurchaseValue, pu.totalpurchasevalue, pu.purchasevalue, pu.amount);
+  const purchasestatus = pu.purchasestatus ?? null;
+  const cancelled = pu.cancelled === true || purchasestatus === "cancelled";
+  const paidRows = pays.filter(isPaid);
+  const paid = paidRows.reduce((a, p) => a + p.amount, 0);
+  const paidFee = paidRows.every((p) => p.fee != null) && paidRows.length ? paidRows.reduce((a, p) => a + p.fee, 0) : null;
+  const paidGst = paidRows.every((p) => p.gst != null) && paidRows.length ? paidRows.reduce((a, p) => a + p.gst, 0) : null;
+  const hasEmi = pu.installmentamount != null || pu.installmentstartmonth || pu.installmentstartdate || pu.installmentatend != null;
   return {
-    id: pu.id, purchasedate: toIso(pu.purchasedate), purchaselabel: pu.purchaselabel ?? null,
+    id: pu.id,
+    purchasedate: toIso(first(pu.purchasedate_ts, pu.purchasedate)),
+    product: first(pu.product, pu.purchaselabel), purchaselabel: first(pu.product, pu.purchaselabel),
+    purchasestatus, purchasetype: pu.purchasetype ?? null,
     journeytype: pu.journeytype ?? null, journey: pu.journey ?? null,
-    status: pu.cancelled ? "cancelled" : normalizeStatus(first(pu.status, "active")), cancelled: pu.cancelled === true,
+    status: cancelled ? "cancelled" : normalizeStatus(first(pu.status, "active")), cancelled,
     addons: Array.isArray(pu.addons) ? pu.addons : [],
-    purchaseValue: value, paid, balance: Math.max(0, value - paid),
-    emi: pu.installmentstartdate || pu.installmentatend != null ? {
-      installmentstartdate: toIso(pu.installmentstartdate), installmentatend: pu.installmentatend === true,
-      installmentAmount: num(pu.installmentamount, pu.emiamount), installmentsPaid: pays.length,
+    fee, gst, gross, gstRatePct: fee && gst != null ? Math.round((gst / fee) * 100) : null,
+    originalfee: numOrNull(pu.originalfee),
+    purchaseValue: value, paid, balance: Math.max(0, value - paid), paidFee, paidGst,
+    salesperson: pu.salesperson ?? null,
+    emi: hasEmi ? {
+      installmentAmount: num(pu.installmentamount, pu.emiamount),
+      installmentstartmonth: pu.installmentstartmonth ?? (toIso(pu.installmentstartdate)?.slice(0, 7) ?? null),
+      paymentday: pu.paymentday ?? null, installmentatend: pu.installmentatend === true,
+      plannedInstallments: Array.isArray(pu.installmentsData) ? pu.installmentsData.length : null,
+      installmentsPaid: pays.length,
       installmentsDue: sch.filter((s) => s.status === "upcoming" || s.status === "overdue").length,
     } : null,
+    cancel: cancelled ? { amount: numOrNull(pu.purchasecancelamount), date: toIso(pu.purchasecanceldate) } : null,
     downgradeoweus: num(pu.downgradeoweus), upgradefromwatsonpurchaseid: pu.upgradefromwatsonpurchaseid ?? null,
     counts: { payments: pays.length, scheduleUpcoming: sch.filter((s) => s.status === "upcoming").length, schedulePaid: sch.filter((s) => s.status === "paid").length, scheduleOverdue: sch.filter((s) => s.status === "overdue").length },
     payments: newestFirst(pays, "paymentdate"),
@@ -66,55 +117,102 @@ function projectPurchase(pu, payments, schedule, now) {
   };
 }
 
-/** Pure projection. raw = { participant (Watson doc), purchases[], payments[], schedule[] } */
+/** StarLabs participant metadata copy of the finance state (written by dashboardPaymentplanWatsonRequest). */
+function starlabsFinance(pmd) {
+  if (!pmd) return null;
+  const fd = pmd.financedata && typeof pmd.financedata === "object" ? pmd.financedata : null;
+  return {
+    source: "participant metadata",
+    financialstatus: pmd.financialstatus ?? null, paymentplan: pmd.paymentplan ?? null,
+    lastpaymentdate: toIso(pmd.lastpaymentdate), totalpaid: numOrNull(pmd.pp_totalpaid), totalpurchasevalue: numOrNull(pmd.pp_totalpurchasevalue),
+    currentemi: numOrNull(pmd.currentemi), minimumpayment: numOrNull(pmd.minimumpayment),
+    nextEmi: fd ? {
+      date: toIso(fd.date), status: fd.status ?? null, computedamount: numOrNull(fd.computedamount), scheduleamount: numOrNull(fd.scheduleamount),
+      receipt: numOrNull(fd.receipt), newpaymentamount: numOrNull(fd.newpaymentamount), additionalamount: numOrNull(fd.additionalamount),
+    } : null,
+  };
+}
+
+/** Pure ledger used by finance AND systemBilling: every payment / schedule row exactly once. */
+function ledgerOf(raw, now) {
+  const payments = (raw.payments || []).map(projectPayment);
+  const schedule = (raw.schedule || []).map((s) => projectSchedule(s, now));
+  const purchasesRaw = raw.purchases || [];
+  const payAlloc = allocate(payments, purchasesRaw), schAlloc = allocate(schedule, purchasesRaw);
+  const purchases = purchasesRaw.map((pu) => projectPurchase(pu, payAlloc.by.get(pu.id) || [], schAlloc.by.get(pu.id) || []));
+  return { payments, schedule, purchases, unallocatedPayments: payAlloc.unallocated, unallocatedSchedule: schAlloc.unallocated };
+}
+
+/** Pure projection. raw = { participant (Watson doc), purchases[], payments[], schedule[], pmd? (StarLabs), watsonNote? } */
 function project(raw, opts = {}) {
   const { limit, since, now } = parseOptions(opts);
   const w = raw.participant || {};
-  const payments = (raw.payments || []).map(projectPayment);
-  const schedule = (raw.schedule || []).map((s) => projectSchedule(s, now));
-  let purchases = (raw.purchases || []).map((pu) => projectPurchase(pu, payments, schedule, now));
-  purchases = newestFirst(purchases, "purchasedate");
+  const sl = starlabsFinance(raw.pmd);
+  const led = ledgerOf(raw, now);
+  let purchases = newestFirst(led.purchases, "purchasedate");
   const total = purchases.length;
+  const live = purchases.filter((p) => !p.cancelled);
+  const current = live[0] || null;
   purchases = sinceFilter(purchases, "purchasedate", since).slice(0, limit);
 
-  const upcoming = schedule.filter((s) => s.status === "upcoming").sort((a, b) => (a.date || "").localeCompare(b.date || ""));
-  const totalValue = num(w.pp_totalpurchasevalue, purchases.reduce((a, p) => a + p.purchaseValue, 0));
-  const totalPaid = num(w.pp_totalpaid, payments.reduce((a, p) => a + (p.status === "success" || p.status === "paid" ? p.amount : 0), 0));
+  const upcoming = led.schedule.filter((s) => s.status === "upcoming").sort((a, b) => (a.date || "").localeCompare(b.date || ""));
+  const paidRows = led.payments.filter(isPaid);
+  const totalValue = num(w.pp_totalpurchasevalue, live.reduce((a, p) => a + p.purchaseValue, 0));
+  const totalPaid = num(w.pp_totalpaid, paidRows.reduce((a, p) => a + p.amount, 0));
   const balance = num(w.pp_balance, Math.max(0, totalValue - totalPaid));
+  const sumOrNull = (rows, k) => (rows.length && rows.every((r) => r[k] != null) ? rows.reduce((a, r) => a + r[k], 0) : null);
+  const totalFee = sumOrNull(live, "fee"), totalGst = sumOrNull(live, "gst");
+  const paidFee = sumOrNull(paidRows, "fee"), paidGst = sumOrNull(paidRows, "gst");
   const next = upcoming[0] || null;
+  const financialstatus = sl?.financialstatus ?? null;
+
   const head = raw.participant
-    ? `Purchase value ₹${totalValue.toLocaleString("en-IN")}, paid ₹${totalPaid.toLocaleString("en-IN")}, balance ₹${balance.toLocaleString("en-IN")}` +
-      (w.pp_status ? ` · EMI ${w.pp_status} (${w.pp_frequency || "?"}, ₹${num(w.pp_installmentamount).toLocaleString("en-IN")}, ${num(w.pp_installmentspaid)} paid / ${num(w.pp_installmentsdue)} due)` : " · no EMI plan") +
-      (next ? ` · next due ${toDay(next.date)} ₹${next.amount.toLocaleString("en-IN")}` : "")
-    : "No Watson finance record for this email.";
+    ? `Purchase value ${inr(totalValue)}${totalFee != null && totalGst != null ? ` (${inr(totalFee)} + ${inr(totalGst)} GST)` : ""}, paid ${inr(totalPaid)}${paidFee != null && paidGst != null ? ` (${inr(paidFee)} + ${inr(paidGst)} GST)` : ""}, balance ${inr(balance)}` +
+      (w.pp_status ? ` · EMI ${w.pp_status} (${w.pp_frequency || "?"}, ${inr(num(w.pp_installmentamount))}, ${num(w.pp_installmentspaid)} paid / ${num(w.pp_installmentsdue)} due)` : " · no EMI plan") +
+      (next ? ` · next due ${toDay(next.date)} ${inr(next.amount)}` : "") +
+      (current ? ` · latest purchase ${current.product || current.id} (${current.purchasestatus || current.status})` : "") +
+      (financialstatus ? ` · finance status ${financialstatus}` : "")
+    : `${raw.watsonNote || "No Watson finance record for this participant."}${financialstatus ? ` · finance status ${financialstatus} (participant metadata)` : ""}`;
 
   return envelope({
     now,
     summary: {
       headline: head,
-      watsonparticipantid: w.id ?? null, customerstatus: w.customerstatus ?? null, currency: "INR",
+      watsonparticipantid: w.id ?? null, customerstatus: w.customerstatus ?? null, financialstatus, currency: "INR",
       totalPurchaseValue: totalValue, totalPaid, balance,
+      totalFee, totalGst, paidFee, paidGst,
+      currentPurchase: current ? {
+        id: current.id, product: current.product, purchasestatus: current.purchasestatus, purchasetype: current.purchasetype, purchasedate: current.purchasedate,
+        fee: current.fee, gst: current.gst, gross: current.gross, installmentAmount: current.emi?.installmentAmount ?? null, installmentstartmonth: current.emi?.installmentstartmonth ?? null,
+      } : null,
+      purchaseStatuses: tally(led.purchases.map((p) => ({ s: p.purchasestatus ?? "unknown" })), "s"),
       emiStatus: w.pp_status ?? null, emiFrequency: w.pp_frequency ?? null,
       installmentAmount: num(w.pp_installmentamount), installmentsPaid: num(w.pp_installmentspaid), installmentsDue: num(w.pp_installmentsdue),
-      currentEmi: num(w.currentemi), paymentDay: w.pp_paymentday ?? null,
+      currentEmi: num(w.currentemi, sl?.currentemi), paymentDay: w.pp_paymentday ?? null,
       nextDueDate: next ? next.date : null, nextDueAmount: next ? next.amount : null, daysUntilNextDue: next ? daysUntil(next.date, now) : null,
       lastPaymentDate: toIso(first(w.lastpaymentdate, w.pp_lastpayment)),
       nachReceived: w.nachrecieved === true, paymentCommitment: w.paymentcommitment ?? null, paymentCommitmentUpdatedAt: toIso(w.paymentcommitmentupdateddate),
       firstpurchasedate: toIso(w.firstpurchasedate), recentpurchasedate: toIso(w.recentpurchasedate),
       billingname: w.billingname ?? null, billingemail: w.billingemail ?? null, billingnumber: w.billingnumber ?? null,
       billingaddress: w.billingaddress ?? null, gstno: w.gstno ?? null, tdsenabled: w.tdsenabled === true,
+      starlabs: sl,
+      unallocatedPayments: led.unallocatedPayments,
     },
     counts: {
       total,
-      purchasesActive: purchases.filter((p) => p.status === "active").length,
-      purchasesCompleted: purchases.filter((p) => p.status === "completed").length,
-      purchasesCancelled: purchases.filter((p) => p.cancelled).length,
-      payments: payments.length,
-      paymentsSuccess: payments.filter((p) => p.status === "success" || p.status === "paid").length,
-      paymentsFailed: payments.filter((p) => p.status === "failed").length,
+      purchasesActive: led.purchases.filter((p) => !p.cancelled && (p.purchasestatus ?? "active") !== "downgrade").length,
+      purchasesCompleted: led.purchases.filter((p) => p.status === "completed" || p.status === "fully_paid").length,
+      purchasesCancelled: led.purchases.filter((p) => p.cancelled).length,
+      upgrades: led.purchases.filter((p) => p.purchasestatus === "upgrade").length,
+      downgrades: led.purchases.filter((p) => p.purchasestatus === "downgrade").length,
+      addonPurchases: led.purchases.filter((p) => p.purchasestatus === "addons" || p.purchasetype === "addons").length,
+      payments: led.payments.length,
+      paymentsSuccess: paidRows.length,
+      paymentsFailed: led.payments.filter((p) => p.status === "failed").length,
+      unallocatedPayments: led.unallocatedPayments.length,
       scheduleUpcoming: upcoming.length,
-      schedulePaid: schedule.filter((s) => s.status === "paid").length,
-      scheduleOverdue: schedule.filter((s) => s.status === "overdue").length,
+      schedulePaid: led.schedule.filter((s) => s.status === "paid").length,
+      scheduleOverdue: led.schedule.filter((s) => s.status === "overdue").length,
     },
     items: purchases,
   });
@@ -144,18 +242,22 @@ async function loadRaw(participant) {
 
 async function load(profileid, opts = {}, ctx = {}) {
   const { now } = parseOptions(opts);
-  if (!dbFor(C.W_PARTICIPANTS)) return emptyEnvelope("Finance unavailable: Watson service account not configured.", now);
-  const participant = ctx.participant || { profileid, email: null };
-  const raw = await loadRaw(participant);
-  if (!raw) return emptyEnvelope("No Watson finance record for this participant.", now);
-  return project(raw, opts);
+  const pmd = await docById(C.PMD, profileid).catch(() => null);
+  const sl = starlabsFinance(pmd);
+  const watsonOn = !!dbFor(C.W_PARTICIPANTS);
+  const raw = watsonOn ? await loadRaw(ctx.participant || { profileid, email: null }) : null;
+  if (raw) return project({ ...raw, pmd }, opts);
+  const note = watsonOn ? "No Watson finance record for this participant." : "Finance unavailable: Watson service account not configured.";
+  // StarLabs copy still answers "what is their finance status" when Watson cannot be read
+  if (sl) return project({ participant: null, purchases: [], payments: [], schedule: [], pmd, watsonNote: note }, opts);
+  return emptyEnvelope(note, now);
 }
 
 module.exports = Object.freeze({
   name: "finance",
-  description: "EMI plan, total paid, purchase value, balance, next due date and the full purchase / payment / schedule ledger from Watson (finance system). Joined by email. NOT for what products are in the package (use purchase).",
+  description: "Purchases from Watson (fee + GST = gross, product, purchase status active | upgrade | downgrade | addons | cancelled), payments (receipt with GST split), EMI plan (pp_*), balance, next due, plus the StarLabs finance status (participant metadata.financialstatus, next EMI) — the StarLabs part is returned even when Watson is not configured. NOT for what products are in the package (use purchase).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name],
+  sources: [C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name, C.PMD.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
-  load, loadRaw, project, findWatsonParticipant,
+  load, loadRaw, project, findWatsonParticipant, ledgerOf, starlabsFinance, allocate,
 });

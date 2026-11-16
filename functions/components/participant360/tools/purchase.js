@@ -77,6 +77,20 @@ function subscriptionStatus(startIso, endIso, now) {
   return "active";
 }
 
+/**
+ * "Approved by the team": salesleads.initialpaymentapproved, set on the onboarding screen (create-watson-profile
+ * approve button; the sales-lead list shows true = verified, false = pending). Reached through
+ * participantjourneyproduct.salesleadsref. ONLY this flag is read from the sales lead — nothing else leaves.
+ */
+function approvalOf(pjp, names) {
+  const path = refPath(pjp.salesleadsref);
+  if (!path) return { status: "no_sales_lead", initialpaymentapproved: null };
+  const lead = names.get(path);
+  if (!lead) return { status: "sales_lead_missing", initialpaymentapproved: null };
+  const v = lead.initialpaymentapproved;
+  return { status: v === true ? "approved" : v === false ? "pending" : "not_set", initialpaymentapproved: typeof v === "boolean" ? v : null };
+}
+
 function projectJourney(pjp, enrollments, names, pmd, linked, now) {
   const products = (pjp.participantproducts || []).map((pp) => {
     const psp = enrollments.get(pp.participantproductid);
@@ -93,6 +107,7 @@ function projectJourney(pjp, enrollments, names, pmd, linked, now) {
     journeytype: pjp.journeytype ?? null, journeystatus: status, isActive: ACTIVE_JOURNEY_STATUS.has(status),
     onboarded: pjp.onboarded === true, onboardedtime: toIso(pjp.onboardedtime),
     purchasedate: toIso(pjp.purchasedate), purchaseref: refPath(pjp.purchaseref), salesleadsref: refPath(pjp.salesleadsref),
+    approval: approvalOf(pjp, names),
     paymentplan: pjp.paymentplan ?? null, salesperson: pjp.salesperson ?? null,
     subscriptionstart: start, subscriptionend: end,
     subscriptionStatus: subscriptionStatus(start, end, now), daysRemaining: Math.max(0, daysUntil(end, now) ?? 0),
@@ -208,6 +223,7 @@ function project(raw, opts = {}) {
       headline: head,
       activeJourneyId: a ? a.participantjourneyproductid : null, activeJourneyName: a ? a.journeyname : null,
       journeystatus: a ? a.journeystatus : null, subscriptionStatus: a ? a.subscriptionStatus : null,
+      approval: a ? a.approval : null,
       subscriptionstart: a ? a.subscriptionstart : null, subscriptionend: a ? a.subscriptionend : null,
       daysRemaining: a ? a.daysRemaining : null, packagename: a ? a.package.packagename : null,
       customerstatus: pmd?.customerstatus ?? null, onboarded: a ? a.onboarded : null,
@@ -236,7 +252,7 @@ async function load(profileid, opts = {}) {
   ]);
   if (!pjps.length && !psps.length) return emptyEnvelope("No journey purchase on record for this profile.", parseOptions(opts).now);
   const refs = [];
-  for (const j of pjps) { refs.push(j.journeyref); for (const pp of j.participantproducts || []) refs.push(pp.productref); }
+  for (const j of pjps) { refs.push(j.journeyref, j.salesleadsref); for (const pp of j.participantproducts || []) refs.push(pp.productref); }
   for (const e of psps) refs.push(e.productref, e.packageref);
   // journey + products catalogues (small reference collections) to match add-on / upgrade names
   const [names, journeys, products] = await Promise.all([
@@ -251,7 +267,7 @@ module.exports = Object.freeze({
   name: "purchase",
   description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. NOT for amounts paid or EMI (use finance) or the delivery steps of the running product (use activeProduct).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name],
+  sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name, C.SALES_LEADS.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
   load, project, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, JOURNEY_FAMILIES,
 });

@@ -590,6 +590,24 @@ describe("purchase: product status counts", () => {
   });
 });
 
+describe("purchase: approved by the team (salesleads.initialpaymentapproved)", () => {
+  test("approved / pending / not set / missing lead / no lead; only the flag leaves the sales lead", () => {
+    const J = (id, lead) => ({ id, journeyref: ref("journey/big"), journeystatus: id === "a" ? "ongoing" : "completed", subscriptionend: ts("2027-05-01T00:00:00Z"), salesleadsref: lead ? ref(`salesleads/${lead}`) : undefined, participantproducts: [] });
+    const names = new Map([
+      ["salesleads/L1", { initialpaymentapproved: true, name: "Sagar", phone: "+91999" }],
+      ["salesleads/L2", { initialpaymentapproved: false }],
+      ["salesleads/L3", { notes: "no flag" }],
+    ]);
+    const d = expectLocked(T("purchase").project({ pjps: [J("a", "L1"), J("b", "L2"), J("c", "L3"), J("d", "L404"), J("e", null)], names }, { now: NOW }));
+    expect(Object.fromEntries(d.items.map((j) => [j.participantjourneyproductid, j.approval]))).toEqual({
+      a: { status: "approved", initialpaymentapproved: true }, b: { status: "pending", initialpaymentapproved: false },
+      c: { status: "not_set", initialpaymentapproved: null }, d: { status: "sales_lead_missing", initialpaymentapproved: null }, e: { status: "no_sales_lead", initialpaymentapproved: null },
+    });
+    expect(d.summary.approval).toEqual({ status: "approved", initialpaymentapproved: true }); // the active journey's
+    expect(JSON.stringify(d)).not.toMatch(/\+91999|Sagar|no flag/);
+  });
+});
+
 describe("purchase: eligibleProducts (journey add-ons / upgrades)", () => {
   const catalog = {
     journeys: [
@@ -859,6 +877,52 @@ describe("evolutionMapping.project", () => {
     expect(d.items.filter((i) => i.kind === "ael").map((l) => [l.level, l.achieved, l.isCurrent])).toEqual([[1, true, false], [2, true, true], [3, false, false]]);
     expect(d.summary).toMatchObject({ currentael: 2, currentLevelName: "Aligned", crossovermetric: 0.62, liveMappingTitle: "Map 2026" });
     expect(d.counts).toMatchObject({ total: 5, mappings: 1, videos: 2, videosDeleted: 1, aelLevels: 3, aelAchieved: 2, wishlist: 1 });
+  });
+});
+
+describe("finance: real Watson field names (as create-watson-profile writes them)", () => {
+  const W = { id: "W1", pp_totalpurchasevalue: 560500, pp_totalpaid: 452600, pp_balance: 107900, pp_status: "ongoing", pp_frequency: "monthly", pp_installmentamount: 18300, pp_installmentspaid: 10, pp_installmentsdue: 6 };
+  const UP = { id: "P_up", fee: 475000, gst: 85500, gross: 560500, originalfee: 500000, product: "CPM Continuity", purchasestatus: "upgrade", purchasetype: "journey", status: "due",
+    installmentamount: 18300, installmentstartmonth: "2026-06", paymentday: 5, installmentsData: [{}, {}, {}], purchasedate: "2026-05-10", purchasedate_ts: ts("2026-05-10T00:00:00Z"), salesperson: "Ravi" };
+  const OLD = { id: "P_old", fee: 365000, gst: 65700, gross: 430700, product: "uP! Journey", cancelled: true, purchasestatus: "cancelled", purchasecancelamount: 365000, purchasedate: "2025-03-01" };
+  const ADD = { id: "P_add", fee: 8475, gst: 1525, gross: 10000, product: "uP + CPM extension advance", purchasestatus: "addons", purchasetype: "addons", status: "due", purchasedate: "2026-10-20", purchasedate_ts: ts("2026-10-20T00:00:00Z") };
+  const R0 = { id: "R0", receipt: 100000, fee: 84746, gst: 15254, date: "2026-05-10", paymentdate: ts("2026-05-10T00:00:00Z"), type: "tokenpayment", p_type: "newpayment", newpaymentamount: 100000 };
+  const R1 = { id: "R1", receipt: 18300, fee: 15508, gst: 2792, date: "2026-10-05", paymentdate: ts("2026-10-05T00:00:00Z"), type: "emi", p_type: "schedule", scheduleamount: 18300 };
+  const PMD = { financialstatus: "regular", paymentplan: "emi", currentemi: "18300", pp_totalpaid: "452600", pp_totalpurchasevalue: "560500", lastpaymentdate: ts("2026-10-05T00:00:00Z"),
+    financedata: { date: ts("2026-11-05T00:00:00Z"), status: "schedule", computedamount: 18300, scheduleamount: 18300 } };
+
+  test("purchase: fee + GST = gross, product label, purchasestatus, EMI start month; payment receipt with GST split", () => {
+    const d = expectLocked(T("finance").project({ participant: W, purchases: [UP], payments: [R0, R1], schedule: [], pmd: PMD }, { now: NOW }));
+    expect(d.items[0]).toMatchObject({
+      id: "P_up", product: "CPM Continuity", purchasestatus: "upgrade", purchasetype: "journey", status: "due", cancelled: false,
+      fee: 475000, gst: 85500, gross: 560500, gstRatePct: 18, originalfee: 500000, purchaseValue: 560500, salesperson: "Ravi",
+      paid: 118300, paidFee: 100254, paidGst: 18046, balance: 442200, purchasedate: "2026-05-10T00:00:00.000Z",
+      emi: { installmentAmount: 18300, installmentstartmonth: "2026-06", paymentday: 5, plannedInstallments: 3, installmentsPaid: 2 },
+    }); // single live purchase -> the unlinked receipts are allocated to it
+    expect(d.items[0].payments[0]).toMatchObject({ id: "R1", amount: 18300, fee: 15508, gst: 2792, type: "emi", ptype: "schedule", applied: { schedule: 18300 } });
+    expect(d.summary).toMatchObject({ totalPurchaseValue: 560500, totalPaid: 452600, balance: 107900, totalFee: 475000, totalGst: 85500, paidFee: 100254, paidGst: 18046, installmentAmount: 18300,
+      financialstatus: "regular", currentPurchase: { id: "P_up", product: "CPM Continuity", purchasestatus: "upgrade", fee: 475000, gst: 85500, gross: 560500, installmentstartmonth: "2026-06" } });
+    expect(d.summary.headline).toMatch(/^Purchase value ₹5,60,500 \(₹4,75,000 \+ ₹85,500 GST\), paid ₹4,52,600 \(₹1,00,254 \+ ₹18,046 GST\), balance ₹1,07,900 · EMI ongoing/);
+    expect(d.summary.headline).toMatch(/latest purchase CPM Continuity \(upgrade\) · finance status regular$/);
+  });
+  test("several purchases: unlinked payments are NOT copied into each; cancelled / upgrade / addons counted; StarLabs finance block", () => {
+    const d = expectLocked(T("finance").project({ participant: W, purchases: [UP, OLD, ADD], payments: [R0, R1], schedule: [], pmd: PMD }, { now: NOW }));
+    expect(d.items.map((p) => [p.id, p.purchasestatus, p.payments.length])).toEqual([["P_add", "addons", 0], ["P_up", "upgrade", 0], ["P_old", "cancelled", 0]]);
+    expect(d.items.find((p) => p.id === "P_old")).toMatchObject({ status: "cancelled", cancel: { amount: 365000 } });
+    expect(d.summary.unallocatedPayments.map((p) => p.id)).toEqual(["R0", "R1"]);
+    expect(d.summary.purchaseStatuses).toEqual({ upgrade: 1, cancelled: 1, addons: 1 });
+    expect(d.summary).toMatchObject({ totalFee: 483475, totalGst: 87025, currentPurchase: { id: "P_add", purchasestatus: "addons" } }); // cancelled purchase left out of the totals
+    expect(d.counts).toMatchObject({ total: 3, purchasesCancelled: 1, upgrades: 1, addonPurchases: 1, payments: 2, paymentsSuccess: 2, unallocatedPayments: 2 });
+    expect(d.summary.starlabs).toEqual({
+      source: "participant metadata", financialstatus: "regular", paymentplan: "emi", lastpaymentdate: "2026-10-05T00:00:00.000Z", totalpaid: 452600, totalpurchasevalue: 560500,
+      currentemi: 18300, minimumpayment: null,
+      nextEmi: { date: "2026-11-05T00:00:00.000Z", status: "schedule", computedamount: 18300, scheduleamount: 18300, receipt: null, newpaymentamount: null, additionalamount: null },
+    });
+  });
+  test("systemBilling uses the shared ledger: every payment once, unallocated ones included", () => {
+    const d = expectLocked(T("systemBilling").project({ participant: W, purchases: [UP, ADD], payments: [R0, R1], schedule: [] }, { now: NOW }));
+    expect(d.items.map((i) => [i.id, i.amount, i.gst, i.purchaseid])).toEqual([["R1", 18300, 2792, null], ["R0", 100000, 15254, null]]);
+    expect(d.counts).toMatchObject({ total: 2, paid: 2 });
   });
 });
 

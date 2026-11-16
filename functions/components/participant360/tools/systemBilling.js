@@ -17,12 +17,15 @@ const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN");
 function project(raw, opts = {}) {
   const { limit, since, now } = parseOptions(opts);
   const fin = finance.project(raw, { ...opts, limit: 1000, since: null }).data;
-  const purchases = fin.items;
+  // every payment / schedule row exactly once (Watson payments carry no purchaseid, so per-purchase lists can't be summed)
+  const led = finance.ledgerOf(raw, now);
   const rows = [];
-  for (const pu of purchases) {
-    for (const p of pu.payments) rows.push({ kind: "payment", id: p.id, date: p.paymentdate, amount: p.amount, installmentNo: p.installmentNo, purchaseid: pu.id, purchaselabel: pu.purchaselabel, mode: p.mode, status: p.status === "failed" ? "failed" : "paid", paidAt: p.paymentdate, paymentId: p.id });
-    for (const s of pu.schedule) if (s.status !== "paid") rows.push({ kind: "payment", id: `sch_${pu.id}_${s.installmentNo ?? s.date}`, date: s.date, amount: s.amount, installmentNo: s.installmentNo, purchaseid: pu.id, purchaselabel: pu.purchaselabel, mode: fin.summary.paymentCommitment, status: s.status, paidAt: null, paymentId: null });
+  for (const pu of led.purchases) {
+    for (const p of pu.payments) rows.push({ kind: "payment", id: p.id, date: p.paymentdate, amount: p.amount, fee: p.fee, gst: p.gst, installmentNo: p.installmentNo, purchaseid: pu.id, purchaselabel: pu.product, mode: p.mode ?? p.type, status: p.status === "failed" ? "failed" : "paid", paidAt: p.paymentdate, paymentId: p.id });
+    for (const s of pu.schedule) if (s.status !== "paid") rows.push({ kind: "payment", id: `sch_${pu.id}_${s.installmentNo ?? s.date}`, date: s.date, amount: s.amount, fee: null, gst: null, installmentNo: s.installmentNo, purchaseid: pu.id, purchaselabel: pu.product, mode: fin.summary.paymentCommitment, status: s.status, paidAt: null, paymentId: null });
   }
+  for (const p of led.unallocatedPayments) rows.push({ kind: "payment", id: p.id, date: p.paymentdate, amount: p.amount, fee: p.fee, gst: p.gst, installmentNo: p.installmentNo, purchaseid: null, purchaselabel: null, mode: p.mode ?? p.type, status: p.status === "failed" ? "failed" : "paid", paidAt: p.paymentdate, paymentId: p.id });
+  for (const s of led.unallocatedSchedule) if (s.status !== "paid") rows.push({ kind: "payment", id: `sch_unallocated_${s.installmentNo ?? s.date}`, date: s.date, amount: s.amount, fee: null, gst: null, installmentNo: s.installmentNo, purchaseid: null, purchaselabel: null, mode: fin.summary.paymentCommitment, status: s.status, paidAt: null, paymentId: null });
   const all = newestFirst(rows, "date");
   const total = all.length;
   const items = sinceFilter(all, "date", since).slice(0, limit);
