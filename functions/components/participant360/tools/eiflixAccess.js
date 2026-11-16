@@ -112,7 +112,8 @@ function project(raw, opts = {}) {
     const id = String(t.id);
     const held = current.includes(id), exp = ev.expected.find((e) => e.tierid === id) || null;
     return { kind: "tier", tierid: id, name: nameOf(t), status: held ? "held" : exp ? "expected_not_held" : "locked", expectedReason: exp?.reason ?? null,
-      eligibilitymessage: t.tiereligibilitymessage || null, upgrademessage: t.tierUpgrademessage || null };
+      eligibilitymessage: t.tiereligibilitymessage || null, upgrademessage: t.tierUpgrademessage || null,
+      customersupport: (Array.isArray(t.customersupport) ? t.customersupport : []).map((s) => String(s).trim()).filter(Boolean) };
   }).sort((a, b) => ["held", "expected_not_held", "locked"].indexOf(a.status) - ["held", "expected_not_held", "locked"].indexOf(b.status));
 
   const ruleItems = ev.results.map((r) => ({
@@ -154,6 +155,27 @@ function project(raw, opts = {}) {
   const inProg = eligible.filter((s) => s.status === "inProgress"), done = eligible.filter((s) => s.status === "completed"), notStarted = eligible.filter((s) => s.status === "notStarted");
   const expiredPl = playlistItems.filter((p) => p.isExpired).length;
   const locked = tierItems.filter((t) => t.status === "locked");
+  // Support guidance stored on the tier records (tier.customersupport[], Add Tier screen) for the tiers they hold
+  const supportGuidance = current.flatMap((t) => {
+    const d = tiers.get(String(t));
+    return (Array.isArray(d?.customersupport) ? d.customersupport : []).map((s) => String(s).trim()).filter(Boolean).map((text) => ({ tierid: t, tier: tierName(t), text }));
+  });
+  // Team actions: REPORTED only — this tool never changes a tier or a playlist.
+  const teamActions = [];
+  if (mismatch) {
+    teamActions.push({
+      action: "correct_tier", who: "team", where: "Content > Participant Tier Access",
+      detail: `Tier is ${current.length ? tn(current).join(", ") : "none"}; the rules give ${tn(expectedIds).join(", ")}. Correct it there, or re-trigger the tier update (it re-runs on any profile / journey / product change).`,
+      current: tn(current), expected: tn(expectedIds),
+    });
+  }
+  for (const p of playlistItems.filter((x) => x.isExpired)) {
+    teamActions.push({
+      action: "extend_playlist", who: "team", where: "App Engagement > Manage Recommended Playlist",
+      detail: `Playlist "${p.title || p.playlistid}" expired on ${p.expiredate ? p.expiredate.slice(0, 10) : "?"} — extend its expiry date if the participant still needs it.`,
+      playlistid: p.playlistid, title: p.title, expiredate: p.expiredate,
+    });
+  }
   const head = [
     `Tier ${current.length ? tn(current).join(", ") : "none"}${mismatch ? ` — MISMATCH: rules give ${tn(expectedIds).join(", ")}` : " (matches the rules)"}`,
     `${pmd.activejourney ? "active" : "NOT active"} subscriber${basisName || ev.basis ? `, basis journey ${basisName || ev.basis}` : ""}`,
@@ -162,6 +184,7 @@ function project(raw, opts = {}) {
   ];
   if (playlistItems.length) head.push(`${plural(playlistItems.length, "playlist")}${expiredPl ? ` (${expiredPl} expired)` : ""}`);
   if (locked.length) head.push(`locked tiers: ${locked.map((t) => t.name || t.tierid).join(", ")}`);
+  if (teamActions.length) head.push(`team actions: ${teamActions.map((a) => a.action).join(", ")}`);
 
   return envelope({
     now,
@@ -177,6 +200,7 @@ function project(raw, opts = {}) {
       eligibleSeriesNames: eligible.map((s) => s.name),
       seriesInProgress: inProg.map((s) => ({ name: s.name, watched: s.watchedEpisodes, total: s.totalEpisodes })),
       playlistsActive: playlistItems.filter((p) => !p.isExpired).length, playlistsExpired: expiredPl,
+      supportGuidance, teamActions,
     },
     counts: {
       total: fixed.length + viewRows.length, returned: items.length,

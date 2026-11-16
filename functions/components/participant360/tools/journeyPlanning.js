@@ -88,6 +88,8 @@ function projectProduct(psp, names, seqDoc, templates, nowMs) {
     participantproductid: psp.id, productref: refPath(psp.productref), productname: nameOfDoc(names.get(refPath(psp.productref))),
     packageref: refPath(psp.packageref), packagename: nameOfDoc(names.get(refPath(psp.packageref))),
     sequenceorder: psp.sequenceorder ?? null, tentativestart: tentative, planMonth,
+    // read by the mode engine for Early Preparation / Preparation / Priority — nothing writes it today (see mode tool)
+    participanttentativedate: toIso(psp.participanttentativedate),
     status: raw, statusdates,
     startedOnPlan: startedAt && planMonth ? monthKeyOf(startedAt) === planMonth : null,
     isOverdue: raw == null && tentative != null && toMs(tentative) < nowMs,
@@ -193,6 +195,7 @@ function project(raw, opts = {}) {
       lastCompletedProduct: completed ? { participantproductid: completed.participantproductid, productname: completed.productname, completedAt: completed.statusdates.completed ?? null } : null,
       activeProduct: active ? { participantproductid: active.participantproductid, productname: active.productname, status: active.status } : null,
       unplannedProducts: unplanned,
+      participantTentativeDates: products.filter((p) => p.participanttentativedate).length,
     },
     counts: {
       total, returned: items.length,

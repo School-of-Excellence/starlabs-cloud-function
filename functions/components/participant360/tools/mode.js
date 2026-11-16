@@ -19,7 +19,7 @@
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
-  toIso, refPath, plural,
+  toIso, toMs, refPath, plural,
 } = require("../envelope");
 
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
@@ -54,6 +54,68 @@ function configStatus(cfg, widgets) {
   return "configured";
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const IST_OFFSET_MS = 330 * 60 * 1000;
+/** Start of today in IST, as epoch ms — productNextModeUpdate runs at 00:05 IST, so a nextmodedate before this is overdue. */
+const istTodayStartMs = (now) => { const d = new Date(now.getTime() + IST_OFFSET_MS); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - IST_OFFSET_MS; };
+const iso = (ms) => (ms == null ? null : new Date(ms).toISOString());
+
+/** statusdate map -> ISO per key (only the keys the mode engine stamps are meaningful here). */
+function statusDatesOf(v) {
+  if (v == null || typeof v !== "object" || typeof v.toDate === "function" || v instanceof Date || typeof v.seconds === "number") return {};
+  const out = {};
+  for (const [k, t] of Object.entries(v)) out[k] = toIso(t);
+  return out;
+}
+
+/**
+ * Mode engine expected from participanttentativedate (participantmode.js:309-345, same thresholds):
+ * >= 30 days away -> Early Preparation Mode, >= 15 -> Preparation Mode, else Priority Mode.
+ * NOTE: nothing in Angular or Cloud Functions WRITES participanttentativedate today — it is reported so a value
+ * set by hand / another system is visible, and so its absence explains why these modes never start.
+ */
+function tentativeOf(p, now) {
+  const ms = toMs(p.participanttentativedate);
+  if (ms == null) return { participanttentativedate: null, daysToTentativeDate: null, expectedModeByTentativeDate: null };
+  const days = Math.floor((ms - now.getTime()) / DAY_MS);
+  return { participanttentativedate: iso(ms), daysToTentativeDate: days, expectedModeByTentativeDate: days >= 30 ? "Early Preparation Mode" : days >= 15 ? "Preparation Mode" : "Priority Mode" };
+}
+
+/**
+ * Next mode change + integration period. Integration starts at statusdate.integrationmode (stamped with
+ * statusdate.completed when the product completes, participantmode.js:108) and lasts the product's
+ * integrationdays, then performancedays, then extendedperformancedays.
+ */
+function timelineOf(p, prod, now) {
+  const sd = statusDatesOf(p.statusdate);
+  const next = toMs(p.nextmodedate);
+  const integrationdays = Number(prod?.integrationdays) || null, performancedays = Number(prod?.performancedays) || null, extendedperformancedays = Number(prod?.extendedperformancedays) || null;
+  const start = toMs(sd.integrationmode ?? sd.completed ?? null);
+  const integrationEnd = start != null && integrationdays != null ? start + integrationdays * DAY_MS : null;
+  const performanceEnd = integrationEnd != null && performancedays != null ? integrationEnd + performancedays * DAY_MS : null;
+  const extendedEnd = performanceEnd != null && extendedperformancedays != null ? performanceEnd + extendedperformancedays * DAY_MS : null;
+  const phaseEnd = { "Integration Mode": integrationEnd, "Performance Mode": performanceEnd, "Extended Performance Mode": extendedEnd }[String(p.mode)] ?? null;
+  return {
+    nextmodedate: iso(next),
+    daysToNextMode: next == null ? null : Math.ceil((next - now.getTime()) / DAY_MS),
+    // the daily job only moves products whose nextmodedate is TODAY — a date before today means the change was missed
+    nextModeOverdue: next != null && next < istTodayStartMs(now),
+    deliverymode: p.deliverymode ?? null, deliveryplanning: p.deliveryplanning ?? null, tentativestart: toIso(p.tentativestart),
+    ...tentativeOf(p, now),
+    modeDates: {
+      prioritymode: sd.prioritymode ?? null, completed: sd.completed ?? null, integrationmode: sd.integrationmode ?? null,
+      integrationcompleteddate: sd.integrationcompleteddate ?? null, performancecompleteddate: sd.performancecompleteddate ?? null,
+      extendedperformancecompleteddate: sd.extendedperformancecompleteddate ?? null,
+    },
+    integrationPeriod: {
+      integrationdays, performancedays, extendedperformancedays,
+      start: iso(start), integrationEnd: iso(integrationEnd), performanceEnd: iso(performanceEnd), extendedPerformanceEnd: iso(extendedEnd),
+      inIntegration: String(p.mode) === "Integration Mode",
+      daysLeftInCurrentPhase: phaseEnd == null ? null : Math.max(0, Math.ceil((phaseEnd - now.getTime()) / DAY_MS)),
+    },
+  };
+}
+
 /** Pure projection. raw = { pmd, profile, modes: Map, psps[], names: Map(path -> doc), configs[], exceptions[] } */
 function project(raw, opts = {}) {
   const { limit, now } = parseOptions(opts);
@@ -68,7 +130,7 @@ function project(raw, opts = {}) {
   let source = "participantsproduct";
   let rows = fromProducts.map((p) => ({
     participantproductid: p.id, productref: p.productref, productStatus: p.status ?? null,
-    mode: String(p.mode), previousmode: p.previousmode ?? null, nextmode: p.nextmode ?? null, sequenceorder: p.sequenceorder ?? null,
+    mode: String(p.mode), previousmode: p.previousmode ?? null, nextmode: p.nextmode ?? null, sequenceorder: p.sequenceorder ?? null, psp: p,
   }));
   if (!rows.length) {
     // Fallback: mode names only, no product attached -> no config can be matched.
@@ -90,6 +152,7 @@ function project(raw, opts = {}) {
       productname: prodDoc ? prodDoc.product || prodDoc.name || prodDoc.title || null : null, productStatus: r.productStatus,
       mode: r.mode, modeLabel: label(r.mode), modeSequence: cfgOf(r.mode)?.sequence ?? null, modeInfo: cfgOf(r.mode)?.info || null,
       previousmode: r.previousmode, nextmode: r.nextmode, isPrimary: String(r.mode) === String(primary),
+      ...(r.psp ? timelineOf(r.psp, prodDoc, now) : {}),
       config: {
         source: "product mode config", configid: cfg ? cfg.id : null, status: r.productref ? configStatus(cfg, widgets) : "no_product",
         modetips: Array.isArray(cfg?.modetips) ? cfg.modetips : [], lastupdate: toIso(cfg?.lastupdate),
@@ -106,9 +169,15 @@ function project(raw, opts = {}) {
   const exceptions = (raw.exceptions || []).map((e) => ({ logid: e.id, err: e.err ?? null, triggerdoc: e.triggerdoc ?? null, failed: e.failed ?? null, created: toIso(e.created) }));
   const byStatus = (s) => items.filter((i) => i.config.status === s).length;
 
-  const per = shown.map((i) => `${i.productname || i.productref || "(no product)"}: ${i.mode} [${i.config.status}${i.counts.widgets ? `, ${plural(i.counts.widgets, "widget")}` : ""}]`);
+  const per = shown.map((i) => `${i.productname || i.productref || "(no product)"}: ${i.mode} [${i.config.status}${i.counts.widgets ? `, ${plural(i.counts.widgets, "widget")}` : ""}]` +
+    (i.nextmode && i.nextmodedate ? ` → ${i.nextmode} ${i.nextmodedate.slice(0, 10)}${i.nextModeOverdue ? " (OVERDUE)" : ""}` : ""));
+  const overdue = items.filter((i) => i.nextModeOverdue);
+  const upcoming = items.filter((i) => i.nextmodedate && !i.nextModeOverdue).sort((a, b) => a.nextmodedate.localeCompare(b.nextmodedate));
+  const nextChange = upcoming[0] || null;
+  const withTentative = items.filter((i) => i.participanttentativedate);
   const headline = total
     ? `Mode ${primary ?? "?"}${label(primary) ? ` (${label(primary)})` : ""} · ${per.join(" · ")}` +
+      (overdue.length ? ` · ${plural(overdue.length, "mode change")} overdue (daily job missed)` : "") +
       (source !== "participantsproduct" ? " · per-product mode unavailable (fallback to mode names)" : "") +
       (exceptions.length ? ` · ${plural(exceptions.length, "projection exception")}` : "")
     : "No mode on record for this profile.";
@@ -118,11 +187,16 @@ function project(raw, opts = {}) {
     summary: {
       headline, participantmode: primary ?? null, participantmodeLabel: label(primary), modeSource: source,
       lastRebuilt: toIso(pmd.updatedAt ?? pmd.updated), projectionHealthy: !exceptions.length && pmd.failed !== true, exceptions,
+      nextModeChange: nextChange ? { participantproductid: nextChange.participantproductid, productname: nextChange.productname, from: nextChange.mode, to: nextChange.nextmode, on: nextChange.nextmodedate, daysToNextMode: nextChange.daysToNextMode } : null,
+      overdueModeChanges: overdue.map((i) => ({ participantproductid: i.participantproductid, productname: i.productname, mode: i.mode, nextmode: i.nextmode, nextmodedate: i.nextmodedate })),
+      participantTentativeDateSet: withTentative.length > 0,
+      participantTentativeDateNote: withTentative.length ? null : "participanttentativedate is not set on any product — nothing in the system writes it, so Early Preparation / Preparation modes are never entered from it",
     },
     counts: {
       total, returned: shown.length, configured: byStatus("configured"), contentMissing: byStatus("content_missing"),
       noWidgets: byStatus("no_widgets"), noConfig: byStatus("no_config"),
       widgets: items.reduce((a, i) => a + i.counts.widgets, 0), exceptions: exceptions.length,
+      nextModeOverdue: overdue.length, withTentativeDate: withTentative.length, inIntegration: items.filter((i) => i.integrationPeriod?.inIntegration).length,
     },
     items: shown,
   });
@@ -150,9 +224,9 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "mode",
-  description: "The current mode of EACH product the participant holds (with previous / next mode) and the widgets and playlists configured for that product in that mode (product mode config): configured | content_missing | no_widgets | no_config. Plus the participant's overall mode and projection health.",
+  description: "The current mode of EACH product the participant holds (with previous / next mode) and the widgets and playlists configured for that product in that mode (product mode config): configured | content_missing | no_widgets | no_config. Per product also: next mode date (overdue if the daily job missed it), integration / performance / extended performance period (days from the product, start from statusdate.integrationmode), mode dates, and participanttentativedate with the mode it implies. Plus the participant's overall mode and projection health.",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PSP.name, C.PRODUCT_MODE_CONFIG.name, C.PMD.name, C.PROFILE.name, C.MODES.name, C.PRODUCTS.name, C.PMD_EXCEPTION.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, configFor, configStatus, CONTENT_WIDGETS,
+  load, project, configFor, configStatus, CONTENT_WIDGETS, timelineOf, tentativeOf,
 });

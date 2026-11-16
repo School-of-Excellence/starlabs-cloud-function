@@ -413,7 +413,7 @@ describe("eiflixAccess.project", () => {
       { tierid: "T_BIG", name: "BiG", eligibilitymessage: "BiG participants who completed at least one Accelerator" },
       { tierid: "T_LYL", name: "LYL", eligibilitymessage: null },
     ]);
-    expect(d.summary.headline).toBe("Tier Silver (matches the rules) · active subscriber, basis journey FTM · 3 eligible series: 1 in progress, 1 completed, 1 not started (latest: CPM - Jan'19 3/7) · 2 playlists (1 expired) · locked tiers: Gold, BiG, LYL");
+    expect(d.summary.headline).toBe("Tier Silver (matches the rules) · active subscriber, basis journey FTM · 3 eligible series: 1 in progress, 1 completed, 1 not started (latest: CPM - Jan'19 3/7) · 2 playlists (1 expired) · locked tiers: Gold, BiG, LYL · team actions: extend_playlist");
     expect(d.counts).toMatchObject({ tiers: 4, rules: 4, series: 4, eligibleSeries: 3, seriesInProgress: 1, seriesCompleted: 1, seriesNotStarted: 1, playlists: 2, playlistsExpired: 1, playlistsDeleted: 1, views: 5, viewsReturned: 5 });
   });
   test("item kinds: series progress (raw + per series), rules with requirements, views, playlists", () => {
@@ -458,6 +458,92 @@ describe("eiflixAccess.project", () => {
     const last = EA().project(raw({ lastcompletedjourney: "ftm", consumedproducts: ["cpm"], tier: ["T_SILVER"] }), { now: NOW }).data.summary;
     expect(last).toMatchObject({ isActiveSubscriber: false, basisJourney: { journeyid: "ftm", source: "lastcompletedjourney" }, tierMismatch: false });
     expect(last.headline).toMatch(/NOT active subscriber/);
+  });
+});
+
+describe("mode: next mode date, integration period, participanttentativedate", () => {
+  const INT = ref("products/int");
+  const raw = {
+    pmd: { participantmode: "Integration Mode" },
+    psps: [
+      { id: "pp_int", productref: INT, status: "completed", mode: "Integration Mode", nextmode: "Performance Mode", nextmodedate: ts("2026-09-20T18:30:00Z"), sequenceorder: 1,
+        deliverymode: "Priority Mode", statusdate: { completed: ts("2026-09-01T00:00:00Z"), integrationmode: ts("2026-09-01T00:00:00Z"), prioritymode: ts("2026-08-01T00:00:00Z") } },
+      { id: "pp_stuck", productref: ref("products/stuck"), status: null, mode: "Preparation Mode", nextmode: "Priority Mode", nextmodedate: ts("2026-09-10T00:00:00Z"), sequenceorder: 2 },
+      { id: "pp_tent", productref: ref("products/tent"), status: null, mode: "Journey Planning Mode", participanttentativedate: ts("2026-10-27T00:00:00Z"), tentativestart: ts("2026-10-20T00:00:00Z"), sequenceorder: 3 },
+    ],
+    names: new Map([["products/int", { name: "WiSH", integrationdays: 30, performancedays: 60, extendedperformancedays: 90 }], ["products/stuck", { name: "Stuck" }]]),
+  };
+  test("per product: next mode date + days, overdue when the daily job missed it, integration / performance windows", () => {
+    const d = expectLocked(T("mode").project(raw, { now: NOW }));
+    const int = d.items.find((i) => i.participantproductid === "pp_int");
+    expect(int).toMatchObject({
+      nextmode: "Performance Mode", nextmodedate: "2026-09-20T18:30:00.000Z", daysToNextMode: 4, nextModeOverdue: false, deliverymode: "Priority Mode",
+      modeDates: { prioritymode: "2026-08-01T00:00:00.000Z", completed: "2026-09-01T00:00:00.000Z", integrationmode: "2026-09-01T00:00:00.000Z", integrationcompleteddate: null },
+      integrationPeriod: { integrationdays: 30, performancedays: 60, extendedperformancedays: 90, start: "2026-09-01T00:00:00.000Z",
+        integrationEnd: "2026-10-01T00:00:00.000Z", performanceEnd: "2026-11-30T00:00:00.000Z", extendedPerformanceEnd: "2027-02-28T00:00:00.000Z", inIntegration: true, daysLeftInCurrentPhase: 14 },
+    });
+    expect(d.items.find((i) => i.participantproductid === "pp_stuck")).toMatchObject({ nextModeOverdue: true, daysToNextMode: -7, integrationPeriod: { integrationdays: null, start: null, daysLeftInCurrentPhase: null } });
+    expect(d.summary.nextModeChange).toEqual({ participantproductid: "pp_int", productname: "WiSH", from: "Integration Mode", to: "Performance Mode", on: "2026-09-20T18:30:00.000Z", daysToNextMode: 4 });
+    expect(d.summary.overdueModeChanges).toEqual([{ participantproductid: "pp_stuck", productname: "Stuck", mode: "Preparation Mode", nextmode: "Priority Mode", nextmodedate: "2026-09-10T00:00:00.000Z" }]);
+    expect(d.summary.headline).toMatch(/Stuck: Preparation Mode \[no_config\] → Priority Mode 2026-09-10 \(OVERDUE\)/);
+    expect(d.summary.headline).toMatch(/1 mode change overdue \(daily job missed\)/);
+    expect(d.counts).toMatchObject({ nextModeOverdue: 1, withTentativeDate: 1, inIntegration: 1 });
+  });
+  test("participanttentativedate: reported with the mode the engine would give (>=30 / >=15 / else); note when no product has it", () => {
+    const d = T("mode").project(raw, { now: NOW }).data;
+    expect(d.items.find((i) => i.participantproductid === "pp_tent")).toMatchObject({ participanttentativedate: "2026-10-27T00:00:00.000Z", daysToTentativeDate: 39, expectedModeByTentativeDate: "Early Preparation Mode", tentativestart: "2026-10-20T00:00:00.000Z" });
+    expect(d.summary).toMatchObject({ participantTentativeDateSet: true, participantTentativeDateNote: null });
+    const tof = (iso) => T("mode").tentativeOf({ participanttentativedate: ts(iso) }, NOW).expectedModeByTentativeDate;
+    expect([tof("2026-10-17T10:00:00Z"), tof("2026-10-16T09:00:00Z"), tof("2026-10-02T10:00:00Z"), tof("2026-10-01T09:00:00Z")]).toEqual(["Early Preparation Mode", "Preparation Mode", "Preparation Mode", "Priority Mode"]);
+    expect(T("mode").tentativeOf({}, NOW)).toEqual({ participanttentativedate: null, daysToTentativeDate: null, expectedModeByTentativeDate: null });
+    const none = T("mode").project({ ...raw, psps: raw.psps.slice(0, 2) }, { now: NOW }).data.summary;
+    expect(none.participantTentativeDateSet).toBe(false);
+    expect(none.participantTentativeDateNote).toMatch(/nothing in the system writes it/);
+  });
+  test("journeyPlanning carries participanttentativedate per product and counts it", () => {
+    const d = T("journeyPlanning").project({ psps: raw.psps }, { now: NOW }).data;
+    const tent = d.items.flatMap((m) => m.products).find((p) => p.participantproductid === "pp_tent");
+    expect(tent.participanttentativedate).toBe("2026-10-27T00:00:00.000Z");
+    expect(d.summary.participantTentativeDates).toBe(1);
+  });
+});
+
+describe("purchase: journey family (LYL vs BiG reply wording)", () => {
+  test("family from the journey name; journey type (DFU / NDFU / Eco system) returned as-is", () => {
+    const jf = T("purchase").journeyFamilyOf;
+    const cat = (name, type = "DFU") => ({ journeys: [{ id: "j", journey: name, type }] });
+    expect([
+      "BiG Accelerator", "B!G 2026", "LYL 2026", "Launch Your Legacy", "FTM", "uP! Journey 2026", "Bigger Picture", "Startup Mix",
+    ].map((n) => jf("j", cat(n)).family)).toEqual(["BiG", "BiG", "LYL", "LYL", "FTM", "uP", "other", "other"]);
+    expect(jf("j", cat("BiG", "Eco system"))).toEqual({ family: "BiG", journeyid: "j", journeyname: "BiG", journeytype: "Eco system", matchedBy: "journey name" });
+    expect(jf(null, cat("BiG"))).toEqual({ family: null, journeyid: null, journeyname: null, journeytype: null, matchedBy: null });
+    expect(jf("missing", cat("BiG"))).toMatchObject({ family: "other", journeyname: null, matchedBy: null });
+    const d = T("purchase").project({ pmd: { activejourney: "j" }, psps: [], catalog: cat("LYL Legacy", "NDFU") }, { now: NOW }).data;
+    expect(d.summary.journeyFamily).toMatchObject({ family: "LYL", journeytype: "NDFU" });
+  });
+});
+
+describe("eiflixAccess: team actions (reported only) and support text from the tier record", () => {
+  test("wrong tier -> correct_tier, expired playlist -> extend_playlist; tier.customersupport for held tiers", () => {
+    const EA = T("eiflixAccess");
+    const tiers = new Map([["T_SILVER", { id: "T_SILVER", tier: "Silver", customersupport: ["Open EiFlix and search the series name", "  "] }], ["T_GOLD", { id: "T_GOLD", tier: "Gold", customersupport: ["Gold only"] }]]);
+    const d = expectLocked(EA.project({
+      pmd: { activejourney: "ftm", consumedproducts: ["cpm", "cpm", "cpm"], tier: ["T_SILVER"] },
+      rules: [{ id: "r1", tierid: "T_SILVER", tieraccessby: "product", productaccess: { ftm: [{ productid: "cpm", count: 1 }] } }, { id: "r2", tierid: "T_GOLD", tieraccessby: "product", productaccess: { ftm: [{ productid: "cpm", count: 3 }] } }],
+      tiers, playlists: [{ id: "p1", title: "BiG taster", expiredate: ts("2026-09-10T00:00:00Z"), list: [] }, { id: "p2", title: "Open", list: [] }],
+    }, { now: NOW }));
+    expect(d.summary.supportGuidance).toEqual([{ tierid: "T_SILVER", tier: "Silver", text: "Open EiFlix and search the series name" }]);
+    expect(d.summary.teamActions).toEqual([
+      { action: "correct_tier", who: "team", where: "Content > Participant Tier Access", current: ["Silver"], expected: ["Silver", "Gold"],
+        detail: "Tier is Silver; the rules give Silver, Gold. Correct it there, or re-trigger the tier update (it re-runs on any profile / journey / product change)." },
+      { action: "extend_playlist", who: "team", where: "App Engagement > Manage Recommended Playlist", playlistid: "p1", title: "BiG taster", expiredate: "2026-09-10T00:00:00.000Z",
+        detail: "Playlist \"BiG taster\" expired on 2026-09-10 — extend its expiry date if the participant still needs it." },
+    ]);
+    expect(d.summary.headline).toMatch(/team actions: correct_tier, extend_playlist$/);
+    expect(d.items.find((i) => i.kind === "tier" && i.tierid === "T_GOLD").customersupport).toEqual(["Gold only"]);
+    const clean = EA.project({ pmd: { activejourney: "ftm", consumedproducts: ["cpm"], tier: ["T_SILVER"] }, rules: [{ id: "r1", tierid: "T_SILVER", tieraccessby: "product", productaccess: { ftm: [{ productid: "cpm", count: 1 }] } }], tiers }, { now: NOW }).data.summary;
+    expect(clean.teamActions).toEqual([]);
+    expect(clean.headline).not.toMatch(/team actions/);
   });
 });
 

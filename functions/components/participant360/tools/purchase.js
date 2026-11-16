@@ -159,6 +159,26 @@ function eligibleProductsOf(pmd, activeJourneyId, catalog, psps) {
   };
 }
 
+/**
+ * Journey family for reply wording (LYL vs BiG, Query 3 #11710). The journey doc's own `type` is DFU | NDFU |
+ * "Eco system" (Product Designer > Add Journey), so the family is matched on the journey NAME; `type` is returned
+ * as-is. First match wins; anything else is "other" (the reply then uses the generic wording).
+ */
+const JOURNEY_FAMILIES = Object.freeze([
+  { family: "BiG", re: /(^|[^a-z])b[i!]g([^a-z]|$)/i },
+  { family: "LYL", re: /(^|[^a-z])lyl([^a-z]|$)|launch\s*your\s*legacy/i },
+  { family: "FTM", re: /(^|[^a-z])ftm([^a-z]|$)/i },
+  { family: "uP", re: /(^|\s)uP!?(\s|$)/ },
+]);
+
+function journeyFamilyOf(journeyid, catalog, names) {
+  if (!journeyid) return { family: null, journeyid: null, journeyname: null, journeytype: null, matchedBy: null };
+  const doc = (catalog?.journeys || []).find((j) => j.id === journeyid) || names?.get?.(`journey/${journeyid}`) || null;
+  const name = docName(doc);
+  const hit = name ? JOURNEY_FAMILIES.find((f) => f.re.test(name)) : null;
+  return { family: hit ? hit.family : "other", journeyid, journeyname: name, journeytype: doc?.type ?? null, matchedBy: hit ? "journey name" : null };
+}
+
 /** Pure projection. raw = { pmd, pjps[], psps[], names: Map(path -> doc), catalog?: { journeys[], products[] } } */
 function project(raw, opts = {}) {
   const { limit, since, now } = parseOptions(opts);
@@ -175,6 +195,7 @@ function project(raw, opts = {}) {
   const tj = tally(journeys, "journeystatus"), tp = tally(allProducts, "status");
   const a = active[0] || null;
   const eligible = eligibleProductsOf(pmd, a ? refId(a.journeyref) : null, raw.catalog, raw.psps);
+  const family = journeyFamilyOf(eligible.basisJourney?.journeyid ?? null, raw.catalog, raw.names);
   let head = headline(active, past, unlinked, total, journeys.length);
   if (eligible.basisJourney) {
     head += !eligible.configured ? ` · no add-ons / upgrades configured for ${eligible.basisJourney.name || eligible.basisJourney.journeyid}`
@@ -193,6 +214,7 @@ function project(raw, opts = {}) {
       lastsubscribedjourney: pmd?.lastsubscribedjourney ?? null, lastcompletedjourney: pmd?.lastcompletedjourney ?? null,
       higherorderpurchase: pmd?.higherorderpurchase ?? null,
       eligibleProducts: eligible,
+      journeyFamily: family,
     },
     counts: {
       total, initiated: tj.initiated || 0, ongoing: tj.ongoing || 0, completed: tj.completed || 0, upgraded: tj.upgraded || 0, cancelled: tj.cancelled || 0,
@@ -231,5 +253,5 @@ module.exports = Object.freeze({
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, ACTIVE_JOURNEY_STATUS, eligibleProductsOf,
+  load, project, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, JOURNEY_FAMILIES,
 });
