@@ -33,7 +33,7 @@ tool result that breaks this shape.
 | appointment | `status` | appointments (bookedby as string or ref), appointmenttype, openviduroom |
 | queue | — | queue_token, queue stage log, queue activity log, live assignment (status/stage/pairing only), cohorts queue planner |
 | events | `kind` | event participation request, event collection, e-ticket eligibility, biginvitation, arena participant, event zones |
-| calendar | `calendarKind` | upcoming entries, same for everyone (no eligibility yet): event collection (+ arena events parts, `addtocalendar != false`), workshopcampaigncalendar (`showinapp` and not `deleted`; type/location names from newusertags), queue generation. Not the appointment calendar (/mycalendar → appointment) |
+| calendar | `calendarKind` | upcoming entries (listed for everyone): event collection (+ arena events parts, `addtocalendar != false`; each part carries THIS participant's eligibility verdict — see below), workshopcampaigncalendar (`showinapp` and not `deleted`; type/location names from newusertags), queue generation. Not the appointment calendar (/mycalendar → appointment) |
 | communication | `channel` | wati logs (by phone), email logs (by email), notificationrecord (profileid[]), notifications/{uid}/logs, FCM_token |
 | recommendation | — | recommended mix playlist (`expiredate` → isExpired / daysLeft; `delete: true` left out). `list[]` of a curated playlist holds CONTAINERS (series / solar voice playlist / content_urls), expanded per playlist into `contents[]` (kind, name, exists, every episode / track / item with progress) and `contentNames[]`; old episode-id lists still work. Content analytics (progress), episodes, solar voice audios, procedure_recommend |
 | eiflixAccess | — | participant metadata (`tier[]`, journey, `consumedproducts`), tier access config (rules re-evaluated exactly like eiflix-tier.js → expected tier + mismatch), tier, big aggregate level, series (`tier[]` ∩ current/expected tiers; progress per series from `sequence[]`), content analytics (raw views), episodes, recommended mix playlist (with expiry). `summary.supportGuidance` = `tier.customersupport[]` of held tiers; `summary.teamActions` (correct_tier, extend_playlist) are REPORTED only. Never writes the tier or a playlist |
@@ -60,6 +60,18 @@ Used by recommendation, eiflixAccess, journeyPlanning and contentLookup. From `c
 * totals: `completedPct`, `startedPct`, `averageProgressPct`.
 * all-time completed series: `participant content analytics/{profileid}.eiflixseries[]` → `completedAllTime`.
 * curated playlist entries (series / solar voice playlist / content_urls) are expanded into their items.
+
+## Event eligibility (`eventEligibility.js`)
+
+Mirrors `participantBucket()` on the Angular Event Participation Confirmations screen (the only place the rule runs).
+Config per event part: `arena events.eligibility` = `journeyid[]`, `cohortid[]` (big cohorts → `participantidlist`),
+`customerstatus[]`, `productconsumption[]` (`productid`, `==`/`>=`/`<=`, `count` vs `participant metadata.consumedproducts`).
+Owner = the part's product in participantsproduct with `status == null`.
+
+* **active**: consumption or cohort fails → `not_eligible` · journey not allowed → `upgrade` · not owner → `addon` · else `eligible`
+* **non active**: "non active" allowed and owner → `eligible` · journey allowed → `continuity` · else `upgrade`
+* no metadata / other status → `not_eligible`. An active `queue_token` for the event is flagged `alreadyActiveInQueue`.
+* Screen quirk kept: `customerstatus[]` is never checked for an active participant; reported as `checks.customerStatusAllowed`.
 
 ## Layout
 

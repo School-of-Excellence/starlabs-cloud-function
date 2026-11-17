@@ -353,8 +353,8 @@ describe("calendar.project", () => {
     expect(ev).toMatchObject({ source: "event collection", name: "uP! Live Dec", event_id: "up!_live_chennai_3", venue: "Chennai", address: "Anna Nagar", start: "2026-12-12T03:30:00.000Z", end: "2026-12-14T12:30:00.000Z",
       isOngoing: false, registrationOpen: true, hosts: [{ profileid: "EIS_1", name: "Ravi" }] });
     expect(ev.parts).toEqual([
-      { arenaeventid: "ae2", title: "Day 1", productref: null, productname: null, startdate: "2026-12-12T03:30:00.000Z", enddate: null, heroevent: false },
-      { arenaeventid: "ae1", title: "Day 2", productref: "products/live", productname: "uP! Live", startdate: "2026-12-13T03:30:00.000Z", enddate: "2026-12-13T12:30:00.000Z", heroevent: true },
+      { arenaeventid: "ae2", title: "Day 1", productref: null, productname: null, startdate: "2026-12-12T03:30:00.000Z", enddate: null, heroevent: false, eligibility: null },
+      { arenaeventid: "ae1", title: "Day 2", productref: "products/live", productname: "uP! Live", startdate: "2026-12-13T03:30:00.000Z", enddate: "2026-12-13T12:30:00.000Z", heroevent: true, eligibility: null },
     ]);
     expect(d.items.find((i) => i.id === "evRunning")).toMatchObject({ isOngoing: true, daysUntil: 0, registrationOpen: null });
     expect(d.items.find((i) => i.id === "w1")).toMatchObject({ source: "workshopcampaigncalendar", type: "Workshop", location: "Chennai Centre", note: "Bring a notebook", allday: true });

@@ -1,7 +1,9 @@
 /**
  * calendar — upcoming entries from every StarLabs calendar EXCEPT the personal appointment calendar
- * (/mycalendar = appointments; use the appointment tool). The same for every participant: no
- * eligibility filtering yet (the business rules are not defined — operator, 2026-11-06).
+ * (/mycalendar = appointments; use the appointment tool). Entries are listed for everyone; each event PART
+ * (arena events) also carries this participant's eligibility verdict from its `eligibility` config — see
+ * ../eventEligibility.js (mirrors the Event Participation Confirmations screen). Workshop / queue entries
+ * have no eligibility config.
  *
  * Reads (each: end date on/after the window start, i.e. upcoming or still running):
  *   event collection — events (name, start_date, end_date, venue, address, hosts[], description,
@@ -14,8 +16,11 @@
  *   queue generation — queue-based events (queuename, queuestartdate, queueenddate, venue,
  *     lastregistrationdate, description, eventid = linked event collection id(s)).
  *   newusertags — names of the /wccalendar type and location ids; products / profile_data — names.
+ * Eligibility inputs: participant metadata, participantsproduct (status == null = owner), big cohorts
+ *   (cohortid -> participantidlist), queue_token (tokenstatus active for the event = already in).
  */
-const { C, docsOf, getAllByRef } = require("../collection");
+const { C, docsOf, docById, getAllByRef } = require("../collection");
+const { evaluatePart, VERDICTS } = require("../eventEligibility");
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, toMs, daysUntil, refId, refPath,
@@ -35,12 +40,13 @@ function timing(start, end, nowMs, lastreg) {
   };
 }
 
-function projectEvent(ev, parts, names, nowMs) {
+function projectEvent(ev, parts, names, nowMs, who) {
   const ids = Array.isArray(ev.arenaeventidlist) ? ev.arenaeventidlist : [];
   const list = ids.map((id) => parts.get(`arena events/${refId(id)}`)).filter((p) => p && p.delete !== true)
     .map((p) => ({
       arenaeventid: p.id ?? p.docid ?? null, title: first(p.title, p.eventname), productref: refPath(p.productref), productname: nameOf(names.get(refPath(p.productref))),
       startdate: toIso(p.startdate), enddate: toIso(p.enddate), heroevent: p.heroevent === true,
+      eligibility: who ? evaluatePart(p, { ...who, activeInQueue: who.activeEventIds?.has(ev.id) ?? false }) : null,
     }))
     .sort((a, b) => (a.startdate || "").localeCompare(b.startdate || ""));
   return {
@@ -70,7 +76,11 @@ function projectQueue(q, nowMs) {
   };
 }
 
-/** Pure projection. raw = { events[], parts: Map(path -> arena event), workshops[], queues[], names: Map } */
+/**
+ * Pure projection. raw = { events[], parts: Map(path -> arena event), workshops[], queues[], names: Map,
+ *   participant?: { profileid, pmd, ownedProductIds: Set, cohortMembers: Map(id -> Set), activeEventIds: Set } }
+ * Without raw.participant no verdicts are computed (eligibilityApplied false).
+ */
 function project(raw, opts = {}) {
   const { limit, since, now } = parseOptions(opts);
   const nowMs = now.getTime();
@@ -79,7 +89,7 @@ function project(raw, opts = {}) {
   const kindFilter = opts.calendarKind ? String(opts.calendarKind).toLowerCase() : null;
   const names = raw.names || new Map(), parts = raw.parts || new Map();
   const all = [
-    ...(raw.events || []).filter((e) => e.addtocalendar !== false).map((e) => projectEvent(e, parts, names, nowMs)),
+    ...(raw.events || []).filter((e) => e.addtocalendar !== false).map((e) => projectEvent(e, parts, names, nowMs, raw.participant || null)),
     ...(raw.workshops || []).filter((w) => w.deleted !== true && w.showinapp === true).map((w) => projectWorkshop(w, names, nowMs)),
     ...(raw.queues || []).map((q) => projectQueue(q, nowMs)),
   ].filter((i) => { const e = toMs(i.end); return e == null || e >= fromMs; })
@@ -90,24 +100,37 @@ function project(raw, opts = {}) {
   const next = rows.find((i) => !i.isOngoing) || null;
   const ongoing = rows.filter((i) => i.isOngoing);
   const day = (iso) => (iso ? iso.slice(0, 10) : "?");
+  const who = raw.participant || null;
+  const partRows = rows.filter((i) => i.kind === "event").flatMap((e) => e.parts.map((p) => ({ e, p })));
+  const byVerdict = who ? Object.fromEntries(VERDICTS.map((v) => [v, partRows.filter(({ p }) => p.eligibility?.verdict === v).length])) : null;
+  const eligibleParts = who ? partRows.filter(({ p }) => p.eligibility?.verdict === "eligible")
+    .map(({ e, p }) => ({ eventid: e.id, eventname: e.name, arenaeventid: p.arenaeventid, title: p.title, productname: p.productname, startdate: p.startdate, alreadyActiveInQueue: p.eligibility.alreadyActiveInQueue })) : [];
+  const notConfigured = who ? partRows.filter(({ p }) => !p.eligibility?.config.configured).length : 0;
   return envelope({
     now,
     summary: {
       headline: rows.length
         ? `${rows.length} upcoming calendar ${rows.length === 1 ? "entry" : "entries"} (${KINDS.map((k) => `${byKind[k]} ${k}`).join(", ")})` +
           (ongoing.length ? ` · ${ongoing.length} running now` : "") +
-          (next ? ` · next: ${next.name || next.id} on ${day(next.start)}${next.venue || next.location ? ` (${next.venue || next.location})` : ""}` : "")
+          (next ? ` · next: ${next.name || next.id} on ${day(next.start)}${next.venue || next.location ? ` (${next.venue || next.location})` : ""}` : "") +
+          (who && partRows.length ? ` · eligible for ${eligibleParts.length} of ${partRows.length} event part${partRows.length === 1 ? "" : "s"}` : "")
         : "No upcoming calendar entries.",
       nextEntry: next ? { kind: next.kind, id: next.id, name: next.name, start: next.start, venue: next.venue ?? next.location ?? null, daysUntil: next.daysUntil } : null,
       window: { from: new Date(fromMs).toISOString() },
-      eligibilityApplied: false,
+      eligibilityApplied: !!who,
+      eligibility: who ? {
+        participantFound: !!who.pmd, customerstatus: who.pmd?.customerstatus ?? null,
+        journey: refId(who.pmd?.activejourney ?? who.pmd?.lastcompletedjourney ?? null),
+        byVerdict, eligibleParts, partsWithoutConfig: notConfigured,
+        rule: "mirrors Event Participation Confirmations participantBucket() — see eventEligibility.js",
+      } : null,
     },
     counts: { total: rows.length, returned: items.length, ongoing: ongoing.length, event: byKind.event, workshop: byKind.workshop, queue: byKind.queue },
     items,
   });
 }
 
-async function load(_profileid, opts = {}) {
+async function load(profileid, opts = {}) {
   const { since, now } = parseOptions(opts);
   const from = since ? new Date(since) : now;
   const [events, workshops, queues] = await Promise.all([
@@ -122,15 +145,34 @@ async function load(_profileid, opts = {}) {
   for (const p of parts.values()) if (p) refs.push(p.productref);
   for (const e of events) for (const h of e.hosts || []) refs.push(typeof h === "string" ? `profile_data/${h}` : h);
   for (const w of workshops) { if (w.type) refs.push(`newusertags/${w.type}`); if (w.location) refs.push(`newusertags/${w.location}`); }
-  const names = await getAllByRef(refs);
-  return project({ events, parts, workshops, queues, names }, opts);
+  const [names, participant] = await Promise.all([getAllByRef(refs), profileid ? loadParticipant(profileid, [...parts.values()]) : null]);
+  return project({ events, parts, workshops, queues, names, participant }, opts);
+}
+
+/** What the eligibility rule needs about this participant. Only the cohorts the parts reference are read. */
+async function loadParticipant(profileid, partDocs) {
+  const cohortIds = [...new Set(partDocs.filter(Boolean).flatMap((p) => (Array.isArray(p.eligibility?.cohortid) ? p.eligibility.cohortid : []).map(refId)).filter(Boolean))];
+  const chunks = [];
+  for (let i = 0; i < cohortIds.length; i += 30) chunks.push(cohortIds.slice(i, i + 30));
+  const [pmd, psp, tokens, cohorts] = await Promise.all([
+    docById(C.PMD, profileid).catch(() => null),
+    docsOf(C.PSP, (c) => c.where("profileid", "==", profileid)).catch(() => []),
+    docsOf(C.QUEUE_TOKEN, (c) => c.where("profile_id", "==", profileid)).catch(() => []),
+    Promise.all(chunks.map((ch) => docsOf(C.BIG_COHORTS, (c) => c.where("docid", "in", ch)).catch(() => []))).then((r) => r.flat()),
+  ]);
+  return {
+    profileid, pmd: pmd || null,
+    ownedProductIds: new Set(psp.filter((p) => p.status == null).map((p) => refId(p.productref)).filter(Boolean)),
+    cohortMembers: new Map(cohorts.map((c) => [c.docid ?? c.id, new Set(Array.isArray(c.participantidlist) ? c.participantidlist.map(refId) : [])])),
+    activeEventIds: new Set(tokens.filter((t) => String(t.tokenstatus ?? "").toLowerCase() === "active").map((t) => refId(t.queueref)).filter(Boolean)),
+  };
 }
 
 module.exports = Object.freeze({
   name: "calendar",
-  description: "Upcoming entries from the StarLabs calendars (not the personal appointment calendar): events with their parts and products (event collection + arena events), workshop / campaign calendar entries shown in the app (workshopcampaigncalendar), and queue-based events (queue generation). Same for every participant — no eligibility filtering. Filter calendarKind=event|workshop|queue; since = window start (default now).",
+  description: "Upcoming entries from the StarLabs calendars (not the personal appointment calendar): events with their parts and products (event collection + arena events), workshop / campaign calendar entries shown in the app (workshopcampaigncalendar), and queue-based events (queue generation). Entries are listed for everyone; every event part also carries THIS participant's eligibility verdict (eligible / upgrade / addon / continuity / not_eligible) from the part's eligibility config (journeys, cohorts, customer status, product consumption), with summary.eligibility.eligibleParts. Filter calendarKind=event|workshop|queue; since = window start (default now).",
   input_schema: withFilter("calendarKind", { type: "string", enum: [...KINDS] }),
-  sources: [C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.WORKSHOP_CALENDAR.name, C.QUEUE_GENERATION.name, C.NEW_USER_TAGS.name, C.PRODUCTS.name, C.PROFILE.name],
+  sources: [C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.WORKSHOP_CALENDAR.name, C.QUEUE_GENERATION.name, C.NEW_USER_TAGS.name, C.PRODUCTS.name, C.PROFILE.name, C.PMD.name, C.PSP.name, C.BIG_COHORTS.name, C.QUEUE_TOKEN.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
   load, project, KINDS,
 });

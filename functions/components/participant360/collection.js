@@ -176,6 +176,7 @@ const C = Object.freeze({
   ETICKET: { db: "default", name: "e-ticket eligibility" },
   BIG_INVITATION: { db: "default", name: "biginvitation" },
   ARENA_PARTICIPANT: { db: "default", name: "arena participant" },
+  BIG_COHORTS: { db: "default", name: "big cohorts" }, // event eligibility cohortid -> participantidlist[]
 
   // communication
   WATI_LOGS: { db: "default", name: "wati logs" },
