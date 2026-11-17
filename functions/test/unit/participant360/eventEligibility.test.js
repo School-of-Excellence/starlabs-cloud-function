@@ -90,6 +90,19 @@ describe("calendar: per-part verdicts", () => {
     expect(anon.items[0].parts[0].eligibility).toBeNull();
   });
 
+  test("running event: a part already over is listed with isPast and no verdict, and left out of every count", () => {
+    const CAL = requireFresh("tools/calendar");
+    const running = [{ ...events[0], start_date: ts("2026-11-15T00:00:00Z") }];
+    const p2 = new Map([
+      ["arena events/ae1", { ...PART, id: "ae1", title: "Day 1", startdate: ts("2026-11-15T03:30:00Z"), enddate: ts("2026-11-15T12:30:00Z") }],
+      ["arena events/ae2", { ...PART, id: "ae2", title: "Day 3", startdate: ts("2026-11-18T03:30:00Z") }],
+    ]);
+    const d = CAL.project({ events: running, parts: p2, participant: { ...ctx(ACTIVE), activeEventIds: new Set() } }, { now: NOW }).data;
+    expect(d.items[0].parts.map((p) => [p.title, p.isPast, p.eligibility?.verdict ?? null])).toEqual([["Day 1", true, null], ["Day 3", false, "eligible"]]);
+    expect(d.summary.eligibility).toMatchObject({ pastPartsSkipped: 1, byVerdict: { eligible: 1 }, eligibleParts: [{ title: "Day 3" }] });
+    expect(d.summary.headline).toMatch(/eligible for 1 of 1 event part$/);
+  });
+
   let dbs;
   beforeEach(() => {
     jest.spyOn(console, "warn").mockImplementation(() => {});

@@ -43,11 +43,16 @@ function timing(start, end, nowMs, lastreg) {
 function projectEvent(ev, parts, names, nowMs, who) {
   const ids = Array.isArray(ev.arenaeventidlist) ? ev.arenaeventidlist : [];
   const list = ids.map((id) => parts.get(`arena events/${refId(id)}`)).filter((p) => p && p.delete !== true)
-    .map((p) => ({
-      arenaeventid: p.id ?? p.docid ?? null, title: first(p.title, p.eventname), productref: refPath(p.productref), productname: nameOf(names.get(refPath(p.productref))),
-      startdate: toIso(p.startdate), enddate: toIso(p.enddate), heroevent: p.heroevent === true,
-      eligibility: who ? evaluatePart(p, { ...who, activeInQueue: who.activeEventIds?.has(ev.id) ?? false }) : null,
-    }))
+    .map((p) => {
+      // a part already over (end, else start, before now) inside a still-running event: listed, but no verdict
+      const pEnd = toMs(p.enddate ?? p.startdate);
+      const isPast = pEnd != null && pEnd < nowMs;
+      return {
+        arenaeventid: p.id ?? p.docid ?? null, title: first(p.title, p.eventname), productref: refPath(p.productref), productname: nameOf(names.get(refPath(p.productref))),
+        startdate: toIso(p.startdate), enddate: toIso(p.enddate), heroevent: p.heroevent === true, isPast,
+        eligibility: who && !isPast ? evaluatePart(p, { ...who, activeInQueue: who.activeEventIds?.has(ev.id) ?? false }) : null,
+      };
+    })
     .sort((a, b) => (a.startdate || "").localeCompare(b.startdate || ""));
   return {
     kind: "event", source: "event collection", id: ev.id, name: ev.name ?? null, event_id: ev.event_id ?? null,
@@ -101,7 +106,8 @@ function project(raw, opts = {}) {
   const ongoing = rows.filter((i) => i.isOngoing);
   const day = (iso) => (iso ? iso.slice(0, 10) : "?");
   const who = raw.participant || null;
-  const partRows = rows.filter((i) => i.kind === "event").flatMap((e) => e.parts.map((p) => ({ e, p })));
+  const allParts = rows.filter((i) => i.kind === "event").flatMap((e) => e.parts.map((p) => ({ e, p })));
+  const partRows = allParts.filter(({ p }) => !p.isPast); // eligibility only for parts still to come / running
   const byVerdict = who ? Object.fromEntries(VERDICTS.map((v) => [v, partRows.filter(({ p }) => p.eligibility?.verdict === v).length])) : null;
   const eligibleParts = who ? partRows.filter(({ p }) => p.eligibility?.verdict === "eligible")
     .map(({ e, p }) => ({ eventid: e.id, eventname: e.name, arenaeventid: p.arenaeventid, title: p.title, productname: p.productname, startdate: p.startdate, alreadyActiveInQueue: p.eligibility.alreadyActiveInQueue })) : [];
@@ -121,7 +127,7 @@ function project(raw, opts = {}) {
       eligibility: who ? {
         participantFound: !!who.pmd, customerstatus: who.pmd?.customerstatus ?? null,
         journey: refId(who.pmd?.activejourney ?? who.pmd?.lastcompletedjourney ?? null),
-        byVerdict, eligibleParts, partsWithoutConfig: notConfigured,
+        byVerdict, eligibleParts, partsWithoutConfig: notConfigured, pastPartsSkipped: allParts.length - partRows.length,
         rule: "mirrors Event Participation Confirmations participantBucket() — see eventEligibility.js",
       } : null,
     },
