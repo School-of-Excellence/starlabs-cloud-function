@@ -25,7 +25,8 @@ const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
   toIso, refId, refPath, plural,
 } = require("../envelope");
-const { progressMap, projectPlaylist, loadPlaylistDocs, COMPLETE_RATIO } = require("./recommendation");
+const { projectPlaylist } = require("./recommendation");
+const P = require("../progress");
 
 /** Fallback tiers hard-coded in eiflix-tier.js (ids of `tier` docs). */
 const DEFAULT_TIER_ACTIVE = "2yDtPQVMVqe80S8cB2DR";      // journey, but no product rule met / nothing consumed
@@ -73,25 +74,24 @@ function evaluateTiers(pmd, rules, bigLevels) {
   return { expected, results, basis, consumedCount: consumed.length };
 }
 
-function seriesProgress(s, progress, episodes) {
+/**
+ * Progress on one series (shared model, ../progress.js). completedAllTime comes from the
+ * `participant content analytics.eiflixseries[]` rollup — it marks the series completed even when the recent
+ * view rows (capped per call) don't show every episode.
+ */
+function seriesProgress(s, progress, episodes, completedSeries = new Set()) {
   const ids = (Array.isArray(s.sequence) ? s.sequence : []).map(refId).filter(Boolean);
-  const watched = [];
-  let completed = 0;
-  for (const id of ids) {
-    const p = progress.get(id);
-    if (!p || !p.totaltimespend) continue;
-    const ep = episodes.get(`episodes/${id}`) || null;
-    const dur = Number(ep?.duration) || null;
-    const status = dur && p.totaltimespend >= dur * COMPLETE_RATIO ? "completed" : "inProgress";
-    if (status === "completed") completed += 1;
-    watched.push({ videoid: id, title: ep?.title ?? null, totaltimespend: p.totaltimespend, lastWatched: p.lastWatched, status });
-  }
-  const total = ids.length;
-  const status = !watched.length ? "notStarted" : total && completed === total ? "completed" : "inProgress";
+  const items = ids.map((id) => P.itemFor(id, `episodes/${id}`, "eiflixcontent", progress, episodes));
+  const sum = P.summarize(items);
+  const watched = items.filter((i) => i.status !== "notStarted");
+  const completedAllTime = completedSeries.has(s.id);
+  const status = completedAllTime || (sum.totalItems && sum.completed === sum.totalItems) ? "completed" : watched.length ? "inProgress" : "notStarted";
+  const next = items.find((i) => i.status !== "completed") || null;
   return {
-    totalEpisodes: total, watchedEpisodes: watched.length, completedEpisodes: completed, notStartedEpisodes: total - watched.length,
-    progressPct: total ? Math.round((completed / total) * 100) : 0, status,
-    lastWatched: watched.map((w) => w.lastWatched).filter(Boolean).sort().pop() ?? null,
+    totalEpisodes: sum.totalItems, watchedEpisodes: watched.length, completedEpisodes: sum.completed, inProgressEpisodes: sum.inProgress, notStartedEpisodes: sum.notStarted,
+    progressPct: sum.completedPct, startedPct: sum.startedPct, averageProgressPct: sum.averageProgressPct, completedAllTime, status,
+    lastWatched: sum.lastWatched,
+    nextEpisode: next ? { videoid: next.videoid, title: next.title, status: next.status, progressPct: next.progressPct, lastPosition: next.lastPosition } : null,
     watched: watched.sort((a, b) => (b.lastWatched || "").localeCompare(a.lastWatched || "")),
   };
 }
@@ -123,7 +123,8 @@ function project(raw, opts = {}) {
       : { ...q, biglevels: q.biglevelids.map((id) => nameOf(names.get(`biglevel/${id}`)) ?? id), matchedLevels: q.matchedLevels.map((id) => nameOf(names.get(`biglevel/${id}`)) ?? id) })),
   }));
 
-  const progress = progressMap(raw.analytics);
+  const progress = P.progressMap(raw.analytics);
+  const completedSeries = new Set(raw.allTime?.ids || []);
   const seriesIdsByVideo = new Map();
   const seriesItems = (raw.series || []).map((s) => {
     const tierIds = (Array.isArray(s.tier) ? s.tier : []).map(refId);
@@ -132,7 +133,7 @@ function project(raw, opts = {}) {
       kind: "series", seriesid: s.id, name: s.seriesName ?? s.name ?? null,
       eligibleNow: tierIds.some((t) => current.includes(t)), eligibleWithExpectedTier: tierIds.some((t) => expectedIds.includes(t)),
       viaTiers: tierIds.filter((t) => current.includes(t) || expectedIds.includes(t)).map((t) => ({ tierid: t, name: tierName(t) })),
-      ...seriesProgress(s, progress, episodes),
+      ...seriesProgress(s, progress, episodes, completedSeries),
     };
   });
   const ORDER = { inProgress: 0, completed: 1, notStarted: 2 };
@@ -140,12 +141,13 @@ function project(raw, opts = {}) {
   const eligible = seriesItems.filter((s) => s.eligibleNow);
 
   const livePlaylists = (raw.playlists || []).filter((p) => p.delete !== true);
-  const playlistItems = livePlaylists.map((p) => { const pl = projectPlaylist(p, progress, episodes, now); return { ...pl, kind: "playlist", playlistKind: pl.kind }; })
+  const playlistItems = livePlaylists.map((p) => { const pl = projectPlaylist(p, progress, episodes, now, completedSeries); return { ...pl, kind: "playlist", playlistKind: pl.kind }; })
     .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
 
   const viewRows = (raw.analytics || []).filter((r) => /eiflix/i.test(String(r.type ?? "")) || seriesIdsByVideo.has(refId(r.videoid)))
     .map((r) => ({ kind: "view", logdate: toIso(r.logdate), videoid: refId(r.videoid), videoname: r.videoname ?? null, type: r.type ?? null,
-      totaltimespend: Number(r.totaltimespend) || 0, seriesids: seriesIdsByVideo.get(refId(r.videoid)) || [] }))
+      totaltimespend: Number(r.totaltimespend) || 0, position: P.parsePosition(r.lastwatchedtime), totalruntime: Number(r.totalruntime) || null,
+      statusflag: r.status ?? null, seriesids: seriesIdsByVideo.get(refId(r.videoid)) || [] }))
     .sort((a, b) => (b.logdate || "").localeCompare(a.logdate || ""));
 
   const fixed = [...tierItems, ...ruleItems, ...seriesItems, ...playlistItems];
@@ -198,7 +200,11 @@ function project(raw, opts = {}) {
       tierMismatch: mismatch, missingTiers: tn(missing), extraTiers: tn(extra),
       lockedTiers: locked.map((t) => ({ tierid: t.tierid, name: t.name, eligibilitymessage: t.eligibilitymessage })),
       eligibleSeriesNames: eligible.map((s) => s.name),
-      seriesInProgress: inProg.map((s) => ({ name: s.name, watched: s.watchedEpisodes, total: s.totalEpisodes })),
+      seriesInProgress: inProg.map((s) => ({ name: s.name, watched: s.watchedEpisodes, completed: s.completedEpisodes, total: s.totalEpisodes, averageProgressPct: s.averageProgressPct, nextEpisode: s.nextEpisode })),
+      allTimeCompletedSeries: raw.allTime ? {
+        hasRollup: raw.allTime.hasRollup, count: raw.allTime.ids.length,
+        series: raw.allTime.ids.map((id) => ({ seriesid: id, name: nameOf(names.get(`series/${id}`)) ?? (raw.series || []).find((s) => s.id === id)?.seriesName ?? null })),
+      } : null,
       playlistsActive: playlistItems.filter((p) => !p.isExpired).length, playlistsExpired: expiredPl,
       supportGuidance, teamActions,
     },
@@ -224,6 +230,7 @@ async function load(profileid, opts = {}) {
     docsOf(C.RECOMMENDED_PLAYLIST, (c) => c.where("profileid", "==", profileid)).catch(() => []),
   ]);
   if (!pmd) return emptyEnvelope("No participant metadata for this profile — EiFlix tier unknown.", parseOptions(opts).now);
+  const allTime = await P.loadAllTimeSeries(profileid);
   // tier docs keyed by doc id AND their `id` field (eiflix-tier.js maps by the field)
   const tiers = new Map();
   for (const t of tierDocs) { tiers.set(String(t.id), t); if (t._path) tiers.set(t._path.split("/").pop(), t); }
@@ -235,7 +242,7 @@ async function load(profileid, opts = {}) {
   const seen = new Set();
   const series = seriesLists.flat().filter((s) => (seen.has(s.id) ? false : seen.add(s.id)));
   const watchedIds = new Set(analytics.map((r) => refId(r.videoid)).filter(Boolean));
-  const nameRefs = [];
+  const nameRefs = allTime.ids.slice(0, 200).map((id) => `series/${id}`); // names of all-time completed series
   if (ev.basis) nameRefs.push(`journey/${ev.basis}`);
   for (const r of ev.results) for (const q of r.requirements) {
     if (r.by === "product" && q.productid) nameRefs.push(`products/${q.productid}`);
@@ -244,18 +251,18 @@ async function load(profileid, opts = {}) {
   // playlist contents (series / solar voice playlists / content_urls and what is inside them) + watched episodes
   const [watchedDocs, playlistDocs, names] = await Promise.all([
     getAllByRef([...watchedIds].slice(0, 500).map((id) => `episodes/${id}`)),
-    loadPlaylistDocs(playlists.filter((p) => p.delete !== true)),
+    P.loadPlaylistDocs(playlists.filter((p) => p.delete !== true)),
     getAllByRef(nameRefs),
   ]);
   const episodes = new Map([...watchedDocs, ...playlistDocs]);
-  return project({ pmd, rules, tiers, bigLevels, series, analytics, episodes, playlists, names }, opts);
+  return project({ pmd, rules, tiers, bigLevels, series, analytics, episodes, playlists, names, allTime }, opts);
 }
 
 module.exports = Object.freeze({
   name: "eiflixAccess",
   description: "What EiFlix content the participant can watch and why: current tier vs the tier the rules give (mismatch flag), every tier rule evaluated for them (big level / consumed products), locked tiers with their eligibility message, every eligible series with episodes watched / completed / not started, raw viewing rows, and recommended playlists with expiry (isExpired, daysLeft). Read-only — never changes the tier.",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.SERIES.name, C.CONTENT_ANALYTICS.name, C.EPISODES.name, C.RECOMMENDED_PLAYLIST.name, C.JOURNEY.name, C.PRODUCTS.name, C.BIG_LEVEL.name],
+  sources: [C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.SERIES.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.EPISODES.name, C.RECOMMENDED_PLAYLIST.name, C.JOURNEY.name, C.PRODUCTS.name, C.BIG_LEVEL.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
   load, project, evaluateTiers, seriesProgress, DEFAULT_TIER_ACTIVE, DEFAULT_TIER_NO_JOURNEY,
 });

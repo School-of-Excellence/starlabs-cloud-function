@@ -23,7 +23,8 @@ const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   refId, refPath,
 } = require("../envelope");
-const { progressMap, validityOf, COMPLETE_RATIO } = require("./recommendation");
+const { validityOf } = require("./recommendation");
+const P = require("../progress");
 const { evaluateTiers } = require("./eiflixAccess");
 
 const CONTENT_TYPES = Object.freeze({ eiflix: "series", solarvoice: "solar voice playlist", generalcontent: "content_urls" });
@@ -46,25 +47,21 @@ function matchScore(query, name) {
 const pathOf = (r, coll) => refPath(r) ?? (r ? `${coll}/${refId(r)}` : null);
 const nameOfDoc = (d) => (d ? d.seriesName ?? d.title ?? d.name ?? d.tier ?? null : null);
 
-/** Item ids behind one content reference (series / solar voice playlist -> sequence[], content_urls -> itself). */
-function itemIdsOf(type, path, docs) {
+/** Leaf items behind one content reference (series -> episodes, solar voice playlist -> audios, content_urls -> itself). */
+function leavesOf(type, path, docs) {
   if (!path) return [];
-  if (type === "generalcontent") return [refId(path)];
-  const seq = docs.get(path)?.sequence;
-  return Array.isArray(seq) ? seq.map(refId).filter(Boolean) : [];
+  if (type === "generalcontent") return [{ id: refId(path), path, type: "generalcontent" }];
+  return P.leafPathsOf(type === "eiflix" ? "series" : "solarvoicePlaylist", docs.get(path)).map((l) => ({ ...l, type: type === "eiflix" ? "eiflixcontent" : "solarvoice" }));
 }
 
-function progressOf(ids, ctx) {
-  let watched = 0, completed = 0, durationKnown = 0, last = null;
-  for (const id of ids) {
-    const p = ctx.progress.get(id);
-    if (!p || !p.totaltimespend) continue;
-    watched += 1;
-    if (p.lastWatched && (!last || p.lastWatched > last)) last = p.lastWatched;
-    const dur = Number(ctx.docs.get(`episodes/${id}`)?.duration) || null;
-    if (dur) { durationKnown += 1; if (p.totaltimespend >= dur * COMPLETE_RATIO) completed += 1; }
-  }
-  return { totalItems: ids.length, watched, completed: durationKnown ? completed : null, pct: ids.length ? Math.round((watched / ids.length) * 100) : 0, lastWatched: last };
+/** Shared progress model (../progress.js) over leaf items: totals, % completed / started / average, every item. */
+function progressOf(leaves, ctx) {
+  const items = leaves.map((l) => P.itemFor(l.id, l.path, l.type, ctx.progress, ctx.docs));
+  const s = P.summarize(items);
+  return {
+    totalItems: s.totalItems, watched: s.completed + s.inProgress, completed: s.completed, inProgress: s.inProgress, notStarted: s.notStarted,
+    pct: s.startedPct, completedPct: s.completedPct, averageProgressPct: s.averageProgressPct, lastWatched: s.lastWatched, items,
+  };
 }
 
 /** Series setup problems. docs: Map(path -> doc | null); null = fetched and missing, undefined = not fetched. */
@@ -110,7 +107,8 @@ function project(raw, opts = {}) {
   const current = (Array.isArray(pmd.tier) ? pmd.tier : []).map(refId).filter(Boolean);
   const ev = evaluateTiers(pmd, raw.rules || [], raw.bigLevels || []);
   const expected = ev.expected.map((e) => e.tierid);
-  const ctx = { progress: progressMap(raw.analytics), docs };
+  const completedSeries = new Set(raw.allTime?.ids || []);
+  const ctx = { progress: P.progressMap(raw.analytics), docs };
   const pid = raw.profileid;
 
   const seriesHits = (raw.series || []).map((s) => ({ s, score: matchScore(query, s.seriesName ?? s.name) })).filter((x) => x.score > 0)
@@ -144,7 +142,7 @@ function project(raw, opts = {}) {
       kind: "series", id: s.id, name: s.seriesName ?? s.name ?? null, score, matchedVia: "name",
       eligibleNow: unlockedBy.some((u) => u.held), eligibleWithExpectedTier: unlockedBy.some((u) => u.expected),
       unlockedBy, howToUnlock, inPlaylists: playlistsContaining(sPath),
-      progress: progressOf(itemIdsOf("eiflix", sPath, docs), ctx),
+      progress: progressOf(leavesOf("eiflix", sPath, docs), ctx), completedAllTime: completedSeries.has(s.id),
       configIssues: seriesIssues(s, docs, tiers),
     };
   });
@@ -153,7 +151,7 @@ function project(raw, opts = {}) {
     const p = pathOf(r, CONTENT_TYPES[t]);
     return { path: p, name: nameOfDoc(docs.get(p)), exists: docs.get(p) === undefined ? null : docs.get(p) !== null };
   })]));
-  const idsOfPlaylist = (m) => Object.keys(CONTENT_TYPES).flatMap((t) => (Array.isArray(m[t]) ? m[t] : []).flatMap((r) => itemIdsOf(t, pathOf(r, CONTENT_TYPES[t]), docs)));
+  const idsOfPlaylist = (m) => Object.keys(CONTENT_TYPES).flatMap((t) => (Array.isArray(m[t]) ? m[t] : []).flatMap((r) => leavesOf(t, pathOf(r, CONTENT_TYPES[t]), docs)));
 
   const masterItems = masterHits.map(({ m, score, via }) => {
     const copies = myCopiesOf(m), assigned = (m.profileid || []).includes(pid);
@@ -167,7 +165,7 @@ function project(raw, opts = {}) {
   });
 
   const ownItems = ownHits.map((c) => {
-    const ids = (Array.isArray(c.list) ? c.list : []).flatMap((r) => itemIdsOf(c.type, pathOf(r, CONTENT_TYPES[c.type] || "series"), docs));
+    const ids = (Array.isArray(c.list) ? c.list : []).flatMap((r) => leavesOf(c.type, pathOf(r, CONTENT_TYPES[c.type] || "series"), docs));
     return { kind: "participantPlaylist", id: c.id, title: c.title ?? null, type: c.type ?? null, score: matchScore(query, c.title), matchedVia: "title",
       ...validityOf(c, now), deleted: c.delete === true, bufferdocref: refPath(c.bufferdocref), progress: progressOf(ids, ctx), configIssues: [] };
   });
@@ -253,17 +251,20 @@ async function load(profileid, opts = {}) {
     if (it.kind === "participantPlaylist") for (const c of myPlaylists.filter((x) => x.id === it.id)) for (const r of c.list || []) { const p = pathOf(r, CONTENT_TYPES[c.type] || "series"); if (c.type === "eiflix") addSeries(p); else refs.add(p); }
   }
   for (const r of rules) for (const list of Object.values(r.productaccess || {})) for (const q of list || []) if (q?.productid) refs.add(`products/${q.productid}`);
-  const fetched = await getAllByRef([...refs].slice(0, 600));
-  // solar voice playlists' own sequences are needed for progress — already in `fetched` when referenced
-  const docs = new Map([...series.map((s) => [s._path ?? `series/${s.id}`, s]), ...fetched]);
-  return project({ profileid, query, pmd, rules, tiers, bigLevels, series, masters, myPlaylists, analytics, docs }, opts);
+  const [fetched, allTime] = await Promise.all([getAllByRef([...refs].slice(0, 600)), P.loadAllTimeSeries(profileid)]);
+  // second round: tracks inside matched Solar Voice playlists (titles / runtime)
+  const tracks = [];
+  for (const [p, d] of fetched) if (d && P.containerKind(p) === "solarvoicePlaylist") for (const l of P.leafPathsOf("solarvoicePlaylist", d)) tracks.push(l.path);
+  const fetched2 = tracks.length ? await getAllByRef(tracks.slice(0, 400)) : new Map();
+  const docs = new Map([...series.map((s) => [s._path ?? `series/${s.id}`, s]), ...fetched, ...fetched2]);
+  return project({ profileid, query, pmd, rules, tiers, bigLevels, series, masters, myPlaylists, analytics, docs, allTime }, opts);
 }
 
 module.exports = Object.freeze({
   name: "contentLookup",
   description: "Find EiFlix content BY NAME for a participant (contentName=…): every matching series (any tier) and curated playlist (master playlists by title or containing the series, and the participant's own copies). Says whether they can watch it (eligible_by_tier | via_playlist_active | via_playlist_expired | locked | not_found), which tier unlocks it and the rules to reach it, progress, expiry, and content setup problems (series without tier / episodes, missing episodes, deleted or expired playlists, assignment not copied to the participant). Team actions are reported, never performed.",
   input_schema: withFilter("contentName", { type: "string", description: "Name (or part of it) of the series or playlist the participant asked for" }),
-  sources: [C.SERIES.name, C.BUFFERMIX.name, C.RECOMMENDED_PLAYLIST.name, C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.CONTENT_ANALYTICS.name, C.EPISODES.name, C.SOLAR_VOICE_PLAYLIST.name, C.CONTENT_URLS.name, C.PRODUCTS.name],
+  sources: [C.SERIES.name, C.BUFFERMIX.name, C.RECOMMENDED_PLAYLIST.name, C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.SOLAR_VOICE_AUDIOS.name, C.EPISODES.name, C.SOLAR_VOICE_PLAYLIST.name, C.CONTENT_URLS.name, C.PRODUCTS.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
   load, project, matchScore, seriesIssues, masterIssues,
 });

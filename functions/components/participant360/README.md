@@ -46,6 +46,21 @@ tool result that breaks this shape.
 | systemBilling | — | Watson ledger (variant a — participant side; org-side vendor billing has no data source). Built from finance.ledgerOf so every payment appears once (incl. unallocated) |
 | profileAuthentication | — | auth.getUser, profile_data, new_user_data, emailOTPs, timeline log, firestore_audit_log, FCM_token |
 
+## Viewing progress (one model — `progress.js`)
+
+Used by recommendation, eiflixAccess, journeyPlanning and contentLookup. From `content analytics` rows
+(`videoid`, `totaltimespend`, `lastwatchedtime` = seconds or Dart Duration string, `totalruntime`, `status`):
+
+* **completed** = `status === "complete"`, or time watched / position reached ≥ 90% of `totalruntime`
+  (fallback runtime: `episodes.duration`). `SHORT_ITEM_S` (0 = off) can ignore the flag on short clips like the
+  admin Content Analytics screen does (60 s there).
+* **inProgress** = anything watched or any position reached; otherwise **notStarted**.
+* per item: `progressPct` (furthest of position / time ÷ runtime, capped 100), `lastPosition` (latest view),
+  `furthestPosition`, `runtime`, `totaltimespend`, `lastWatched`, `views`.
+* totals: `completedPct`, `startedPct`, `averageProgressPct`.
+* all-time completed series: `participant content analytics/{profileid}.eiflixseries[]` → `completedAllTime`.
+* curated playlist entries (series / solar voice playlist / content_urls) are expanded into their items.
+
 ## Layout
 
 ```

@@ -27,7 +27,7 @@ const {
   toIso, toMs, refId, refPath, plural, sinceFilter,
 } = require("../envelope");
 const { ACTIVE_STATUSES } = require("./activeProduct");
-const { progressMap, COMPLETE_RATIO } = require("./recommendation");
+const P = require("../progress");
 
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const CONTENT_KINDS = Object.freeze(["solarvoice", "eiflix", "generalcontent"]);
@@ -111,25 +111,28 @@ function itemIdsOf(kind, path, names) {
   return Array.isArray(seq) ? seq.map(refId).filter(Boolean) : [];
 }
 
+/** Leaf items of a planned entry: series -> episodes, solar voice playlist -> audios, content_urls -> itself. */
+function leavesOf(kind, path, docs) {
+  if (!path) return [];
+  if (kind === "generalcontent") return [{ id: refId(path), path }];
+  return P.leafPathsOf(kind === "eiflix" ? "series" : "solarvoicePlaylist", docs.get(path));
+}
+
 /**
- * LIVE progress from `content analytics` (written by the app on every view; `videoid` = item id), so it no longer
- * depends on a coach re-saving the plan. completed = watched >= 90% of the duration, known only for EiFlix episodes
- * (they carry `duration`); for other items `completed` is null and `watched` is the measure.
+ * LIVE progress from `content analytics` (shared model, ../progress.js), so it no longer depends on a coach
+ * re-saving the plan: per item completed / inProgress / notStarted, progress %, last position; per entry the totals,
+ * how many were watched in the planned month, and (EiFlix) whether the series is complete all-time (rollup).
  */
-function liveProgressOf(ids, ctx, monthKey) {
-  let watched = 0, completed = 0, durationKnown = 0, inMonth = 0, last = null;
-  for (const id of ids) {
-    const p = ctx.progress.get(id);
-    if (!p || !p.totaltimespend) continue;
-    watched += 1;
-    if (p.lastWatched && (!last || p.lastWatched > last)) last = p.lastWatched;
-    if ((ctx.viewMonths.get(id) || new Set()).has(monthKey)) inMonth += 1;
-    const dur = Number(ctx.episodes.get(`episodes/${id}`)?.duration) || null;
-    if (dur) { durationKnown += 1; if (p.totaltimespend >= dur * COMPLETE_RATIO) completed += 1; }
-  }
+function liveProgressOf(kind, path, ctx, monthKey) {
+  const type = kind === "eiflix" ? "eiflixcontent" : kind === "solarvoice" ? "solarvoice" : "generalcontent";
+  const items = leavesOf(kind, path, ctx.docs).map((l) => P.itemFor(l.id, l.path, type, ctx.progress, ctx.docs));
+  const s = P.summarize(items);
   return {
-    totalItems: ids.length, watched, completed: durationKnown ? completed : null,
-    pct: ids.length ? Math.round((watched / ids.length) * 100) : 0, lastWatched: last, watchedInPlannedMonth: inMonth,
+    totalItems: s.totalItems, watched: s.completed + s.inProgress, completed: s.completed, inProgress: s.inProgress, notStarted: s.notStarted,
+    pct: s.startedPct, completedPct: s.completedPct, averageProgressPct: s.averageProgressPct, lastWatched: s.lastWatched,
+    watchedInPlannedMonth: items.filter((i) => i.status !== "notStarted" && (ctx.viewMonths.get(i.videoid) || new Set()).has(monthKey)).length,
+    completedAllTime: kind === "eiflix" ? ctx.completedSeries.has(refId(path)) : null,
+    items,
   };
 }
 
@@ -141,7 +144,7 @@ function projectContent(entry, names, kind, ctx, monthKey) {
     // as of the last time a coach saved the plan (NOT live) — kept for comparison
     completedcontent: Array.isArray(entry?.completedcontent) ? entry.completedcontent.length : 0,
     completedplaylist: Array.isArray(entry?.completedplaylist) ? entry.completedplaylist.length : 0,
-    liveProgress: liveProgressOf(itemIdsOf(kind, path, names), ctx, monthKey),
+    liveProgress: liveProgressOf(kind, path, ctx, monthKey),
   };
 }
 
@@ -164,7 +167,7 @@ function project(raw, opts = {}) {
     if (!id || !mk || !(Number(r.totaltimespend) > 0)) continue;
     viewMonths.set(id, (viewMonths.get(id) || new Set()).add(mk));
   }
-  const ctx = { progress: progressMap(raw.analytics), viewMonths, episodes: raw.episodes || new Map() };
+  const ctx = { progress: P.progressMap(raw.analytics), viewMonths, docs: new Map([...names, ...(raw.episodes || new Map())]), completedSeries: new Set(raw.allTime?.ids || []) };
   const thisMonth = monthKeyOf(now);
   const products = (raw.psps || []).map((p) => projectProduct(p, names, raw.sequence, raw.templates, nowMs))
     .sort((a, b) => (a.sequenceorder ?? 99) - (b.sequenceorder ?? 99));
@@ -192,7 +195,12 @@ function project(raw, opts = {}) {
     m.counts = { products: m.products.length, ...Object.fromEntries([...CONTENT_KINDS, "workshop"].map((k) => [k, m.content ? m.content[k].length : 0])) };
     const entries = m.content ? CONTENT_KINDS.flatMap((k) => m.content[k]) : [];
     const total = entries.reduce((a, e) => a + e.liveProgress.totalItems, 0), watched = entries.reduce((a, e) => a + e.liveProgress.watched, 0);
-    m.contentProgress = entries.length ? { totalItems: total, watched, pct: total ? Math.round((watched / total) * 100) : 0, watchedInPlannedMonth: entries.reduce((a, e) => a + e.liveProgress.watchedInPlannedMonth, 0) } : null;
+    const allItems = entries.flatMap((e) => e.liveProgress.items);
+    const s = P.summarize(allItems);
+    m.contentProgress = entries.length ? {
+      totalItems: total, watched, pct: total ? Math.round((watched / total) * 100) : 0, watchedInPlannedMonth: entries.reduce((a, e) => a + e.liveProgress.watchedInPlannedMonth, 0),
+      completed: s.completed, inProgress: s.inProgress, notStarted: s.notStarted, completedPct: s.completedPct, averageProgressPct: s.averageProgressPct,
+    } : null;
   }
 
   const allMonths = [...months.values()].sort((a, b) => b.month.localeCompare(a.month));
@@ -284,19 +292,18 @@ async function load(profileid, opts = {}) {
     Promise.all(tplRefs.map((ref) => docsOf(C.PRODUCT_TO_SEQUENCE, (c) => c.where("product", "==", ref)).catch(() => []))),
     getAllByRef(refs),
   ]);
-  // durations only for planned EiFlix episodes the participant actually watched (needed for "completed")
-  const watched = new Set(analytics.map((r) => refId(r.videoid)).filter(Boolean));
-  const episodeIds = new Set();
-  for (const plan of plans) for (const e of plan.eiflix || []) for (const id of itemIdsOf("eiflix", refPath(e?.playlist), names)) if (watched.has(id)) episodeIds.add(id);
-  const episodes = await getAllByRef([...episodeIds].slice(0, 500).map((id) => `episodes/${id}`));
-  return project({ psps, plans, sequence, templates: templateLists.flat(), names, analytics, episodes }, opts);
+  // every planned episode / Solar Voice track (titles + runtime fallback for "completed") and the all-time rollup
+  const leafPaths = new Set();
+  for (const plan of plans) for (const k of ["eiflix", "solarvoice"]) for (const e of plan[k] || []) for (const l of leavesOf(k, refPath(e?.playlist), names)) leafPaths.add(l.path);
+  const [episodes, allTime] = await Promise.all([getAllByRef([...leafPaths].slice(0, 800)), P.loadAllTimeSeries(profileid)]);
+  return project({ psps, plans, sequence, templates: templateLists.flat(), names, analytics, episodes, allTime }, opts);
 }
 
 module.exports = Object.freeze({
   name: "journeyPlanning",
   description: "The participant's journey plan month by month: products planned to start (tentativestart) with status, delivery progress and whether they started on plan, plus the content planned per month (Solar Voice, EiFlix, general content, workshops) with who last edited the plan and when. Summary: planStatus current | expired | none, last completed product, next planned product, active product.",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.PSP.name, C.PARTICIPANT_PLANNING.name, C.CONTENT_ANALYTICS.name, C.EPISODES.name, C.DELIVERY_SEQUENCE.name, C.PRODUCT_TO_SEQUENCE.name, C.PRODUCTS.name, C.PACKAGE.name, C.PROFILE.name],
+  sources: [C.PSP.name, C.PARTICIPANT_PLANNING.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.EPISODES.name, C.SOLAR_VOICE_AUDIOS.name, C.DELIVERY_SEQUENCE.name, C.PRODUCT_TO_SEQUENCE.name, C.PRODUCTS.name, C.PACKAGE.name, C.PROFILE.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
   load, project, monthKeyOf, planningMonthOf, deliveryOf,
 });

@@ -177,10 +177,11 @@ describe("communication edge cases", () => {
 describe("recommendation / content edge cases", () => {
   test("progressMap dedupes by videoid and keeps latest date; list entries as refs/strings/objects", () => {
     const pm = T("recommendation").progressMap([{ videoid: "v", totaltimespend: 10, logdate: ts("2026-01-01T00:00:00Z") }, { videoid: ref("episodes/v"), totaltimespend: "5", logdate: ts("2026-02-01T00:00:00Z") }, { videoname: "noid" }, { totaltimespend: 1 }]);
-    expect(pm.get("v")).toEqual({ totaltimespend: 15, lastWatched: "2026-02-01T00:00:00.000Z" });
-    expect(pm.get("noid")).toEqual({ totaltimespend: 0, lastWatched: null });
+    expect(pm.get("v")).toMatchObject({ totaltimespend: 15, lastWatched: "2026-02-01T00:00:00.000Z", views: 2, lastPosition: 0, runtime: null, completeFlag: false });
+    expect(pm.get("noid")).toMatchObject({ totaltimespend: 0, lastWatched: null, views: 1 });
     const d = locked(T("recommendation").project({ playlists: [{ id: "p", list: ["a", { id: "b" }, { ref: ref("episodes/c") }, null] }] }, { now: NOW }));
-    expect(d.items[0].videos.map((v) => v.videoid)).toEqual(["a", "b", "c", null]);
+    expect(d.items[0].videos.map((v) => v.videoid)).toEqual(["a", "b", "c"]); // a null list entry is dropped, not a phantom video
+    expect(d.items[0].contents).toHaveLength(4);
     expect(d.items[0].kind).toBe("modeBased"); // personalised undefined -> not personal
   });
   test("content: missing durations -> completionPct null, type filter unknown, since filter", () => {

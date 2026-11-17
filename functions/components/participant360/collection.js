@@ -152,6 +152,7 @@ const C = Object.freeze({
   SOLAR_VOICE_PLAYLIST: { db: "default", name: "solar voice playlist" },
   CONTENT_URLS: { db: "default", name: "content_urls" },
   SOLAR_VOICE_AUDIOS: { db: "default", name: "solar voice audios" },
+  PARTICIPANT_CONTENT_ANALYTICS: { db: "default", name: "participant content analytics" }, // all-time rollup, doc id = profileid
 
   // scheduling
   APPOINTMENTS: { db: "default", name: "appointments" },

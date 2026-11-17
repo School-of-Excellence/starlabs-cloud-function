@@ -252,7 +252,7 @@ describe("journeyPlanning.project", () => {
       statusdates: { initiated: "2026-08-20T05:00:00.000Z", ongoing: "2026-08-21T05:00:00.000Z" },
       delivery: { source: "participantdeliverysequence", completedSteps: 1, totalSteps: 3, currentStep: "Session 2", currentStepStatus: "ready" } });
     expect(aug.content.solarvoice[0]).toEqual({ playlist: "solar voice playlist/sv1", name: "Morning Walk", preferredday: "all", preferredtime: "07:00", completedcontent: 2, completedplaylist: 0,
-      liveProgress: { totalItems: 0, watched: 0, completed: null, pct: 0, lastWatched: null, watchedInPlannedMonth: 0 } }); // no sequence / no views in this fixture
+      liveProgress: { totalItems: 0, watched: 0, completed: 0, inProgress: 0, notStarted: 0, pct: 0, completedPct: 0, averageProgressPct: null, lastWatched: null, watchedInPlannedMonth: 0, completedAllTime: null, items: [] } }); // no sequence / no views in this fixture
     expect(aug.content.eiflix[0]).toMatchObject({ name: "Owning", completedcontent: 0 });
     expect(aug.content.workshop).toEqual([{ ref: "workshopconfiguration/w1", name: "EI Masterclass" }]);
     expect(d.items.find((m) => m.month === "2026-07").lasteditedby).toEqual({ profileid: "EIS_8", name: null });
@@ -282,10 +282,12 @@ describe("journeyPlanning.project", () => {
       episodes: new Map([["episodes/e1", { duration: 600 }], ["episodes/e2", { duration: 600 }]]),
     }, { now: NOW }));
     const sep = d.items.find((m) => m.month === "2026-09");
-    expect(sep.content.eiflix[0].liveProgress).toEqual({ totalItems: 3, watched: 2, completed: 1, pct: 67, lastWatched: "2026-09-10T05:00:00.000Z", watchedInPlannedMonth: 1 });
-    expect(sep.content.solarvoice[0].liveProgress).toEqual({ totalItems: 2, watched: 1, completed: null, pct: 50, lastWatched: "2026-09-12T05:00:00.000Z", watchedInPlannedMonth: 1 });
-    expect(sep.content.generalcontent[0].liveProgress).toMatchObject({ totalItems: 1, watched: 1, completed: null, pct: 100, watchedInPlannedMonth: 1 });
-    expect(sep.contentProgress).toEqual({ totalItems: 6, watched: 4, pct: 67, watchedInPlannedMonth: 3 });
+    const eif = sep.content.eiflix[0].liveProgress;
+    expect(eif).toMatchObject({ totalItems: 3, watched: 2, completed: 1, inProgress: 1, notStarted: 1, pct: 67, completedPct: 33, averageProgressPct: 59, lastWatched: "2026-09-10T05:00:00.000Z", watchedInPlannedMonth: 1, completedAllTime: false });
+    expect(eif.items.map((i) => [i.videoid, i.status, i.progressPct])).toEqual([["e1", "completed", 100], ["e2", "inProgress", 17], ["e3", "notStarted", null]]);
+    expect(sep.content.solarvoice[0].liveProgress).toMatchObject({ totalItems: 2, watched: 1, completed: 0, inProgress: 1, pct: 50, completedPct: 0, averageProgressPct: null, lastWatched: "2026-09-12T05:00:00.000Z", watchedInPlannedMonth: 1, completedAllTime: null });
+    expect(sep.content.generalcontent[0].liveProgress).toMatchObject({ totalItems: 1, watched: 1, completed: 0, inProgress: 1, pct: 100, watchedInPlannedMonth: 1 });
+    expect(sep.contentProgress).toEqual({ totalItems: 6, watched: 4, pct: 67, watchedInPlannedMonth: 3, completed: 1, inProgress: 3, notStarted: 2, completedPct: 17, averageProgressPct: 59 });
     expect(d.summary.currentMonth.contentProgress).toEqual(sep.contentProgress);
     expect(JP().project({ plans: [{ id: "P_09_2026" }] }, { now: NOW }).data.items[0].contentProgress).toBeNull(); // empty plan doc -> no content
   });
@@ -385,7 +387,7 @@ describe("recommendation: playlist validity", () => {
     expect(d.counts).toMatchObject({ total: 3, expired: 1, deleted: 1 });
     expect(d.summary).toMatchObject({ latestPlaylistId: "p_live", latestPlaylistIsExpired: false, latestPlaylistExpiredate: "2026-09-27T10:00:00.000Z",
       nextExpiringPlaylist: { playlistid: "p_live", title: "Mode list", daysLeft: 10 } });
-    expect(d.summary.headline).toMatch(/latest "Mode list" 0% done, 10 days left · 1 expired$/);
+    expect(d.summary.headline).toMatch(/latest "Mode list" 0% done, 0% started, 10 days left · 1 expired$/);
   });
 });
 
