@@ -123,6 +123,14 @@ Both share `scripts/participant360/probe-lib.js` (unit-tested in `test/unit/part
 service account for an allow-listed project (`starlabs-test`, `starlabs-test-19`, `starlabs-cicd`); production / Watson / CRM
 project ids are hard-denied; ADC env vars are scrubbed before firebase-admin loads. Exit 0 ok · 1 tool failure · 2 usage · 3 refused.
 
+**crashes in the probe:** add `--crashlytics-tables <project.dataset.table,…>` (tables must be in the key's project; denied
+projects abort). The BigQuery client is built from the SAME key (explicit credentials, never ADC) and only SELECT statements
+pass. The key needs BigQuery Job User + Data Viewer on the export dataset. Without the flag, crashes reports "not configured".
+```
+node scripts/participant360/probe-all.js <profileid> --sa <starlabs-test key.json> --tools crashes \
+  --crashlytics-tables starlabs-test.firebase_crashlytics.com_soe_launchyourlegacy_ANDROID_REALTIME,starlabs-test.firebase_crashlytics.com_soe_launchyourlegacy_ANDROID
+```
+
 ## Tests
 
 `npx jest test/unit/participant360` — envelope helpers, every tool's `project()` on synthetic docs,

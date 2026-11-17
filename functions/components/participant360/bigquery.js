@@ -28,7 +28,12 @@ function parseTables(value) {
   return { tables: all.filter((t) => TABLE_RE.test(t)), invalid: all.filter((t) => !TABLE_RE.test(t)) };
 }
 
+let _tablesOverride = null;
+/** The probe (scripts/participant360) passes its own, already-checked tables. null resets to the param. */
+function setTables(list) { _tablesOverride = Array.isArray(list) ? list : null; }
+
 function crashlyticsTables() {
+  if (_tablesOverride) return parseTables(_tablesOverride.join(","));
   let raw = "";
   try { raw = CRASHLYTICS_TABLES.value(); } catch { raw = ""; }
   return parseTables(raw);
@@ -56,4 +61,4 @@ async function runQuery(client, query, params) {
   return Array.isArray(res) ? res[0] || [] : [];
 }
 
-module.exports = { CRASHLYTICS_TABLES, MAX_BYTES_BILLED, TABLE_RE, parseTables, crashlyticsTables, setClient, getClient, runQuery };
+module.exports = { CRASHLYTICS_TABLES, MAX_BYTES_BILLED, TABLE_RE, parseTables, crashlyticsTables, setTables, setClient, getClient, runQuery };

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* global process, __filename */
 /**
- * probe-all.js — run ALL 20 participant360 tools for one real participant against the TEST Firebase
+ * probe-all.js — run ALL 21 participant360 tools for one real participant against the TEST Firebase
  * project (starlabs-test, the Firestore project behind starlabs-test-19.web.app) and write one JSON
  * report containing every tool's response.
  *
@@ -16,9 +16,12 @@
  *     --sa <path>        service-account JSON for the test project (default: $STARLABS_TEST_SA, then
  *                        $GOOGLE_APPLICATION_CREDENTIALS)
  *     --project <id>     expected project id (default: starlabs-test); must be allow-listed AND match the key
- *     --tools a,b,c      run only these tools, in this order (default: all 20, cheapest first)
+ *     --tools a,b,c      run only these tools, in this order (default: all 21, cheapest first)
  *     --limit <n>        items cap per tool (default 20)
  *     --since <ISO>      only items on/after this date (tools with time-ordered items)
+ *     --crashlytics-tables <a,b>  Crashlytics BigQuery export tables for the crashes tool, each
+ *                        project.dataset.table IN THE KEY'S PROJECT (e.g. starlabs-test.firebase_crashlytics.
+ *                        com_soe_launchyourlegacy_ANDROID_REALTIME). The key needs BigQuery Job User + Data Viewer.
  *     --out <file>       write the JSON report here (default: probe-output/participant360-<profileid>.json,
  *                        a git-ignored folder under functions/)
  *     --fail-fast        stop at the first failing tool (default: continue and report all)
@@ -29,7 +32,7 @@
  *     npm run p360:probe:all -- IoHmVM93pSw9SQ4KBzUn --sa C:\keys\starlabs-test.json
  *
  * OUTPUT
- *   stdout = one summary line per tool + "n/20 tools ok". stderr = progress + audit lines.
+ *   stdout = one summary line per tool + "n/21 tools ok". stderr = progress + audit lines.
  *   The JSON report (--out) has: { ok, project, key, participant, generatedAt, tools[], results{tool: envelope} }.
  *
  * SAFETY
@@ -37,6 +40,8 @@
  *     [starlabs-test, starlabs-test-19, starlabs-cicd] and equal the key's project_id.
  *   - Refuses to run with FIRESTORE_EMULATOR_HOST set; scrubs ADC env vars before loading firebase-admin.
  *   - Watson (finance / systemBilling) is not configured here: those two report "not configured".
+ *   - crashes: BigQuery only with --crashlytics-tables, using the SAME key (no ADC); tables outside the key's
+ *     project or in a denied project abort; only SELECT statements can be sent. Without the flag: "not configured".
  *
  * Exit codes: 0 all tools ok · 1 some tool failed or participant not found · 2 usage · 3 safety refusal
  */
@@ -61,6 +66,7 @@ function usage() {
   try {
     // 1) key + project safety — no Firebase code loaded yet
     const { sa } = lib.loadServiceAccount(args);
+    lib.checkCrashlyticsTables(args.crashlyticsTables, sa.project_id); // BigQuery targets checked with the key, before any Firebase code loads
     const tools = lib.selectTools({ tool: null, tools: args.tools && args.tools.length ? args.tools : lib.ALL_ORDER }, lib.listTools());
     lib.hardenEnv();
 
@@ -68,6 +74,9 @@ function usage() {
     admin = require("firebase-admin");
     admin.initializeApp({ credential: admin.credential.cert(sa), projectId: sa.project_id });
     console.error(`▶ project ${sa.project_id} · ${tools.length} tool(s) · key ${args.key}`);
+    // crashes tool: BigQuery client from the same key (never ADC), tables checked against the allow/deny lists
+    const crash = lib.wireCrashlytics({ tables: args.crashlyticsTables, sa, bq: require("../../components/participant360/bigquery") });
+    console.error(`▶ ${crash.note}`);
 
     // 3) resolve once, run every tool through the real registry path
     const p360 = require("../../components/participant360");

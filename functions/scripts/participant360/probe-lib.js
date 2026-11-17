@@ -37,11 +37,12 @@ class ProbeError extends Error {
  * @param {{ multiTool?: boolean }} [o]  multiTool: accept --tools a,b (probe-all) instead of --tool
  */
 function parseArgs(argv, o = {}) {
-  const out = { key: null, sa: null, project: DEFAULT_PROJECT, tool: "purchase", tools: null, limit: 20, since: null, outFile: null, raw: false, help: false, continueOnError: true };
+  const out = { key: null, sa: null, project: DEFAULT_PROJECT, tool: "purchase", tools: null, limit: 20, since: null, outFile: null, raw: false, help: false, continueOnError: true, crashlyticsTables: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => { if (i + 1 >= argv.length) throw new ProbeError(`${a} needs a value`, 2); return argv[++i]; };
     if (a === "--sa") out.sa = next();
+    else if (a === "--crashlytics-tables") out.crashlyticsTables = next().split(",").map((s) => s.trim()).filter(Boolean);
     else if (a === "--project") out.project = next();
     else if (a === "--tool") out.tool = next();
     else if (a === "--tools" && o.multiTool) out.tools = next().split(",").map((s) => s.trim()).filter(Boolean);
@@ -96,6 +97,60 @@ function checkProject(keyProjectId, requestedProject, { production = false } = {
 function hardenEnv(env = process.env) {
   if (env.FIRESTORE_EMULATOR_HOST) throw new ProbeError("FIRESTORE_EMULATOR_HOST is set — this probe targets the test project, not the emulator. Unset it first.", 3);
   for (const k of ADC_ENV) delete env[k];
+}
+
+// ─── Crashlytics BigQuery export (crashes tool) ──────────────────────────────────────────────
+/** project.dataset.table — same shape the tool itself accepts (components/participant360/bigquery.js). */
+const CRASH_TABLE_RE = /^[a-z][a-z0-9-]{4,61}[a-z0-9]\.[A-Za-z0-9_]{1,1024}\.[A-Za-z0-9_]{1,1024}$/;
+
+/**
+ * Every --crashlytics-tables entry must be a valid project.dataset.table whose PROJECT is the key's (test) project:
+ * the deny-list and allow-list apply to BigQuery exactly as they do to Firestore.
+ */
+function checkCrashlyticsTables(tables, keyProjectId) {
+  const list = Array.isArray(tables) ? tables : [];
+  for (const t of list) {
+    if (!CRASH_TABLE_RE.test(t)) throw new ProbeError(`--crashlytics-tables: '${t}' is not project.dataset.table`, 2);
+    const project = t.split(".")[0];
+    if (DENYLIST.includes(project)) throw new ProbeError(`HARD ABORT: crashlytics table '${t}' is in production/finance/CRM project '${project}'.`, 3);
+    if (project !== keyProjectId) throw new ProbeError(`crashlytics table '${t}' is not in the probed project '${keyProjectId}'. Refusing to run.`, 3);
+  }
+  return list;
+}
+
+/** Wraps a BigQuery client so only a single SELECT can ever be sent (defence in depth; the tool only SELECTs). */
+function readOnlyBigQuery(client) {
+  return {
+    query: (req) => {
+      const sql = String(req && req.query || "").trim();
+      if (!/^select\b/i.test(sql) || sql.replace(/;\s*$/, "").includes(";")) return Promise.reject(new ProbeError("probe refused a non-SELECT BigQuery statement", 3));
+      return client.query(req);
+    },
+  };
+}
+
+/**
+ * BigQuery client from the SAME service-account key (explicit credentials — never ADC; hardenEnv scrubbed it).
+ * Returns null when @google-cloud/bigquery is not installed (the tool then reports "not configured").
+ */
+function makeBigQueryClient(sa, req = require) {
+  let BigQuery;
+  try { ({ BigQuery } = req("@google-cloud/bigquery")); } catch { return null; }
+  return readOnlyBigQuery(new BigQuery({ projectId: sa.project_id, credentials: { client_email: sa.client_email, private_key: sa.private_key } }));
+}
+
+/**
+ * Points the crashes tool at the probed project's export. bq = components/participant360/bigquery.js.
+ * @returns {{ tables: string[], client: boolean, note: string }}
+ */
+function wireCrashlytics({ tables, sa, bq, req = require }) {
+  const list = checkCrashlyticsTables(tables, sa.project_id);
+  if (!list.length) return { tables: [], client: false, note: "crashes: no --crashlytics-tables given — the tool will report 'not configured'" };
+  const client = makeBigQueryClient(sa, req);
+  if (!client) return { tables: list, client: false, note: "crashes: @google-cloud/bigquery is not installed in functions/ — the tool will report 'not configured'" };
+  bq.setTables(list);
+  bq.setClient(client);
+  return { tables: list, client: true, note: `crashes: BigQuery ${list.length} table(s) in ${sa.project_id}, key ${sa.client_email}` };
 }
 
 // ─── tools ───────────────────────────────────────────────────────────────────────────────────
@@ -177,4 +232,4 @@ function exitCodeFor(results) {
   return results.length && results.every((r) => r.ok) ? 0 : 1;
 }
 
-module.exports = { ProbeError, DEFAULT_PROJECT, PRODUCTION_PROJECT, DENYLIST, ALLOWLIST, ALL_ORDER, ADC_ENV, TOOLS_DIR, OUTPUT_DIR, parseArgs, expandHome, loadServiceAccount, checkProject, hardenEnv, listTools, selectTools, toPlain, runOne, runMany, summaryTable, buildReport, exitCodeFor };
+module.exports = { ProbeError, DEFAULT_PROJECT, PRODUCTION_PROJECT, DENYLIST, ALLOWLIST, ALL_ORDER, ADC_ENV, TOOLS_DIR, OUTPUT_DIR, CRASH_TABLE_RE, parseArgs, expandHome, loadServiceAccount, checkProject, hardenEnv, checkCrashlyticsTables, readOnlyBigQuery, makeBigQueryClient, wireCrashlytics, listTools, selectTools, toPlain, runOne, runMany, summaryTable, buildReport, exitCodeFor };

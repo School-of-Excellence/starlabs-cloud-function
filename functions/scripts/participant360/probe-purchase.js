@@ -16,9 +16,12 @@
  *     --sa <path>        service-account JSON for the test project (default: $STARLABS_TEST_SA, then
  *                        $GOOGLE_APPLICATION_CREDENTIALS)
  *     --project <id>     expected project id (default: starlabs-test); must be allow-listed AND match the key
- *     --tool <name>      any of the 20 tools (default: purchase)
+ *     --tool <name>      any of the 21 tools (default: purchase)
  *     --limit <n>        items cap (default 20)
  *     --since <ISO>      only items on/after this date
+ *     --crashlytics-tables <a,b>  Crashlytics BigQuery export tables for the crashes tool, each
+ *                        project.dataset.table IN THE KEY'S PROJECT (e.g. starlabs-test.firebase_crashlytics.
+ *                        com_soe_launchyourlegacy_ANDROID_REALTIME). The key needs BigQuery Job User + Data Viewer.
  *     --out <file>       also write the JSON to a file (relative paths resolve under functions/probe-output/)
  *     --raw              also print the raw Firestore docs the purchase tool read (field-shape checks)
  *
@@ -36,6 +39,8 @@
  *     [starlabs-test, starlabs-test-19, starlabs-cicd] and equal the key's project_id.
  *   - Refuses to run with FIRESTORE_EMULATOR_HOST set; scrubs ADC env vars before loading firebase-admin.
  *   - Watson (finance / systemBilling) is not configured here: those two report "not configured".
+ *   - crashes: BigQuery only with --crashlytics-tables, using the SAME key (no ADC); tables outside the key's
+ *     project or in a denied project abort; only SELECT statements can be sent. Without the flag: "not configured".
  *
  * Exit codes: 0 ok · 1 tool failure / participant not found · 2 usage · 3 safety refusal
  */
@@ -59,6 +64,7 @@ function usage() {
   try {
     // 1) key + project safety — no Firebase code loaded yet
     const { sa } = lib.loadServiceAccount(args);
+    lib.checkCrashlyticsTables(args.crashlyticsTables, sa.project_id); // BigQuery targets checked with the key, before any Firebase code loads
     const [tool] = lib.selectTools(args, lib.listTools());
     if (args.raw && tool !== "purchase") console.error("▲ --raw is only implemented for the purchase tool; ignoring it.");
     lib.hardenEnv();
@@ -67,6 +73,9 @@ function usage() {
     admin = require("firebase-admin");
     admin.initializeApp({ credential: admin.credential.cert(sa), projectId: sa.project_id });
     console.error(`▶ project ${sa.project_id} · tool ${tool} · key ${args.key}`);
+    // crashes tool: BigQuery client from the same key (never ADC), tables checked against the allow/deny lists
+    const crash = lib.wireCrashlytics({ tables: args.crashlyticsTables, sa, bq: require("../../components/participant360/bigquery") });
+    console.error(`▶ ${crash.note}`);
 
     // 3) run through the real registry path
     const p360 = require("../../components/participant360");
