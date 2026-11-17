@@ -1,6 +1,6 @@
 # participant360 — read-only participant lookup tools
 
-20 tools that answer "what is going on with this participant" from the collections the Cloud
+21 tools that answer "what is going on with this participant" from the collections the Cloud
 Functions already maintain. One HTTP function for Angular / Postman / QA; the same handlers are
 exposed as a Messages-API tool registry for an AI support agent.
 
@@ -45,6 +45,7 @@ tool result that breaks this shape.
 | evolutionMapping | — | liveevolutionmapping, evolutionmappingvideo, accelerated evolution level, participant AEL, evolutionwishlistlog |
 | systemBilling | — | Watson ledger (variant a — participant side; org-side vendor billing has no data source). Built from finance.ledgerOf so every payment appears once (incl. unallocated) |
 | profileAuthentication | — | auth.getUser, profile_data, new_user_data, emailOTPs, timeline log, firestore_audit_log, FCM_token |
+| crashes | `crashType` | **BigQuery** (not Firestore): Firebase Crashlytics export tables in param `CRASHLYTICS_TABLES`, matched on `user.id` or custom key `profileid` = participant (app must call `setUserIdentifier(profileid)`). Count, last crash (version / device / OS), top issues, each event (issue, stack frame, last 5 breadcrumb names), old-build check vs newest build seen in 7 days, team actions (ask_to_update_app, escalate_to_app_team). Never selects user email / name / logs. Default window 30 days. "Not configured" envelope until set up |
 
 ## Viewing progress (one model — `progress.js`)
 
@@ -79,6 +80,7 @@ Owner = the part's product in participantsproduct with `status == null`.
 participant360/
 ├── index.js        registry TOOLS[] · runTool() · toolDefinitions() · HTTP front door `participant360`
 ├── envelope.js     pure helpers + envelope(); no Firestore
+├── bigquery.js     the ONLY file that queries BigQuery (crashes); table names validated, values as params, bytes cap
 ├── collection.js   frozen allow-list { KEY: { db, name } }, db ∈ default | forms | watson — the ONLY
 │                   file that opens Firestore. There is no "atc" branch (test enforces it).
 ├── resolve.js      profileid | email | phone → { profileid, email, name, uid, phone }
@@ -88,6 +90,10 @@ participant360/
 
 ## Setup
 
+* **Crashlytics (crashes tool)**: (1) Firebase console → Integrations → BigQuery → Crashlytics, streaming on; (2) app sets
+  `setUserIdentifier(profileid)`; (3) `npm install @google-cloud/bigquery` in functions/; (4) param `CRASHLYTICS_TABLES` =
+  comma list of `project.dataset.table` (realtime + batch tables, de-duplicated by event_id); (5) functions service account
+  `roles/bigquery.jobUser` + `roles/bigquery.dataViewer` on the dataset. Until then the tool answers "not configured".
 * **Watson**: set the secret once — `firebase functions:secrets:set WATSON_SERVICE_ACCOUNT` and paste the
   Watson service-account JSON. Without it `finance` / `systemBilling` return an empty envelope whose
   headline says so; every other tool is unaffected.
@@ -109,7 +115,7 @@ const { toolDefinitions, runTool, toToolResult } = require("./components/partici
 ## Probing the test database (read-only)
 
 ```
-node scripts/participant360/probe-all.js <profileid|email> --sa <starlabs-test key.json>          # all 20 tools -> probe-output/participant360-<pid>.json
+node scripts/participant360/probe-all.js <profileid|email> --sa <starlabs-test key.json>          # all 21 tools -> probe-output/participant360-<pid>.json
 node scripts/participant360/probe-purchase.js <profileid|email> --sa <key.json> --raw --out o.json  # one tool (default purchase) + raw docs
 npm run p360:probe:all -- <profileid> --sa <key.json>     ·     npm run p360:probe -- <profileid> --sa <key.json>
 ```

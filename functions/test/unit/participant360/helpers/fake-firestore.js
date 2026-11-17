@@ -117,8 +117,10 @@ function installFirebaseMocks(o = {}) {
   jest.doMock("firebase-admin", () => admin);
   jest.doMock("firebase-admin/firestore", () => ({ getFirestore }));
   jest.doMock("firebase-functions/v2/https", () => ({ onRequest }));
-  jest.doMock("firebase-functions/params", () => ({ defineSecret }));
-  return { admin, authApi, dbs, secrets, getFirestore, onRequest, defineSecret };
+  // string params (e.g. CRASHLYTICS_TABLES): value from the same `secrets` map, else the declared default
+  const defineString = jest.fn((name, o = {}) => ({ name, value: () => (secrets.has(name) ? secrets.get(name) : o.default ?? "") }));
+  jest.doMock("firebase-functions/params", () => ({ defineSecret, defineString }));
+  return { admin, authApi, dbs, secrets, getFirestore, onRequest, defineSecret, defineString };
 }
 
 const MOD = "../../../../components/participant360";
