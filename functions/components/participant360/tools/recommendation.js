@@ -48,8 +48,52 @@ function validityOf(pl, now) {
   return { expiredate: toIso(pl.expiredate), isExpired, daysLeft: isExpired ? 0 : daysUntil(new Date(exp), now) };
 }
 
+/**
+ * What a playlist `list[]` entry points to. Curated playlists (Manage Recommended Playlist -> buffermix archive ->
+ * fan-out) store CONTAINERS, not videos: eiflix -> series/{id}, solarvoice -> solar voice playlist/{id},
+ * generalcontent -> content_urls/{id}. Older / mode playlists may hold episode ids directly ("video").
+ */
+const CONTAINER_PREFIX = Object.freeze([["series/", "series"], ["solar voice playlist/", "solarvoicePlaylist"], ["content_urls/", "content"]]);
+const entryPath = (e) => (e && typeof e === "object" && typeof e.path === "string" ? e.path : null);
+const containerKind = (path) => (path ? (CONTAINER_PREFIX.find(([p]) => path.startsWith(p)) || [])[1] ?? null : null);
+
+function itemFrom(id, docPath, type, progress, docs) {
+  const doc = docs.get(docPath) || null;
+  const p = progress.get(id) || { totaltimespend: 0, lastWatched: null };
+  const duration = Number(doc?.duration) || null;
+  const status = p.totaltimespend === 0 ? "notStarted" : duration && p.totaltimespend >= duration * COMPLETE_RATIO ? "completed" : "inProgress";
+  return { videoid: id, title: doc?.title ?? doc?.name ?? null, type, totaltimespend: p.totaltimespend, lastWatched: p.lastWatched, status };
+}
+
+/** One list entry -> { kind, path, name, exists, items[] } with every episode / track / content item inside it. */
+function expandEntry(entry, progress, docs) {
+  const path = entryPath(entry), kind = containerKind(path);
+  const doc = path ? docs.get(path) : undefined;
+  const exists = doc === undefined ? null : doc !== null;
+  if (!kind) {
+    const v = projectVideo(entry, progress, docs);
+    return { kind: "video", path: path ?? (v.videoid ? `episodes/${v.videoid}` : null), name: v.title, exists, items: [v] };
+  }
+  if (kind === "content") {
+    const v = itemFrom(refId(path), path, "generalcontent", progress, docs);
+    return { kind, path, name: v.title, exists, items: [v] };
+  }
+  const items = (Array.isArray(doc?.sequence) ? doc.sequence : []).map((r) => {
+    const id = refId(r);
+    const leaf = kind === "series" ? `episodes/${id}` : (entryPath(r) ?? `solar voice audios/${id}`);
+    return itemFrom(id, leaf, kind === "series" ? "eiflixcontent" : "solarvoice", progress, docs);
+  }).filter((v) => v.videoid);
+  return { kind, path, name: doc ? doc.seriesName ?? doc.name ?? doc.title ?? null : null, exists, items };
+}
+
 function projectPlaylist(pl, progress, episodes, now = new Date()) {
-  const videos = (pl.list || []).map((e) => projectVideo(e, progress, episodes));
+  const contents = (pl.list || []).map((e) => {
+    const c = expandEntry(e, progress, episodes);
+    const ct = tally(c.items, "status");
+    return { ...c, counts: { items: c.items.length, completed: ct.completed || 0, inProgress: ct.inProgress || 0, notStarted: ct.notStarted || 0 },
+      progressPct: c.items.length ? Math.round(((ct.completed || 0) / c.items.length) * 100) : 0 };
+  });
+  const videos = contents.flatMap((c) => c.items);
   const t = tally(videos, "status");
   const done = t.completed || 0;
   return {
@@ -57,9 +101,38 @@ function projectPlaylist(pl, progress, episodes, now = new Date()) {
     playlistid: pl.id, procedureid: null, title: pl.title ?? null, type: pl.type ?? null, mode: pl.mode ?? pl.participantmode ?? null,
     date: toIso(pl.date), ...validityOf(pl, now), bufferdocref: refPath(pl.bufferdocref), personalised: pl.personalised === true,
     progressPct: videos.length ? Math.round((done / videos.length) * 100) : 0,
-    counts: { videos: videos.length, completed: done, inProgress: t.inProgress || 0, notStarted: t.notStarted || 0 },
+    counts: { videos: videos.length, completed: done, inProgress: t.inProgress || 0, notStarted: t.notStarted || 0, contents: contents.length },
+    contentNames: contents.map((c) => c.name).filter(Boolean),
+    contents,
     videos,
   };
+}
+
+/**
+ * Fetch everything playlist entries point to, in two getAll rounds: the containers (series / solar voice playlist /
+ * content_urls) and direct episode ids, then the episodes / audios inside the containers. Map(path -> doc | null).
+ */
+async function loadPlaylistDocs(playlists) {
+  const containers = new Set(), leaves = new Set();
+  for (const pl of playlists || []) for (const e of pl.list || []) {
+    const p = entryPath(e);
+    if (containerKind(p)) containers.add(p);
+    else {
+      const id = typeof e === "string" ? e : refId(e?.id ?? e?.videoid ?? e?.ref);
+      if (id) leaves.add(`episodes/${id}`);
+    }
+  }
+  const first = await getAllByRef([...containers].slice(0, 300));
+  for (const [p, d] of first) {
+    if (!d) continue;
+    const kind = containerKind(p);
+    for (const r of d.sequence || []) {
+      const id = refId(r);
+      if (id) leaves.add(kind === "series" ? `episodes/${id}` : (entryPath(r) ?? `solar voice audios/${id}`));
+    }
+  }
+  const second = await getAllByRef([...leaves].slice(0, 800));
+  return new Map([...first, ...second]);
 }
 
 function projectProcedure(pr, procedures) {
@@ -118,9 +191,8 @@ async function load(profileid, opts = {}) {
     docsOf(C.PROCEDURE_RECOMMEND, (c) => c.where("profileid", "==", profileid)).catch(() => []),
   ]);
   if (!playlists.length && !procedureRecs.length) return emptyEnvelope("No recommendations on record for this profile.", parseOptions(opts).now);
-  const videoIds = new Set(playlists.flatMap((p) => (p.list || []).map((e) => (typeof e === "string" ? e : refId(e?.id ?? e?.videoid ?? e?.ref)))).filter(Boolean));
   const [episodes, procedures] = await Promise.all([
-    getAllByRef([...videoIds].slice(0, 300).map((id) => `episodes/${id}`)),
+    loadPlaylistDocs(playlists.filter((p) => p.delete !== true)),
     getAllByRef(procedureRecs.map((p) => p.procedureref).filter(Boolean)),
   ]);
   return project({ pmd, playlists, analytics, episodes, procedureRecs, procedures }, opts);
@@ -130,7 +202,7 @@ module.exports = Object.freeze({
   name: "recommendation",
   description: "All recommended content — personal playlists and mode-based playlists — with per-video progress (notStarted | inProgress | completed) and validity (expiredate, isExpired, daysLeft; deleted playlists left out), plus recommended procedures. NOT for what they watched outside recommendations (use content).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.PMD.name, C.RECOMMENDED_PLAYLIST.name, C.CONTENT_ANALYTICS.name, C.EPISODES.name, C.PROCEDURE_RECOMMEND.name, C.PROCEDURES.name],
+  sources: [C.PMD.name, C.RECOMMENDED_PLAYLIST.name, C.CONTENT_ANALYTICS.name, C.EPISODES.name, C.SERIES.name, C.SOLAR_VOICE_PLAYLIST.name, C.SOLAR_VOICE_AUDIOS.name, C.CONTENT_URLS.name, C.PROCEDURE_RECOMMEND.name, C.PROCEDURES.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, progressMap, projectPlaylist, validityOf, COMPLETE_RATIO,
+  load, project, progressMap, projectPlaylist, validityOf, COMPLETE_RATIO, loadPlaylistDocs, expandEntry,
 });

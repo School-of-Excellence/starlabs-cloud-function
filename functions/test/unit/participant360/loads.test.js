@@ -315,6 +315,18 @@ describe("tool.load() against the golden seed", () => {
   test("contentLookup: no contentName -> empty envelope", async () => {
     expect((await tool("contentLookup").load(PID, opts)).data.summary.headline).toBe("No content name given (contentName).");
   });
+  test("recommendation + eiflixAccess: curated playlist entries fetched in two rounds (containers, then their episodes)", async () => {
+    dbs.default._store.set("series", new Map([["s9", { seriesName: "Mega Consultation Masterclass", tier: [], sequence: [ref("episodes/ep1"), ref("episodes/ep2")] }]]));
+    dbs.default._store.set("recommended mix playlist", new Map([
+      ["c1", { profileid: PID, title: "July 2026 - Mega Consultation Masterclass", type: "eiflix", date: ts("2026-09-01T00:00:00Z"), expiredate: ts("2026-12-05T00:00:00Z"), list: [ref("series/s9")] }],
+    ]));
+    const r = okData(await tool("recommendation").load(PID, opts));
+    expect(r.items[0]).toMatchObject({ playlistid: "c1", contentNames: ["Mega Consultation Masterclass"], counts: { videos: 2, completed: 1, notStarted: 1 } }); // ep1: 612 of 640 s
+    expect(r.items[0].contents[0].items.map((v) => v.title)).toEqual(["Owning the Outcome", "Second"]);
+    dbs.default._store.set("participant metadata", new Map([[PID, { profileid: PID, activejourney: "uP", consumedproducts: [], tier: [] }]]));
+    const e = okData(await tool("eiflixAccess").load(PID, opts));
+    expect(e.items.find((i) => i.kind === "playlist")).toMatchObject({ contentNames: ["Mega Consultation Masterclass"], counts: { videos: 2 } });
+  });
   test("purchase: eligibleProducts from the active purchase's journey, matched against the products and journey catalogues", async () => {
     dbs.default._store.set("journey", new Map([["uP", { journey: "uP! Journey 2026", addonproducts: ["Live Event", "Kick-off"], journeyupgrades: ["BiG"] }], ["big", { journey: "BiG" }]]));
     const d = okData(await tool("purchase").load(PID, opts));

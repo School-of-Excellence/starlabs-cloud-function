@@ -389,6 +389,46 @@ describe("recommendation: playlist validity", () => {
   });
 });
 
+describe("recommendation: curated playlist contents (list = series / solar voice playlist / content_urls)", () => {
+  const SER = ref("series/s_mega"), SVP = ref("solar voice playlist/sv1"), CU = ref("content_urls/c1"), GONE = ref("series/s_gone");
+  const docs = new Map([
+    ["series/s_mega", { seriesName: "Mega Consultation Masterclass", sequence: [ref("episodes/e1"), ref("episodes/e2"), ref("episodes/e3")] }],
+    ["episodes/e1", { title: "Session 1", duration: 600 }], ["episodes/e2", { title: "Session 2", duration: 600 }], ["episodes/e3", { title: "Session 3", duration: 600 }],
+    ["solar voice playlist/sv1", { name: "Morning Walk", sequence: [ref("solar voice audios/a1"), "a2"] }],
+    ["solar voice audios/a1", { name: "Walk 1" }], ["solar voice audios/a2", { name: "Walk 2" }],
+    ["content_urls/c1", { title: "Masterclass notes" }],
+    ["series/s_gone", null],
+  ]);
+  const analytics = [
+    { videoid: "e1", totaltimespend: 600, logdate: ts("2026-09-10T00:00:00Z") },
+    { videoid: "e2", totaltimespend: 100, logdate: ts("2026-09-11T00:00:00Z") },
+    { videoid: "a1", totaltimespend: 50, logdate: ts("2026-09-12T00:00:00Z") },
+  ];
+  test("each entry expanded into what is inside it, with names and per-item progress", () => {
+    const d = expectLocked(T("recommendation").project({ playlists: [
+      { id: "p_eif", title: "July 2026 – Mega Consultation Masterclass", type: "eiflix", date: ts("2026-09-01T00:00:00Z"), expiredate: ts("2026-12-05T00:00:00Z"), list: [SER, GONE] },
+      { id: "p_sv", title: "Mix", type: "solarvoice", date: ts("2026-08-01T00:00:00Z"), list: [SVP] },
+      { id: "p_gc", title: "Notes", type: "generalcontent", date: ts("2026-07-01T00:00:00Z"), list: [CU] },
+    ], analytics, episodes: docs }, { now: NOW }));
+    const eif = d.items.find((p) => p.playlistid === "p_eif");
+    expect(eif.contentNames).toEqual(["Mega Consultation Masterclass"]);
+    expect(eif.contents.map((c) => [c.kind, c.path, c.name, c.exists, c.counts.items, c.progressPct])).toEqual([
+      ["series", "series/s_mega", "Mega Consultation Masterclass", true, 3, 33], ["series", "series/s_gone", null, false, 0, 0],
+    ]);
+    expect(eif.contents[0].items.map((v) => [v.videoid, v.title, v.status])).toEqual([["e1", "Session 1", "completed"], ["e2", "Session 2", "inProgress"], ["e3", "Session 3", "notStarted"]]);
+    expect(eif).toMatchObject({ progressPct: 33, counts: { videos: 3, completed: 1, inProgress: 1, notStarted: 1, contents: 2 }, isExpired: false, daysLeft: 79 });
+    const sv = d.items.find((p) => p.playlistid === "p_sv");
+    expect(sv.contents[0]).toMatchObject({ kind: "solarvoicePlaylist", name: "Morning Walk", counts: { items: 2, inProgress: 1, notStarted: 1 } });
+    expect(sv.contents[0].items.map((v) => [v.videoid, v.title, v.type])).toEqual([["a1", "Walk 1", "solarvoice"], ["a2", "Walk 2", "solarvoice"]]);
+    expect(d.items.find((p) => p.playlistid === "p_gc").contents[0]).toMatchObject({ kind: "content", name: "Masterclass notes", counts: { items: 1, notStarted: 1 } });
+  });
+  test("old-style lists (episode ids / {id, title}) still work as direct videos", () => {
+    const d = T("recommendation").project({ playlists: [{ id: "old", list: ["e1", { id: "e2", title: "Two" }] }], analytics, episodes: docs }, { now: NOW }).data;
+    expect(d.items[0].contents.map((c) => [c.kind, c.path, c.name])).toEqual([["video", "episodes/e1", "Session 1"], ["video", "episodes/e2", "Two"]]);
+    expect(d.items[0].videos.map((v) => v.status)).toEqual(["completed", "inProgress"]);
+  });
+});
+
 describe("eiflixAccess.project", () => {
   const EA = () => T("eiflixAccess");
   const eps = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => ref(`episodes/e${from + i}`));

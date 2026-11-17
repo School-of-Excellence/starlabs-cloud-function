@@ -25,7 +25,7 @@ const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
   toIso, refId, refPath, plural,
 } = require("../envelope");
-const { progressMap, projectPlaylist, COMPLETE_RATIO } = require("./recommendation");
+const { progressMap, projectPlaylist, loadPlaylistDocs, COMPLETE_RATIO } = require("./recommendation");
 
 /** Fallback tiers hard-coded in eiflix-tier.js (ids of `tier` docs). */
 const DEFAULT_TIER_ACTIVE = "2yDtPQVMVqe80S8cB2DR";      // journey, but no product rule met / nothing consumed
@@ -235,17 +235,19 @@ async function load(profileid, opts = {}) {
   const seen = new Set();
   const series = seriesLists.flat().filter((s) => (seen.has(s.id) ? false : seen.add(s.id)));
   const watchedIds = new Set(analytics.map((r) => refId(r.videoid)).filter(Boolean));
-  const playlistIds = playlists.flatMap((p) => (p.list || []).map((e) => (typeof e === "string" ? e : refId(e?.id ?? e?.videoid ?? e?.ref)))).filter(Boolean);
   const nameRefs = [];
   if (ev.basis) nameRefs.push(`journey/${ev.basis}`);
   for (const r of ev.results) for (const q of r.requirements) {
     if (r.by === "product" && q.productid) nameRefs.push(`products/${q.productid}`);
     if (r.by === "biglevel") for (const id of q.biglevelids) nameRefs.push(`biglevel/${id}`);
   }
-  const [episodes, names] = await Promise.all([
-    getAllByRef([...new Set([...watchedIds, ...playlistIds])].slice(0, 500).map((id) => `episodes/${id}`)),
+  // playlist contents (series / solar voice playlists / content_urls and what is inside them) + watched episodes
+  const [watchedDocs, playlistDocs, names] = await Promise.all([
+    getAllByRef([...watchedIds].slice(0, 500).map((id) => `episodes/${id}`)),
+    loadPlaylistDocs(playlists.filter((p) => p.delete !== true)),
     getAllByRef(nameRefs),
   ]);
+  const episodes = new Map([...watchedDocs, ...playlistDocs]);
   return project({ pmd, rules, tiers, bigLevels, series, analytics, episodes, playlists, names }, opts);
 }
 
