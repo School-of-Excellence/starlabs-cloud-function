@@ -387,7 +387,7 @@ describe("recommendation: playlist validity", () => {
     expect(d.counts).toMatchObject({ total: 3, expired: 1, deleted: 1 });
     expect(d.summary).toMatchObject({ latestPlaylistId: "p_live", latestPlaylistIsExpired: false, latestPlaylistExpiredate: "2026-09-27T10:00:00.000Z",
       nextExpiringPlaylist: { playlistid: "p_live", title: "Mode list", daysLeft: 10 } });
-    expect(d.summary.headline).toMatch(/latest "Mode list" 0% done, 0% started, 10 days left · 1 expired$/);
+    expect(d.summary.headline).toMatch(/latest "Mode list" 0% done, 0% started, 10 days left · 1 expired · access: 2 accessible now$/);
   });
 });
 
