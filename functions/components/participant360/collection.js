@@ -148,6 +148,9 @@ const C = Object.freeze({
   BIG_AGGREGATE_LEVEL: { db: "default", name: "big aggregate level" },
   BIG_LEVEL: { db: "default", name: "biglevel" },
   SALES_LEADS: { db: "default", name: "salesleads" }, // purchase reads ONLY initialpaymentapproved
+  BUFFERMIX: { db: "default", name: "buffermix archive" }, // master curated playlists
+  SOLAR_VOICE_PLAYLIST: { db: "default", name: "solar voice playlist" },
+  CONTENT_URLS: { db: "default", name: "content_urls" },
 
   // scheduling
   APPOINTMENTS: { db: "default", name: "appointments" },

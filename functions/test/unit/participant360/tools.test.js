@@ -575,6 +575,76 @@ describe("eiflixAccess: team actions (reported only) and support text from the t
   });
 });
 
+describe("contentLookup.project", () => {
+  const CL = () => T("contentLookup");
+  const Q = "July 2026 – Mega Consultation Masterclass";
+  const tiers = new Map([["T_UP", { id: "T_UP", tier: "uP" }], ["T_BIG", { id: "T_BIG", tier: "BiG", tiereligibilitymessage: "BiG participants who completed one Accelerator" }]]);
+  const rules = [
+    { id: "r_up", tierid: "T_UP", tieraccessby: "product", productaccess: { ftm: [{ productid: "cpm", count: 1 }] } },
+    { id: "r_big", tierid: "T_BIG", tieraccessby: "biglevel", biglevel: [{ atcmodel: "m1", biglevelid: ["L2"] }] },
+  ];
+  const MEGA = { id: "s_mega", _path: "series/s_mega", seriesName: "Mega Consultation Masterclass - July 2026", tier: [ref("tier/T_BIG")], sequence: [ref("episodes/e1"), ref("episodes/e2"), ref("episodes/e9")] };
+  const CPM = { id: "s_cpm", _path: "series/s_cpm", seriesName: "CPM Jan'19", tier: [ref("tier/T_UP")], sequence: [ref("episodes/e5")] };
+  const M1 = { id: "m1", _path: "buffermix archive/m1", title: "July 2026 - Mega Consultation Masterclass", eiflix: [ref("series/s_mega")], solarvoice: [], generalcontent: [], profileid: ["X", "Y"], expiredate: ts("2026-12-05T00:00:00Z") };
+  const docs = new Map([["series/s_mega", MEGA], ["series/s_cpm", CPM], ["episodes/e1", { title: "Ep1", duration: 600, videoUrl: "u1" }], ["episodes/e2", { title: "Ep2", videoUrl: "" }], ["episodes/e9", null], ["episodes/e5", { title: "Ep5", videoUrl: "u5" }]]);
+  const base = (over = {}) => ({ profileid: "P", pmd: { activejourney: "ftm", consumedproducts: ["cpm"], tier: ["T_UP"] }, rules, tiers, bigLevels: [], series: [MEGA, CPM], masters: [M1], myPlaylists: [], docs,
+    analytics: [{ videoid: "e1", totaltimespend: 600, logdate: ts("2026-09-01T00:00:00Z") }], ...over });
+
+  test("locked: found by name (series any tier + master playlist), unlocked by BiG with the rule, grant_playlist + setup issues reported", () => {
+    const d = expectLocked(CL().project(base(), { now: NOW, contentName: Q }));
+    expect(d.items.map((i) => [i.kind, i.id, i.score])).toEqual([["masterPlaylist", "m1", 3], ["series", "s_mega", 1]]);
+    expect(d.summary).toMatchObject({ query: Q, access: "locked", bestMatch: { kind: "masterPlaylist", id: "m1", name: "July 2026 - Mega Consultation Masterclass" }, expiresOn: null,
+      currentTiers: [{ tierid: "T_UP", name: "uP" }], unlockTiers: [{ tierid: "T_BIG", name: "BiG", eligibilitymessage: "BiG participants who completed one Accelerator", held: false, expected: false }], configIssues: 2 });
+    const s = d.items.find((i) => i.id === "s_mega");
+    expect(s).toMatchObject({ eligibleNow: false, eligibleWithExpectedTier: false, progress: { totalItems: 3, watched: 1, completed: 1, pct: 33 },
+      howToUnlock: [{ ruleid: "r_big", tiername: "BiG", by: "biglevel", met: false }],
+      inPlaylists: [{ masterid: "m1", assigned: false, hasCopy: false, deleted: false, isExpired: false, daysLeft: 79 }] });
+    expect(s.configIssues.map((i) => i.code)).toEqual(["episode_no_video", "episode_missing"]);
+    expect(d.items[0]).toMatchObject({ assigned: false, participantCopies: 0, assignedCount: 2, contents: { eiflix: [{ path: "series/s_mega", name: MEGA.seriesName, exists: true }] }, configIssues: [] });
+    expect(d.summary.teamActions.map((a) => [a.action, a.id ?? null, a.code ?? null])).toEqual([["grant_playlist", "m1", null], ["fix_content_config", "s_mega", "episode_no_video"], ["fix_content_config", "s_mega", "episode_missing"]]);
+    expect(d.summary.headline).toBe(`"${Q}": 2 matches — best masterPlaylist "July 2026 - Mega Consultation Masterclass" · access locked · unlocked by BiG · team actions: grant_playlist, fix_content_config`);
+  });
+  test("granted: on the master + own copy, active -> via_playlist_active with expiry (the #11646 reply)", () => {
+    const m = { ...M1, profileid: ["P"] };
+    const copy = { id: "c1", profileid: "P", bufferdocref: ref("buffermix archive/m1"), type: "eiflix", title: M1.title, expiredate: ts("2026-12-05T00:00:00Z"), list: [ref("series/s_mega")] };
+    const d = CL().project(base({ masters: [m], myPlaylists: [copy] }), { now: NOW, contentName: Q }).data;
+    expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-05T00:00:00.000Z", daysLeft: 79 });
+    expect(d.items.find((i) => i.id === "m1")).toMatchObject({ assigned: true, participantCopies: 1, configIssues: [] });
+    expect(d.counts).toMatchObject({ participantPlaylists: 0 }); // the copy belongs to the matched master
+    expect(d.summary.teamActions.map((a) => a.action)).not.toContain("grant_playlist");
+    expect(d.summary.headline).toMatch(/access via_playlist_active until 2026-12-05/);
+  });
+  test("expired / out of sync / not copied -> via_playlist_expired, extend_playlist, setup issues", () => {
+    const m = { ...M1, profileid: ["P"], expiredate: ts("2026-09-10T00:00:00Z") };
+    const copy = { id: "c1", profileid: "P", bufferdocref: ref("buffermix archive/m1"), type: "eiflix", title: M1.title, expiredate: ts("2026-09-01T00:00:00Z"), list: [] };
+    const d = CL().project(base({ masters: [m], myPlaylists: [copy] }), { now: NOW, contentName: Q }).data;
+    expect(d.summary.access).toBe("via_playlist_expired");
+    expect(d.items.find((i) => i.id === "m1").configIssues.map((i) => i.code)).toEqual(["playlist_expired", "expiry_out_of_sync"]);
+    expect(d.summary.teamActions[0]).toMatchObject({ action: "extend_playlist", id: "m1" });
+    const notCopied = CL().project(base({ masters: [{ ...M1, profileid: ["P"] }] }), { now: NOW, contentName: Q }).data;
+    expect(notCopied.items.find((i) => i.id === "m1").configIssues.map((i) => i.code)).toEqual(["assignment_not_fanned_out"]);
+  });
+  test("eligible by tier; wrong tier -> correct_tier + no curated playlist holds it; not found; no query", () => {
+    expect(CL().project(base(), { now: NOW, contentName: "CPM Jan" }).data.summary).toMatchObject({ access: "eligible_by_tier", teamActions: [] });
+    const wrong = CL().project(base({ pmd: { activejourney: "ftm", consumedproducts: ["cpm"], tier: [] } }), { now: NOW, contentName: "cpm jan 19" }).data.summary;
+    expect(wrong.access).toBe("locked");
+    expect(wrong.teamActions.map((a) => a.action)).toEqual(["grant_playlist", "correct_tier"]);
+    expect(wrong.teamActions[0].detail).toMatch(/No curated playlist holds "CPM Jan'19"/);
+    expect(CL().project(base(), { now: NOW, contentName: "Quantum Yoga" }).data.summary).toMatchObject({ access: "not_found", bestMatch: null, headline: 'No series or playlist matches "Quantum Yoga".' });
+    expect(expectLocked(CL().project(base(), { now: NOW })).summary.headline).toBe("No content name given (contentName).");
+  });
+  test("matchScore and the setup checks one by one", () => {
+    const { matchScore, seriesIssues, masterIssues } = CL();
+    expect([matchScore("Mega Masterclass", "MEGA masterclass"), matchScore("mega", "Mega Consultation"), matchScore("masterclass mega", "Mega Consultation Masterclass"),
+      matchScore("July 2026 Mega Consultation Masterclass playlist", "Mega Consultation Masterclass"), matchScore("yoga", "Mega"), matchScore("", "x")]).toEqual([3, 2, 1, 1, 0, 0]);
+    expect(seriesIssues({ tier: [ref("tier/T_GONE")], sequence: [] }, new Map(), tiers).map((i) => i.code)).toEqual(["series_unknown_tier", "series_no_episodes"]);
+    expect(seriesIssues({}, new Map(), tiers).map((i) => i.code)).toEqual(["series_no_tier", "series_no_episodes"]);
+    const dead = { delete: true, eiflix: [ref("series/gone")] };
+    expect(masterIssues(dead, [{ delete: false }], false, NOW, new Map([["series/gone", null]])).map((i) => i.code)).toEqual(["playlist_deleted", "playlist_content_missing", "copy_without_assignment", "delete_out_of_sync"]);
+    expect(masterIssues({}, [], false, NOW, new Map()).map((i) => i.code)).toEqual(["playlist_empty"]);
+  });
+});
+
 describe("purchase: product status counts", () => {
   test("initiated counted (activated, not started), no 'ready' bucket, unknown values land in other", () => {
     const P = (id, status) => ({ id, productref: ref(`products/${id}`), status, sequenceorder: 1 });

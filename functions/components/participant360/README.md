@@ -1,6 +1,6 @@
 # participant360 — read-only participant lookup tools
 
-19 tools that answer "what is going on with this participant" from the collections the Cloud
+20 tools that answer "what is going on with this participant" from the collections the Cloud
 Functions already maintain. One HTTP function for Angular / Postman / QA; the same handlers are
 exposed as a Messages-API tool registry for an AI support agent.
 
@@ -37,6 +37,7 @@ tool result that breaks this shape.
 | communication | `channel` | wati logs (by phone), email logs (by email), notificationrecord (profileid[]), notifications/{uid}/logs, FCM_token |
 | recommendation | — | recommended mix playlist (`expiredate` → isExpired / daysLeft; `delete: true` left out), content analytics (progress), episodes, procedure_recommend |
 | eiflixAccess | — | participant metadata (`tier[]`, journey, `consumedproducts`), tier access config (rules re-evaluated exactly like eiflix-tier.js → expected tier + mismatch), tier, big aggregate level, series (`tier[]` ∩ current/expected tiers; progress per series from `sequence[]`), content analytics (raw views), episodes, recommended mix playlist (with expiry). `summary.supportGuidance` = `tier.customersupport[]` of held tiers; `summary.teamActions` (correct_tier, extend_playlist) are REPORTED only. Never writes the tier or a playlist |
+| contentLookup | `contentName` | find content BY NAME: series (whole catalogue, any tier), buffermix archive (master curated playlists, by title or containing a matched series; `profileid[]` = assigned), the participant's recommended mix playlist copies. Access verdict (eligible_by_tier / via_playlist_active / via_playlist_expired / locked / not_found), tiers + rules that unlock it, progress, setup checks (series without tier / episodes, missing episodes, no video URL, deleted / expired / empty playlist, assignment not copied, expiry or delete out of sync) and team actions (grant_playlist, extend_playlist, correct_tier, fix_content_config) — reported only |
 | content | `type` | content analytics, episodes, participant workshop |
 | mode | — | participantsproduct (per-product mode / previousmode / nextmode / `nextmodedate` + overdue flag, `statusdate.*` mode dates, `participanttentativedate` → expected Early Preparation / Preparation / Priority), products (`integrationdays` / `performancedays` / `extendedperformancedays` → integration period), product mode config (widgets + playlists per product + mode), participant metadata (participantmode; productmode[] names only as fallback), modes, participantmetadata exception |
 | roles | `includeDenied` | profile_data.role_ref → users_roles, eisroles, dashboard (route ACL) |
@@ -81,7 +82,7 @@ const { toolDefinitions, runTool, toToolResult } = require("./components/partici
 ## Probing the test database (read-only)
 
 ```
-node scripts/participant360/probe-all.js <profileid|email> --sa <starlabs-test key.json>          # all 19 tools -> probe-output/participant360-<pid>.json
+node scripts/participant360/probe-all.js <profileid|email> --sa <starlabs-test key.json>          # all 20 tools -> probe-output/participant360-<pid>.json
 node scripts/participant360/probe-purchase.js <profileid|email> --sa <key.json> --raw --out o.json  # one tool (default purchase) + raw docs
 npm run p360:probe:all -- <profileid> --sa <key.json>     ·     npm run p360:probe -- <profileid> --sa <key.json>
 ```
