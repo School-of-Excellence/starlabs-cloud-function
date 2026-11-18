@@ -240,7 +240,7 @@ describe("journeyPlanning.project", () => {
       activeProduct: { participantproductid: "pp_sv", productname: "Solar Voice", status: "ongoing" }, unplannedProducts: 1,
     });
     expect(d.summary.headline).toMatch(/^Plan last updated 2026-08-24 by Shree Harini · 2026-06 – 2026-10: /);
-    expect(d.summary.headline).toMatch(/last completed: Kick-off \(2026-06-12\) · next planned: WiSH \(2026-10-04\) · 1 product not planned$/);
+    expect(d.summary.headline).toMatch(/last completed: Kick-off \(2026-06-12\) · next planned: WiSH \(2026-10\) · 1 product not planned$/); // not tied to an event -> month only
     expect(d.counts).toMatchObject({ total: 5, returned: 5, pastMonths: 3, currentAndFutureMonths: 2, plannedProducts: 4, productsCompleted: 1, productsActive: 1, productsNotStarted: 3, overdueProducts: 1, unplannedProducts: 1 });
   });
   test("month item: products with package, plan adherence, delivery; content with names and editor", () => {

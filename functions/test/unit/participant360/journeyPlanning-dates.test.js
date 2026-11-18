@@ -30,7 +30,7 @@ describe("delivery date from eventref", () => {
     expect(p("B").deliveryDate).toMatchObject({ eventname: "MIG Mumbai", start: "2027-01-10T00:00:00.000Z", source: "queue generation" });
     expect(p("C").deliveryDate).toBeNull();
     expect(d.summary.nextDelivery).toEqual({ participantproductid: "A", productname: "BT Live", status: "initiated", dateSource: "event",
-      deliveryDate: { eventref: "event collection/ev1", eventname: "BT Live Dec", start: "2026-12-12T03:30:00.000Z", end: "2026-12-14T12:30:00.000Z", source: "event collection" }, planMonth: "2026-12" });
+      deliveryDate: { eventref: "event collection/ev1", eventname: "BT Live Dec", start: "2026-12-12T03:30:00.000Z", end: "2026-12-14T12:30:00.000Z", source: "event collection" }, month: "2026-12", planMonth: "2026-12", planOutdated: false, note: null });
     expect(d.summary.headline).toMatch(/next delivery: BT Live at BT Live Dec 2026-12-12–2026-12-14/);
   });
   test("completed products and past events are skipped; no dated product -> next planned product by plan month", () => {
@@ -39,7 +39,7 @@ describe("delivery date from eventref", () => {
       psp({ id: "X", productref: ref("products/bt"), eventref: ref("event collection/ev1"), status: "completed" }),
       psp({ id: "N", productref: ref("products/up"), tentativestart: ts("2027-01-01T00:00:00Z") }),
     ]);
-    expect(d.summary.nextDelivery).toEqual({ participantproductid: "N", productname: "uP Live", status: null, dateSource: "planMonth", deliveryDate: null, planMonth: "2027-01" });
+    expect(d.summary.nextDelivery).toEqual({ participantproductid: "N", productname: "uP Live", status: null, dateSource: "planMonth", deliveryDate: null, month: "2027-01", planMonth: "2027-01", planOutdated: false, note: "not tied to an event yet — month only" });
     expect(d.summary.headline).not.toMatch(/next delivery:/);
   });
   test("nothing planned -> null", () => {
@@ -79,5 +79,38 @@ describe("planMatchesEvent (tentativestart month vs eventref month)", () => {
     expect(d.summary.planEventMismatch).toEqual([{ participantproductid: "B", productname: "uP Live", status: null, planMonth: "2026-12", eventMonth: "2027-01", eventname: "MIG Mumbai", eventStart: "2027-01-10T00:00:00.000Z" }]);
     expect(d.counts.planEventMismatch).toBe(1);
     expect(d.summary.headline).toMatch(/plan ≠ event: uP Live planned 2026-12, event 2027-01/);
+  });
+});
+
+describe("effectiveDelivery: event dates when approved for an event, else the plan month; event wins on mismatch", () => {
+  const prods = () => [
+    psp({ id: "EV", productref: ref("products/bt"), eventref: ref("event collection/ev1"), tentativestart: ts("2026-11-30T18:30:00Z"), status: "initiated" }), // plan Dec = event Dec
+    psp({ id: "MM", productref: ref("products/up"), eventref: ref("queue generation/q1"), tentativestart: ts("2026-11-30T18:30:00Z") }),                  // plan Dec, event Jan
+    psp({ id: "PL", productref: ref("products/kick"), tentativestart: ts("2027-01-31T18:30:00Z") }),                                                     // plan Feb, no event
+    psp({ id: "NO", productref: ref("products/kick") }),                                                                                                  // nothing
+  ];
+  const all = (d) => d.items.flatMap((m) => m.products.map((p) => [m.month, p]));
+  const P = (d, id) => all(d).find(([, p]) => p.participantproductid === id);
+
+  test("per product: source, month, dates, outdated note", () => {
+    const d = run(prods());
+    expect(P(d, "EV")[1].effectiveDelivery).toEqual({ source: "event", month: "2026-12", start: "2026-12-12T03:30:00.000Z", end: "2026-12-14T12:30:00.000Z", eventname: "BT Live Dec", planOutdated: false, note: null });
+    expect(P(d, "MM")[1].effectiveDelivery).toEqual({ source: "event", month: "2027-01", start: "2027-01-10T00:00:00.000Z", end: "2027-01-11T00:00:00.000Z", eventname: "MIG Mumbai", planOutdated: true,
+      note: "planned 2026-12, but the event is 2027-01 — use the event dates" });
+    expect(P(d, "PL")[1].effectiveDelivery).toMatchObject({ source: "planMonth", month: "2027-02", start: null, planOutdated: false, note: "not tied to an event yet — month only" });
+    expect(d.summary.unplannedProducts).toBe(1); // NO only
+  });
+  test("a product sits in the month of its effective date (the event month, not the outdated plan month)", () => {
+    const d = run(prods());
+    expect(P(d, "MM")[0]).toBe("2027-01");
+    expect(d.items.find((m) => m.month === "2026-12").products.map((p) => p.participantproductid)).toEqual(["EV"]);
+  });
+  test("next planned / next delivery use the effective date; outdated plan is flagged; future event is not overdue", () => {
+    const d = run(prods());
+    expect(d.summary.nextPlannedProduct).toMatchObject({ participantproductid: "MM", effectiveDelivery: { source: "event", planOutdated: true } });
+    expect(d.summary.nextDelivery).toMatchObject({ participantproductid: "EV", dateSource: "event", month: "2026-12", planOutdated: false });
+    expect(d.summary.headline).toMatch(/next planned: uP Live \(event 2027-01-10\)/);
+    const late = run([psp({ id: "L", productref: ref("products/up"), eventref: ref("queue generation/q1"), tentativestart: ts("2026-10-01T00:00:00Z") })]);
+    expect(late.items.flatMap((m) => m.products)[0]).toMatchObject({ isOverdue: false, effectiveDelivery: { planOutdated: true } }); // plan month passed, event still to come
   });
 });

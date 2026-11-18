@@ -113,6 +113,20 @@ function projectProduct(psp, names, seqDoc, templates, nowMs) {
   // true = event starts in the planned month · false = it does not · null = no plan month or no event date to compare
   const eventMonth = deliveryDate?.start ? monthKeyOf(deliveryDate.start) : null;
   const planMatchesEvent = planMonth && eventMonth ? planMonth === eventMonth : null;
+  // THE date to use for this product (operator rule 2026-11-18):
+  //   approved for an event / queue (eventref with dates) -> the event's start / end;
+  //   not tied to an event                                -> the plan month (tentativestart);
+  //   plan month differs from the event                   -> trust the event, the plan month is outdated.
+  const effectiveDelivery = eventMonth
+    ? { source: "event", month: eventMonth, start: deliveryDate.start, end: deliveryDate.end, eventname: deliveryDate.eventname,
+      planOutdated: planMatchesEvent === false,
+      note: planMatchesEvent === false ? `planned ${planMonth}, but the event is ${eventMonth} — use the event dates` : null }
+    : planMonth
+      ? { source: "planMonth", month: planMonth, start: null, end: null, eventname: null, planOutdated: false,
+        note: "not tied to an event yet — month only" }
+      : { source: null, month: null, start: null, end: null, eventname: null, planOutdated: false, note: "not planned" };
+  // overdue = not started and its effective date has passed (an event still to come is not overdue)
+  const overdueRef = effectiveDelivery.source === "event" ? effectiveDelivery.end ?? effectiveDelivery.start : tentative;
   return {
     participantproductid: psp.id, productref: refPath(psp.productref), productname: nameOfDoc(names.get(refPath(psp.productref))),
     packageref: refPath(psp.packageref), packagename: nameOfDoc(names.get(refPath(psp.packageref))),
@@ -120,10 +134,10 @@ function projectProduct(psp, names, seqDoc, templates, nowMs) {
     // the participant's own preferred date, picked in the app (breakthroughs-flutter Main Screen/homeContent.dart);
     // the mode engine (participantmode.js) turns it into Early Preparation / Preparation / Priority — see the mode tool
     participanttentativedate: toIso(psp.participanttentativedate),
-    deliveryDate, eventMonth, planMatchesEvent,
+    deliveryDate, eventMonth, planMatchesEvent, effectiveDelivery,
     status: raw, statusdates,
     startedOnPlan: startedAt && planMonth ? monthKeyOf(startedAt) === planMonth : null,
-    isOverdue: raw == null && tentative != null && toMs(tentative) < nowMs,
+    isOverdue: raw == null && overdueRef != null && toMs(overdueRef) < nowMs,
     delivery: deliveryOf(psp, seqDoc, templates),
   };
 }
@@ -210,7 +224,8 @@ function project(raw, opts = {}) {
     }
     return months.get(key);
   };
-  for (const p of products) if (p.planMonth) monthFor(p.planMonth).products.push(p);
+  // a product sits in the month of its EFFECTIVE date: the event month when approved for an event, else the plan month
+  for (const p of products) if (p.effectiveDelivery.month) monthFor(p.effectiveDelivery.month).products.push(p);
   for (const plan of raw.plans || []) {
     const key = planningMonthOf(plan);
     if (!key) continue;
@@ -239,19 +254,25 @@ function project(raw, opts = {}) {
   const edited = allMonths.filter((m) => m.lasteditedon).sort((a, b) => b.lasteditedon.localeCompare(a.lasteditedon))[0] || null;
   const completed = products.filter((p) => p.status === "completed")
     .sort((a, b) => (b.statusdates.completed || "").localeCompare(a.statusdates.completed || ""))[0] || null;
-  const next = products.filter((p) => p.status == null && p.tentativestart && toMs(p.tentativestart) >= nowMs)
-    .sort((a, b) => a.tentativestart.localeCompare(b.tentativestart))[0] || null;
+  // effective date still to come: an event not yet over, or (no event) a planned date not yet passed
+  const upcoming = (p) => (p.effectiveDelivery.source === "event"
+    ? toMs(p.effectiveDelivery.end ?? p.effectiveDelivery.start) >= nowMs
+    : p.effectiveDelivery.source === "planMonth" && toMs(p.tentativestart) >= nowMs); // same edge as isOverdue
+  const sortKey = (p) => (p.effectiveDelivery.source === "event" ? p.effectiveDelivery.start : monthStartIso(p.effectiveDelivery.month));
+  const byDate = (a, b) => sortKey(a).localeCompare(sortKey(b));
+  const next = products.filter((p) => p.status == null && upcoming(p)).sort(byDate)[0] || null;
   let active = null;
   for (const st of ACTIVE_STATUSES) { active = products.find((p) => p.status === st) || null; if (active) break; }
-  const unplanned = products.filter((p) => p.status == null && !p.tentativestart).length;
+  const unplanned = products.filter((p) => p.status == null && !p.effectiveDelivery.source).length;
   const cur = months.get(thisMonth) || null;
-  // next delivery: the earliest not-completed product with an event / queue date still to come (exact day);
-  // otherwise the next planned product by its plan month
-  const dated = products.filter((p) => p.status !== "completed" && p.deliveryDate?.start && toMs(p.deliveryDate.end ?? p.deliveryDate.start) >= nowMs)
-    .sort((a, b) => a.deliveryDate.start.localeCompare(b.deliveryDate.start))[0] || null;
-  const nextDelivery = dated
-    ? { participantproductid: dated.participantproductid, productname: dated.productname, status: dated.status, dateSource: "event", deliveryDate: dated.deliveryDate, planMonth: dated.planMonth }
-    : next ? { participantproductid: next.participantproductid, productname: next.productname, status: next.status, dateSource: "planMonth", deliveryDate: null, planMonth: next.planMonth } : null;
+  // next delivery: the earliest not-completed product by its EFFECTIVE date — event dates when approved for an event
+  // (exact days, plan month ignored if it disagrees), else the plan month
+  const nd = products.filter((p) => p.status !== "completed" && upcoming(p)).sort(byDate)[0] || null;
+  const nextDelivery = nd ? {
+    participantproductid: nd.participantproductid, productname: nd.productname, status: nd.status,
+    dateSource: nd.effectiveDelivery.source, deliveryDate: nd.effectiveDelivery.source === "event" ? nd.deliveryDate : null,
+    month: nd.effectiveDelivery.month, planMonth: nd.planMonth, planOutdated: nd.effectiveDelivery.planOutdated, note: nd.effectiveDelivery.note,
+  } : null;
 
   const label = (m) => {
     const parts = [];
@@ -271,7 +292,7 @@ function project(raw, opts = {}) {
   }
   if (active) head.push(`active: ${active.productname || active.productref} (${active.status})`);
   if (completed) head.push(`last completed: ${completed.productname || completed.productref} (${day(completed.statusdates.completed)})`);
-  if (next) head.push(`next planned: ${next.productname || next.productref} (${day(next.tentativestart)})`);
+  if (next) head.push(`next planned: ${next.productname || next.productref} (${next.effectiveDelivery.source === "event" ? `event ${day(next.effectiveDelivery.start)}` : next.effectiveDelivery.month})`);
   if (nextDelivery?.dateSource === "event") head.push(`next delivery: ${nextDelivery.productname || nextDelivery.participantproductid} at ${nextDelivery.deliveryDate.eventname || "event"} ${day(nextDelivery.deliveryDate.start)}–${day(nextDelivery.deliveryDate.end)}`);
   if (unplanned) head.push(`${plural(unplanned, "product")} not planned`);
   const planEventMismatch = products.filter((p) => p.planMatchesEvent === false && p.status !== "completed");
@@ -279,7 +300,7 @@ function project(raw, opts = {}) {
 
   const total = allMonths.length;
   const items = sinceFilter(allMonths, "monthstart", since).slice(0, limit);
-  const brief = (p) => (p ? { participantproductid: p.participantproductid, productname: p.productname, status: p.status, tentativestart: p.tentativestart } : null);
+  const brief = (p) => (p ? { participantproductid: p.participantproductid, productname: p.productname, status: p.status, tentativestart: p.tentativestart, effectiveDelivery: p.effectiveDelivery } : null);
   return envelope({
     now,
     summary: {
