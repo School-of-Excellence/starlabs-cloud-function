@@ -71,8 +71,9 @@ function statusDatesOf(v) {
 /**
  * Mode engine expected from participanttentativedate (participantmode.js:309-345, same thresholds):
  * >= 30 days away -> Early Preparation Mode, >= 15 -> Preparation Mode, else Priority Mode.
- * NOTE: nothing in Angular or Cloud Functions WRITES participanttentativedate today — it is reported so a value
- * set by hand / another system is visible, and so its absence explains why these modes never start.
+ * Written by the PARTICIPANT in the Flutter app (breakthroughs-flutter Main Screen/homeContent.dart: date picker ->
+ * participantsproduct.participanttentativedate); participantmode.js reacts to the write. Angular and the Cloud
+ * Functions never write it. Absent = the participant has not picked a date yet, so these modes are not scheduled.
  */
 function tentativeOf(p, now) {
   const ms = toMs(p.participanttentativedate);
@@ -190,7 +191,7 @@ function project(raw, opts = {}) {
       nextModeChange: nextChange ? { participantproductid: nextChange.participantproductid, productname: nextChange.productname, from: nextChange.mode, to: nextChange.nextmode, on: nextChange.nextmodedate, daysToNextMode: nextChange.daysToNextMode } : null,
       overdueModeChanges: overdue.map((i) => ({ participantproductid: i.participantproductid, productname: i.productname, mode: i.mode, nextmode: i.nextmode, nextmodedate: i.nextmodedate })),
       participantTentativeDateSet: withTentative.length > 0,
-      participantTentativeDateNote: withTentative.length ? null : "participanttentativedate is not set on any product — nothing in the system writes it, so Early Preparation / Preparation modes are never entered from it",
+      participantTentativeDateNote: withTentative.length ? null : "participanttentativedate is not set on any product — the participant has not picked a preferred date in the app yet (Flutter home screen date picker), so Early Preparation / Preparation / Priority are not scheduled from it",
     },
     counts: {
       total, returned: shown.length, configured: byStatus("configured"), contentMissing: byStatus("content_missing"),

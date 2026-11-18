@@ -568,7 +568,7 @@ describe("mode: next mode date, integration period, participanttentativedate", (
     expect(T("mode").tentativeOf({}, NOW)).toEqual({ participanttentativedate: null, daysToTentativeDate: null, expectedModeByTentativeDate: null });
     const none = T("mode").project({ ...raw, psps: raw.psps.slice(0, 2) }, { now: NOW }).data.summary;
     expect(none.participantTentativeDateSet).toBe(false);
-    expect(none.participantTentativeDateNote).toMatch(/nothing in the system writes it/);
+    expect(none.participantTentativeDateNote).toMatch(/has not picked a preferred date in the app/);
   });
   test("journeyPlanning carries participanttentativedate per product and counts it", () => {
     const d = T("journeyPlanning").project({ psps: raw.psps }, { now: NOW }).data;

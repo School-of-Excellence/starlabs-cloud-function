@@ -18,7 +18,12 @@
  *
  * Months are computed in IST (UTC+5:30) because the Journey Plan screen buckets by the browser's
  * local month: 1 Aug 00:00 IST is stored as 31 Jul 18:30 UTC and must land in August.
- * Not recorded anywhere: WHO set a product's tentativestart — planLastEditedBy is the content plan's.
+ * WHO set a product's tentativestart is not stored (operator 2026-11-18: no new function). Writers (audit 2026-11-18):
+ * coaches / admins in Angular — Journey Plan (journeyplan:518), Initiate on the delivery dashboard
+ * (delivery-dashboard-clone:4064), journey product purchase (:974), participant delivery sequence (:502) — and the
+ * participant in the Flutter onboarding planner (journeyProductPlanning.dart:164); bulk product jobs create it as null.
+ * planLastEditedBy is the CONTENT plan's editor only.
+ * Delivery date: participantsproduct.eventref -> its event / queue dates (deliveryDate, summary.nextDelivery).
  * completedcontent / completedplaylist only change when a coach saves the plan (not live progress).
  */
 const { C, docsOf, docById, getAllByRef } = require("../collection");
@@ -79,6 +84,24 @@ function deliveryOf(psp, seqDoc, templates) {
   return { source: seq.length ? "productToDeliverySequence" : null, completedSteps: 0, totalSteps: seq.length || null, currentStep: seq[0] ? first(seq[0].label, refPath(seq[0].activity)) : null, currentStepStatus: null };
 }
 
+/**
+ * Exact delivery date of a product delivered through an event or a queue: participantsproduct.eventref points to its
+ * `event collection` doc (start_date / end_date) or `queue generation` doc (queuestartdate / queueenddate) — the same
+ * dates participantproduct.js uses for the event / fieldwork / queue deliverable. null = not event-based (plan month only).
+ */
+function deliveryDateOf(psp, names) {
+  const path = refPath(psp.eventref);
+  if (!path) return null;
+  const ev = names.get(path);
+  if (!ev) return { eventref: path, eventname: null, start: null, end: null, source: null };
+  const queue = path.startsWith("queue generation/");
+  return {
+    eventref: path, eventname: first(ev.name, ev.eventname, ev.queuename),
+    start: toIso(queue ? ev.queuestartdate : ev.start_date ?? ev.startdate), end: toIso(queue ? ev.queueenddate : ev.end_date ?? ev.enddate),
+    source: queue ? "queue generation" : "event collection",
+  };
+}
+
 function projectProduct(psp, names, seqDoc, templates, nowMs) {
   const statusdates = statusDatesOf(psp.statusdate);
   const raw = psp.status ?? null;
@@ -89,8 +112,10 @@ function projectProduct(psp, names, seqDoc, templates, nowMs) {
     participantproductid: psp.id, productref: refPath(psp.productref), productname: nameOfDoc(names.get(refPath(psp.productref))),
     packageref: refPath(psp.packageref), packagename: nameOfDoc(names.get(refPath(psp.packageref))),
     sequenceorder: psp.sequenceorder ?? null, tentativestart: tentative, planMonth,
-    // read by the mode engine for Early Preparation / Preparation / Priority — nothing writes it today (see mode tool)
+    // the participant's own preferred date, picked in the app (breakthroughs-flutter Main Screen/homeContent.dart);
+    // the mode engine (participantmode.js) turns it into Early Preparation / Preparation / Priority — see the mode tool
     participanttentativedate: toIso(psp.participanttentativedate),
+    deliveryDate: deliveryDateOf(psp, names),
     status: raw, statusdates,
     startedOnPlan: startedAt && planMonth ? monthKeyOf(startedAt) === planMonth : null,
     isOverdue: raw == null && tentative != null && toMs(tentative) < nowMs,
@@ -215,6 +240,13 @@ function project(raw, opts = {}) {
   for (const st of ACTIVE_STATUSES) { active = products.find((p) => p.status === st) || null; if (active) break; }
   const unplanned = products.filter((p) => p.status == null && !p.tentativestart).length;
   const cur = months.get(thisMonth) || null;
+  // next delivery: the earliest not-completed product with an event / queue date still to come (exact day);
+  // otherwise the next planned product by its plan month
+  const dated = products.filter((p) => p.status !== "completed" && p.deliveryDate?.start && toMs(p.deliveryDate.end ?? p.deliveryDate.start) >= nowMs)
+    .sort((a, b) => a.deliveryDate.start.localeCompare(b.deliveryDate.start))[0] || null;
+  const nextDelivery = dated
+    ? { participantproductid: dated.participantproductid, productname: dated.productname, status: dated.status, dateSource: "event", deliveryDate: dated.deliveryDate, planMonth: dated.planMonth }
+    : next ? { participantproductid: next.participantproductid, productname: next.productname, status: next.status, dateSource: "planMonth", deliveryDate: null, planMonth: next.planMonth } : null;
 
   const label = (m) => {
     const parts = [];
@@ -235,6 +267,7 @@ function project(raw, opts = {}) {
   if (active) head.push(`active: ${active.productname || active.productref} (${active.status})`);
   if (completed) head.push(`last completed: ${completed.productname || completed.productref} (${day(completed.statusdates.completed)})`);
   if (next) head.push(`next planned: ${next.productname || next.productref} (${day(next.tentativestart)})`);
+  if (nextDelivery?.dateSource === "event") head.push(`next delivery: ${nextDelivery.productname || nextDelivery.participantproductid} at ${nextDelivery.deliveryDate.eventname || "event"} ${day(nextDelivery.deliveryDate.start)}–${day(nextDelivery.deliveryDate.end)}`);
   if (unplanned) head.push(`${plural(unplanned, "product")} not planned`);
 
   const total = allMonths.length;
@@ -249,6 +282,7 @@ function project(raw, opts = {}) {
       firstPlannedMonth: keys.length ? keys[keys.length - 1] : null, lastPlannedMonth: keys.length ? keys[0] : null,
       currentMonth: cur ? { month: cur.month, products: cur.products.map((p) => p.productname || p.productref), counts: cur.counts, contentProgress: cur.contentProgress } : null,
       nextPlannedProduct: brief(next),
+      nextDelivery, // exact day when the product is delivered through an event / queue (eventref), else the plan month
       lastCompletedProduct: completed ? { participantproductid: completed.participantproductid, productname: completed.productname, completedAt: completed.statusdates.completed ?? null } : null,
       activeProduct: active ? { participantproductid: active.participantproductid, productname: active.productname, status: active.status } : null,
       unplannedProducts: unplanned,
@@ -282,7 +316,7 @@ async function load(profileid, opts = {}) {
     .filter((s) => [s.delivery, s.sequence, s.deliverysequence].some((a) => Array.isArray(a) && a.length)).map((s) => s.participantproductid));
   const tplRefs = [...new Map(psps.filter((p) => !activated.has(p.id) && p.productref).map((p) => [refPath(p.productref), p.productref])).values()];
   const refs = [];
-  for (const p of psps) refs.push(p.productref, p.packageref);
+  for (const p of psps) refs.push(p.productref, p.packageref, p.eventref); // eventref -> exact delivery date
   for (const plan of plans) {
     for (const k of CONTENT_KINDS) for (const e of plan[k] || []) refs.push(e?.playlist);
     for (const w of plan.workshop || []) refs.push(w);
