@@ -1,0 +1,94 @@
+/* global describe, test, expect, jest, beforeEach */
+/**
+ * contentLookup (#11646 follow-ups): big level names in howToUnlock, access decided from the participant's COPIES
+ * per content type (aligned with recommendation.reconcile), assigned_not_copied, copy expiry, participant status.
+ */
+const { makeFirestore, installFirebaseMocks, requireFresh, ts } = require("./helpers/fake-firestore");
+
+installFirebaseMocks();
+const ref = (p) => ({ path: p, id: p.split("/").pop() });
+const NOW = new Date("2026-11-18T10:00:00.000Z");
+const FUT = ts("2026-12-05T00:00:00Z"), LATER = ts("2027-01-31T00:00:00Z"), PAST = ts("2026-11-01T00:00:00Z");
+const Q = "Mega Consultation Masterclass";
+
+const master = (o = {}) => ({ id: "m1", _path: "buffermix archive/m1", title: "July 2026 - Mega Consultation Masterclass", profileid: ["P1"],
+  expiredate: LATER, eiflix: [ref("series/s1")], solarvoice: [ref("solar voice playlist/sv1")], generalcontent: [], ...o });
+const copy = (o = {}) => ({ id: "c1", profileid: "P1", type: "eiflix", title: "July 2026 - Mega Consultation Masterclass", list: [ref("series/s1")],
+  bufferdocref: ref("buffermix archive/m1"), expiredate: FUT, ...o });
+const base = (o = {}) => ({ profileid: "P1", pmd: { customerstatus: "active", activejourney: "lyl" }, rules: [], tiers: new Map(), bigLevels: [],
+  series: [], masters: [master()], myPlaylists: [copy()], analytics: [], docs: new Map(), ...o });
+const run = (raw, opts = {}) => requireFresh("tools/contentLookup").project(raw, { now: NOW, contentName: Q, ...opts }).data;
+
+describe("access from the participant's copies", () => {
+  test("live copy -> via_playlist_active; expiry and daysLeft from the COPY, not the master", () => {
+    const d = run(base());
+    expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-05T00:00:00.000Z", daysLeft: 17 });
+    const m = d.items.find((i) => i.kind === "masterPlaylist");
+    expect(m).toMatchObject({ accessibleNow: true, accessUntil: "2026-12-05T00:00:00.000Z", missingCopyTypes: ["solarvoice"] });
+    expect(m.configIssues.find((i) => i.code === "assignment_not_fanned_out")).toMatchObject({ types: ["solarvoice"] });
+    expect(m.configIssues.find((i) => i.code === "assignment_not_fanned_out").detail).toMatch(/no copy of its solarvoice content/);
+  });
+  test("assigned, master live, NO copy -> assigned_not_copied + create_missing_copy (was wrongly 'active' before)", () => {
+    const d = run(base({ myPlaylists: [] }));
+    expect(d.summary.access).toBe("assigned_not_copied");
+    expect(d.summary.expiresOn).toBeNull();
+    expect(d.summary.teamActions.find((a) => a.action === "create_missing_copy")).toMatchObject({ id: "m1", types: ["eiflix", "solarvoice"] });
+  });
+  test("copy expired while the master is still live -> via_playlist_expired, extend with the copy's date", () => {
+    const d = run(base({ myPlaylists: [copy({ expiredate: PAST })] }));
+    expect(d.summary.access).toBe("via_playlist_expired");
+    expect(d.summary.teamActions.find((a) => a.action === "extend_playlist")).toMatchObject({ expiredate: "2026-11-01T00:00:00.000Z" });
+  });
+  test("deleted copy is not access; not assigned and no copy -> locked", () => {
+    expect(run(base({ myPlaylists: [copy({ delete: true })] })).summary.access).not.toBe("via_playlist_active");
+    expect(run(base({ masters: [master({ profileid: [] })], myPlaylists: [] })).summary.access).toBe("locked");
+  });
+  test("aligned with recommendation: same master + copies give the same missing types", () => {
+    const CL = requireFresh("tools/contentLookup"), R = requireFresh("tools/recommendation");
+    const fromCl = CL.missingCopyTypes(master(), [copy()], true);
+    const fromR = R.reconcile([copy()], [{ ...master(), id: "m1" }], "P1", NOW).missing.map((x) => x.type);
+    expect(fromCl).toEqual(fromR);
+  });
+  test("series inPlaylists: hasCopy only for a live EiFlix copy", () => {
+    const S1 = { id: "s1", _path: "series/s1", seriesName: "Mega Consultation Masterclass", tier: [], sequence: [] };
+    const d = run(base({ series: [S1], myPlaylists: [copy({ type: "solarvoice" })] }));
+    const s = d.items.find((i) => i.kind === "series");
+    expect(s.inPlaylists[0]).toMatchObject({ masterid: "m1", hasCopy: false, copyLive: false });
+  });
+});
+
+describe("participant status (inactive participants keep tiers from lastcompletedjourney)", () => {
+  test("active", () => {
+    expect(run(base()).summary.participant).toEqual({ customerstatus: "active", isActive: true, activejourney: "lyl", lastcompletedjourney: null, tierJourneySource: "activejourney" });
+  });
+  test("non active: reported in summary + headline, verdict unchanged", () => {
+    const d = run(base({ pmd: { customerstatus: "non active", lastcompletedjourney: "lyl" } }));
+    expect(d.summary.participant).toMatchObject({ isActive: false, tierJourneySource: "lastcompletedjourney" });
+    expect(d.summary.access).toBe("via_playlist_active");
+    expect(d.summary.headline).toMatch(/participant non active \(tiers come from lastcompletedjourney\)/);
+  });
+});
+
+describe("howToUnlock big level names", () => {
+  const S1 = { id: "s1", _path: "series/s1", seriesName: "Mega Consultation Masterclass", tier: [ref("tier/T9")], sequence: [] };
+  const rules = [{ id: "r1", tierid: "T9", tieraccessby: "biglevel", biglevel: [{ atcmodel: "x", biglevelid: [ref("biglevel/L3"), ref("biglevel/L4")] }] }];
+  test("project: names from biglevel docs, ids kept, unknown id falls back to the id", () => {
+    const docs = new Map([["biglevel/L3", { name: "Level 3 – Breakthrough" }]]);
+    const d = run(base({ series: [S1], rules, docs, masters: [], myPlaylists: [] }));
+    const req = d.items[0].howToUnlock[0].requirements[0];
+    expect(req).toMatchObject({ biglevelids: ["L3", "L4"], biglevels: ["Level 3 – Breakthrough", "L4"], met: false });
+  });
+  let dbs;
+  beforeEach(() => {
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    dbs = { default: makeFirestore({
+      "participant metadata": { P1: { customerstatus: "active", activejourney: "lyl", tier: [] } },
+      "tier access config": { r1: rules[0] }, series: { s1: S1 }, biglevel: { L3: { level: "Level 3" }, L4: { name: "Level 4" } },
+    }) };
+    installFirebaseMocks({ dbs });
+  });
+  test("load fetches the biglevel docs named by the rules", async () => {
+    const d = (await requireFresh("tools/contentLookup").load("P1", { now: NOW, contentName: Q })).data;
+    expect(d.items[0].howToUnlock[0].requirements[0].biglevels).toEqual(["Level 3", "Level 4"]);
+  });
+});

@@ -37,7 +37,7 @@ tool result that breaks this shape.
 | communication | `channel` | wati logs (by phone), email logs (by email), notificationrecord (profileid[]), notifications/{uid}/logs, FCM_token |
 | recommendation | — | recommended mix playlist (`expiredate` → isExpired / daysLeft; `delete: true` left out). `list[]` of a curated playlist holds CONTAINERS (series / solar voice playlist / content_urls), expanded per playlist into `contents[]` (kind, name, exists, every episode / track / item with progress) and `contentNames[]`; old episode-id lists still work. Content analytics (progress), episodes, solar voice audios, procedure_recommend. **Access from both sides**: buffermix archive (`profileid[]` array-contains = who may access) joined with the participant copies (`bufferdocref` + `type`) -> `summary.access` (accessibleNow, expired, assignedNotCopied, copiesNotAssigned, outOfSync) and `items[].access`; master types with no copy become `kind: assignedNotCopied` items (contents + progress, not visible in the app) |
 | eiflixAccess | — | participant metadata (`tier[]`, journey, `consumedproducts`), tier access config (rules re-evaluated exactly like eiflix-tier.js → expected tier + mismatch), tier, big aggregate level, series (`tier[]` ∩ current/expected tiers; progress per series from `sequence[]`), content analytics (raw views), episodes, recommended mix playlist (with expiry). `summary.supportGuidance` = `tier.customersupport[]` of held tiers; `summary.teamActions` (correct_tier, extend_playlist) are REPORTED only. Never writes the tier or a playlist |
-| contentLookup | `contentName` | find content BY NAME: series (whole catalogue, any tier), buffermix archive (master curated playlists, by title or containing a matched series; `profileid[]` = assigned), the participant's recommended mix playlist copies. Access verdict (eligible_by_tier / via_playlist_active / via_playlist_expired / locked / not_found), tiers + rules that unlock it, progress, setup checks (series without tier / episodes, missing episodes, no video URL, deleted / expired / empty playlist, assignment not copied, expiry or delete out of sync) and team actions (grant_playlist, extend_playlist, correct_tier, fix_content_config) — reported only |
+| contentLookup | `contentName` | find content BY NAME: series (whole catalogue, any tier), buffermix archive (master curated playlists, by title or containing a matched series; `profileid[]` = assigned), the participant's recommended mix playlist copies. Access verdict from the participant's COPIES (what the app shows; same per-type rule as recommendation): via_playlist_active / eligible_by_tier / assigned_not_copied / via_playlist_expired / locked / not_found; `expiresOn` = copy expiry. `summary.participant` = customerstatus / journeys (non-active participants keep tiers from lastcompletedjourney — reported, verdict unchanged), tiers + rules that unlock it, progress, setup checks (series without tier / episodes, missing episodes, no video URL, deleted / expired / empty playlist, assignment not copied, expiry or delete out of sync) and team actions (grant_playlist, create_missing_copy, extend_playlist, correct_tier, fix_content_config); big level rules show level names — reported only |
 | content | `type` | content analytics, episodes, participant workshop |
 | mode | — | participantsproduct (per-product mode / previousmode / nextmode / `nextmodedate` + overdue flag, `statusdate.*` mode dates, `participanttentativedate` → expected Early Preparation / Preparation / Priority), products (`integrationdays` / `performancedays` / `extendedperformancedays` → integration period), product mode config (widgets + playlists per product + mode), participant metadata (participantmode; productmode[] names only as fallback), modes, participantmetadata exception |
 | roles | `includeDenied` | profile_data.role_ref → users_roles, eisroles, dashboard (route ACL) |
@@ -46,6 +46,19 @@ tool result that breaks this shape.
 | systemBilling | — | Watson ledger (variant a — participant side; org-side vendor billing has no data source). Built from finance.ledgerOf so every payment appears once (incl. unallocated) |
 | profileAuthentication | — | auth.getUser, profile_data, new_user_data, emailOTPs, timeline log, firestore_audit_log, FCM_token |
 | crashes | `crashType` | **BigQuery** (not Firestore): Firebase Crashlytics export tables in param `CRASHLYTICS_TABLES`, matched on `user.id` or custom key `profileid` = participant (app must call `setUserIdentifier(profileid)`). Count, last crash (version / device / OS), top issues, each event (issue, stack frame, last 5 breadcrumb names), old-build check vs newest build seen in 7 days, team actions (ask_to_update_app, escalate_to_app_team). Never selects user email / name / logs. Default window 30 days. "Not configured" envelope until set up |
+
+## Support playbook — content / playlist access (#11646)
+
+1. `resolve` — email / phone → profileid.
+2. `contentLookup?contentName=<what they asked for>` — verdict, expiry (from their copy), setup issues, team actions,
+   and `summary.participant` (active or not).
+3. Not active (`summary.participant.isActive === false`) → `purchase` (+ `activeProduct`) for the last journey and how
+   to restart; reply with the inactive message.
+4. `recommendation` — every playlist they have, `summary.access` (accessibleNow / expired / assignedNotCopied per content
+   type) and the other recommended content to share.
+5. `eiflixAccess` — eligible series under the current tier + tier mismatch, for "what you can watch".
+
+Never tell the participant access was granted / extended unless the team has done it: every team action is reported only.
 
 ## Viewing progress (one model — `progress.js`)
 

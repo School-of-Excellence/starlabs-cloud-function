@@ -21,8 +21,22 @@
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
-  refId, refPath,
+  refId, refPath, daysUntil,
 } = require("../envelope");
+
+/**
+ * Who the participant is for the reply. NOTE: eiflix-tier.js keeps assigning tiers from lastcompletedjourney when
+ * there is no active journey, so a non-active participant can still HOLD a tier — the verdict is not changed here
+ * (whether the app blocks EiFlix for non-active participants is unconfirmed); it is reported instead.
+ */
+function statusOf(pmd) {
+  const s = pmd?.customerstatus ?? null;
+  return {
+    customerstatus: s, isActive: s == null ? null : s === "active",
+    activejourney: refId(pmd?.activejourney ?? null), lastcompletedjourney: refId(pmd?.lastcompletedjourney ?? null),
+    tierJourneySource: pmd?.activejourney ? "activejourney" : pmd?.lastcompletedjourney ? "lastcompletedjourney" : null,
+  };
+}
 const { validityOf } = require("./recommendation");
 const P = require("../progress");
 const { evaluateTiers } = require("./eiflixAccess");
@@ -80,6 +94,16 @@ function seriesIssues(s, docs, tiers) {
   return issues;
 }
 
+/**
+ * Content types of a master with no copy for this participant — same rule as recommendation.reconcile():
+ * buffermixToRecommendedPlaylist writes one copy per NON-EMPTY type (eiflix / solarvoice / generalcontent).
+ * Only for an assigned, not-deleted master.
+ */
+function missingCopyTypes(m, copies, assigned) {
+  if (!assigned || m.delete === true) return [];
+  return Object.keys(CONTENT_TYPES).filter((t) => Array.isArray(m[t]) && m[t].length > 0 && !copies.some((c) => c.type === t));
+}
+
 /** Master playlist setup problems + this participant's assignment. */
 function masterIssues(m, copies, assigned, now, docs) {
   const issues = [];
@@ -89,7 +113,12 @@ function masterIssues(m, copies, assigned, now, docs) {
   const refs = Object.keys(CONTENT_TYPES).flatMap((t) => (Array.isArray(m[t]) ? m[t] : []).map((r) => ({ t, path: pathOf(r, CONTENT_TYPES[t]) })));
   if (!refs.length) issues.push({ code: "playlist_empty", detail: "Master playlist has no content." });
   for (const { path } of refs) if (docs.get(path) === null) issues.push({ code: "playlist_content_missing", detail: `Playlist points to ${path}, which does not exist.` });
-  if (assigned && !copies.length && m.delete !== true) issues.push({ code: "assignment_not_fanned_out", detail: "Participant is on the master playlist but has no copy of it — they cannot see it in the app." });
+  const missing = missingCopyTypes(m, copies, assigned);
+  if (missing.length) {
+    issues.push({ code: "assignment_not_fanned_out", types: missing, detail: copies.length
+      ? `Participant is on the master playlist but has no copy of its ${missing.join(" / ")} content — that part is not visible in the app.`
+      : "Participant is on the master playlist but has no copy of it — they cannot see it in the app." });
+  }
   if (!assigned && copies.length) issues.push({ code: "copy_without_assignment", detail: "Participant has a copy of this playlist but is not on the master playlist." });
   const masterExp = v.expiredate;
   if (copies.some((c) => validityOf(c, now).expiredate !== masterExp)) issues.push({ code: "expiry_out_of_sync", detail: "Expiry date on the participant's copy differs from the master playlist." });
@@ -104,12 +133,15 @@ function project(raw, opts = {}) {
   const pmd = stripHidden(raw.pmd) || {};
   const tiers = raw.tiers || new Map(), docs = raw.docs || new Map();
   const tierName = (id) => nameOfDoc(tiers.get(String(id))) ?? String(id);
+  // biglevel docs carry `level` / `name` — resolved like eiflixAccess does; falls back to the id
+  const levelName = (id) => { const d = docs.get(`${C.BIG_LEVEL.name}/${id}`); return (d ? d.name ?? d.level ?? d.title : null) ?? String(id); };
   const current = (Array.isArray(pmd.tier) ? pmd.tier : []).map(refId).filter(Boolean);
   const ev = evaluateTiers(pmd, raw.rules || [], raw.bigLevels || []);
   const expected = ev.expected.map((e) => e.tierid);
   const completedSeries = new Set(raw.allTime?.ids || []);
   const ctx = { progress: P.progressMap(raw.analytics), docs };
   const pid = raw.profileid;
+  const status = statusOf(pmd);
 
   const seriesHits = (raw.series || []).map((s) => ({ s, score: matchScore(query, s.seriesName ?? s.name) })).filter((x) => x.score > 0)
     .sort((a, b) => b.score - a.score).slice(0, MAX_MATCHES);
@@ -125,7 +157,10 @@ function project(raw, opts = {}) {
 
   const playlistsContaining = (sPath) => masterHits.filter(({ m }) => (Array.isArray(m.eiflix) ? m.eiflix : []).some((r) => pathOf(r, "series") === sPath)).map(({ m }) => {
     const copies = myCopiesOf(m), v = validityOf(m, now);
-    return { masterid: m.id, title: m.title ?? null, assigned: (m.profileid || []).includes(pid), hasCopy: copies.length > 0, deleted: m.delete === true, ...v };
+    // the series sits in the master's eiflix list, so only an EiFlix copy makes it visible
+    const ec = copies.filter((c) => c.type === "eiflix" && c.delete !== true);
+    return { masterid: m.id, title: m.title ?? null, assigned: (m.profileid || []).includes(pid), hasCopy: ec.length > 0,
+      copyLive: ec.some((c) => !validityOf(c, now).isExpired), deleted: m.delete === true, ...v };
   });
 
   const seriesItems = seriesHits.map(({ s, score }) => {
@@ -136,7 +171,7 @@ function project(raw, opts = {}) {
       ruleid: r.ruleid, tierid: r.tierid, tiername: tierName(r.tierid), by: r.by, appliesToJourney: r.appliesToJourney ?? null, met: r.met,
       requirements: r.requirements.map((q) => (r.by === "product"
         ? { productid: q.productid, productname: nameOfDoc(docs.get(`products/${q.productid}`)), count: q.count, consumed: q.consumed, met: q.met }
-        : { biglevels: q.biglevelids, met: q.met })),
+        : { biglevelids: q.biglevelids, biglevels: q.biglevelids.map((id) => levelName(id)), matchedLevels: (q.matchedLevels || []).map((id) => levelName(id)), met: q.met })),
     }));
     return {
       kind: "series", id: s.id, name: s.seriesName ?? s.name ?? null, score, matchedVia: "name",
@@ -155,10 +190,19 @@ function project(raw, opts = {}) {
 
   const masterItems = masterHits.map(({ m, score, via }) => {
     const copies = myCopiesOf(m), assigned = (m.profileid || []).includes(pid);
+    // what the APP shows is the participant's copy (recommended mix playlist) — same rule as recommendation.reconcile()
+    const kept = copies.filter((c) => c.delete !== true);
+    const live = kept.filter((c) => !validityOf(c, now).isExpired);
+    const untilList = live.map((c) => validityOf(c, now).expiredate);
+    const accessUntil = live.length && untilList.every(Boolean) ? untilList.sort()[0] : null; // earliest live copy expiry; null = open-ended
     return {
       kind: "masterPlaylist", id: m.id, title: m.title ?? null, score, matchedVia: via,
       ...validityOf(m, now), deleted: m.delete === true, assigned, participantCopies: copies.length,
       assignedCount: Array.isArray(m.profileid) ? m.profileid.length : 0,
+      copies: copies.map((c) => ({ playlistid: c.id ?? null, type: c.type ?? null, deleted: c.delete === true, ...validityOf(c, now) })),
+      missingCopyTypes: missingCopyTypes(m, copies, assigned),
+      accessibleNow: live.length > 0, accessUntil,
+      copyExpiredate: kept.length ? kept.map((c) => validityOf(c, now).expiredate).filter(Boolean).sort().pop() ?? null : null,
       contents: contentsOf(m), progress: progressOf(idsOfPlaylist(m), ctx),
       configIssues: masterIssues(m, copies, assigned, now, docs),
     };
@@ -166,25 +210,38 @@ function project(raw, opts = {}) {
 
   const ownItems = ownHits.map((c) => {
     const ids = (Array.isArray(c.list) ? c.list : []).flatMap((r) => leavesOf(c.type, pathOf(r, CONTENT_TYPES[c.type] || "series"), docs));
+    const v = validityOf(c, now);
     return { kind: "participantPlaylist", id: c.id, title: c.title ?? null, type: c.type ?? null, score: matchScore(query, c.title), matchedVia: "title",
-      ...validityOf(c, now), deleted: c.delete === true, bufferdocref: refPath(c.bufferdocref), progress: progressOf(ids, ctx), configIssues: [] };
+      ...v, deleted: c.delete === true, accessibleNow: c.delete !== true && !v.isExpired, accessUntil: c.delete !== true && !v.isExpired ? v.expiredate : null,
+      bufferdocref: refPath(c.bufferdocref), progress: progressOf(ids, ctx), configIssues: [] };
   });
 
   const all = [...seriesItems, ...masterItems, ...ownItems].sort((a, b) => b.score - a.score);
-  // access verdict across everything that matched
-  const liveVia = [...masterItems.filter((x) => (x.assigned || x.participantCopies) && !x.deleted && !x.isExpired), ...ownItems.filter((x) => !x.deleted && !x.isExpired)];
-  const expiredVia = [...masterItems.filter((x) => (x.assigned || x.participantCopies) && !x.deleted && x.isExpired), ...ownItems.filter((x) => !x.deleted && x.isExpired)];
+  // access verdict across everything that matched — from the participant's COPIES (what the app shows), not the master
+  const liveVia = [...masterItems, ...ownItems].filter((x) => x.accessibleNow);
+  const notCopied = masterItems.filter((x) => !x.accessibleNow && x.assigned && !x.deleted && !x.isExpired && !x.copies.some((c) => !c.deleted));
+  const expiredVia = [
+    ...masterItems.filter((x) => !x.accessibleNow && !x.deleted && (x.copies.some((c) => !c.deleted) || (x.assigned && x.isExpired))),
+    ...ownItems.filter((x) => !x.deleted && x.isExpired),
+  ];
   const byTier = seriesItems.filter((x) => x.eligibleNow);
-  const access = !all.length ? "not_found" : liveVia.length ? "via_playlist_active" : byTier.length ? "eligible_by_tier" : expiredVia.length ? "via_playlist_expired" : "locked";
-  const soonest = liveVia.filter((x) => x.expiredate).sort((a, b) => a.expiredate.localeCompare(b.expiredate))[0] || null;
+  const access = !all.length ? "not_found" : liveVia.length ? "via_playlist_active" : byTier.length ? "eligible_by_tier"
+    : notCopied.length ? "assigned_not_copied" : expiredVia.length ? "via_playlist_expired" : "locked";
+  const soonest = liveVia.filter((x) => x.accessUntil).sort((a, b) => a.accessUntil.localeCompare(b.accessUntil))[0] || null;
 
   // team actions — REPORTED only
   const teamActions = [];
   const where = { playlist: "App Engagement > Manage Recommended Playlist", series: "Content > Series", tier: "Content > Participant Tier Access" };
+  if (access === "assigned_not_copied") {
+    for (const x of notCopied) teamActions.push({ action: "create_missing_copy", where: where.playlist, id: x.id, title: x.title, types: x.missingCopyTypes, detail: `Participant is on "${x.title}" but has no copy (${x.missingCopyTypes.join(" / ")}) — re-share it to them so it appears in the app.` });
+  }
   if (access === "locked" || access === "via_playlist_expired") {
     const target = masterItems.find((x) => !x.deleted && !x.assigned) || null;
     if (access === "via_playlist_expired") {
-      for (const x of expiredVia) teamActions.push({ action: "extend_playlist", where: where.playlist, id: x.id, title: x.title, expiredate: x.expiredate, detail: `Extend "${x.title}" (expired ${x.expiredate.slice(0, 10)}) if access should continue.` });
+      for (const x of expiredVia) {
+        const exp = x.copyExpiredate ?? x.expiredate;
+        teamActions.push({ action: "extend_playlist", where: where.playlist, id: x.id, title: x.title, expiredate: exp, detail: `Extend "${x.title}"${exp ? ` (expired ${exp.slice(0, 10)})` : ""} if access should continue.` });
+      }
     } else if (target) {
       teamActions.push({ action: "grant_playlist", where: where.playlist, id: target.id, title: target.title, detail: `Add the participant to master playlist "${target.title}" with an expiry date.` });
     } else if (seriesItems.length) {
@@ -202,7 +259,8 @@ function project(raw, opts = {}) {
   const headline = !query ? "No content name given (contentName)."
     : !all.length ? `No series or playlist matches "${query}".`
       : `"${query}": ${all.length} ${all.length === 1 ? "match" : "matches"} — best ${best.kind} "${best.name ?? best.title}" · access ${access}` +
-        (soonest ? ` until ${soonest.expiredate.slice(0, 10)}` : "") +
+        (soonest ? ` until ${soonest.accessUntil.slice(0, 10)}` : "") +
+        (status.isActive === false ? ` · participant ${status.customerstatus ?? "not active"} (tiers come from ${status.tierJourneySource ?? "no journey"})` : "") +
         (access === "locked" && seriesItems[0] ? ` · unlocked by ${seriesItems[0].unlockedBy.map((u) => u.name).join(", ") || "no tier"}` : "") +
         (teamActions.length ? ` · team actions: ${[...new Set(teamActions.map((a) => a.action))].join(", ")}` : "");
 
@@ -210,9 +268,9 @@ function project(raw, opts = {}) {
   return envelope({
     now,
     summary: {
-      headline, query, access,
+      headline, query, access, participant: status,
       bestMatch: best ? { kind: best.kind, id: best.id, name: best.name ?? best.title } : null,
-      expiresOn: soonest ? soonest.expiredate : null, daysLeft: soonest ? soonest.daysLeft : null,
+      expiresOn: soonest ? soonest.accessUntil : null, daysLeft: soonest ? daysUntil(new Date(soonest.accessUntil), now) : null,
       currentTiers: current.map((t) => ({ tierid: t, name: tierName(t) })),
       unlockTiers: [...new Map(seriesItems.flatMap((x) => x.unlockedBy).map((u) => [u.tierid, u])).values()],
       configIssues: all.reduce((a, x) => a + x.configIssues.length, 0),
@@ -251,6 +309,8 @@ async function load(profileid, opts = {}) {
     if (it.kind === "participantPlaylist") for (const c of myPlaylists.filter((x) => x.id === it.id)) for (const r of c.list || []) { const p = pathOf(r, CONTENT_TYPES[c.type] || "series"); if (c.type === "eiflix") addSeries(p); else refs.add(p); }
   }
   for (const r of rules) for (const list of Object.values(r.productaccess || {})) for (const q of list || []) if (q?.productid) refs.add(`products/${q.productid}`);
+  // names of the big levels in "how to unlock" (biglevel rules)
+  for (const r of evaluateTiers(pmd || {}, rules, bigLevels).results) if (r.by === "biglevel") for (const q of r.requirements) for (const id of q.biglevelids || []) refs.add(`${C.BIG_LEVEL.name}/${id}`);
   const [fetched, allTime] = await Promise.all([getAllByRef([...refs].slice(0, 600)), P.loadAllTimeSeries(profileid)]);
   // second round: tracks inside matched Solar Voice playlists (titles / runtime)
   const tracks = [];
@@ -266,5 +326,5 @@ module.exports = Object.freeze({
   input_schema: withFilter("contentName", { type: "string", description: "Name (or part of it) of the series or playlist the participant asked for" }),
   sources: [C.SERIES.name, C.BUFFERMIX.name, C.RECOMMENDED_PLAYLIST.name, C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.SOLAR_VOICE_AUDIOS.name, C.EPISODES.name, C.SOLAR_VOICE_PLAYLIST.name, C.CONTENT_URLS.name, C.PRODUCTS.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, matchScore, seriesIssues, masterIssues,
+  load, project, matchScore, seriesIssues, masterIssues, missingCopyTypes, statusOf,
 });
