@@ -108,6 +108,11 @@ function projectProduct(psp, names, seqDoc, templates, nowMs) {
   const tentative = toIso(psp.tentativestart);
   const planMonth = monthKeyOf(psp.tentativestart);
   const startedAt = statusdates.initiated ?? statusdates.ongoing ?? null;
+  const deliveryDate = deliveryDateOf(psp, names);
+  // Approving an event / queue sets eventref but never updates tentativestart, so the plan month can go stale.
+  // true = event starts in the planned month · false = it does not · null = no plan month or no event date to compare
+  const eventMonth = deliveryDate?.start ? monthKeyOf(deliveryDate.start) : null;
+  const planMatchesEvent = planMonth && eventMonth ? planMonth === eventMonth : null;
   return {
     participantproductid: psp.id, productref: refPath(psp.productref), productname: nameOfDoc(names.get(refPath(psp.productref))),
     packageref: refPath(psp.packageref), packagename: nameOfDoc(names.get(refPath(psp.packageref))),
@@ -115,7 +120,7 @@ function projectProduct(psp, names, seqDoc, templates, nowMs) {
     // the participant's own preferred date, picked in the app (breakthroughs-flutter Main Screen/homeContent.dart);
     // the mode engine (participantmode.js) turns it into Early Preparation / Preparation / Priority — see the mode tool
     participanttentativedate: toIso(psp.participanttentativedate),
-    deliveryDate: deliveryDateOf(psp, names),
+    deliveryDate, eventMonth, planMatchesEvent,
     status: raw, statusdates,
     startedOnPlan: startedAt && planMonth ? monthKeyOf(startedAt) === planMonth : null,
     isOverdue: raw == null && tentative != null && toMs(tentative) < nowMs,
@@ -269,6 +274,8 @@ function project(raw, opts = {}) {
   if (next) head.push(`next planned: ${next.productname || next.productref} (${day(next.tentativestart)})`);
   if (nextDelivery?.dateSource === "event") head.push(`next delivery: ${nextDelivery.productname || nextDelivery.participantproductid} at ${nextDelivery.deliveryDate.eventname || "event"} ${day(nextDelivery.deliveryDate.start)}–${day(nextDelivery.deliveryDate.end)}`);
   if (unplanned) head.push(`${plural(unplanned, "product")} not planned`);
+  const planEventMismatch = products.filter((p) => p.planMatchesEvent === false && p.status !== "completed");
+  if (planEventMismatch.length) head.push(`plan ≠ event: ${planEventMismatch.map((p) => `${p.productname || p.participantproductid} planned ${p.planMonth}, event ${p.eventMonth}`).join("; ")}`);
 
   const total = allMonths.length;
   const items = sinceFilter(allMonths, "monthstart", since).slice(0, limit);
@@ -283,6 +290,9 @@ function project(raw, opts = {}) {
       currentMonth: cur ? { month: cur.month, products: cur.products.map((p) => p.productname || p.productref), counts: cur.counts, contentProgress: cur.contentProgress } : null,
       nextPlannedProduct: brief(next),
       nextDelivery, // exact day when the product is delivered through an event / queue (eventref), else the plan month
+      // not-completed products whose event (eventref) is in a different month than their plan (tentativestart)
+      planEventMismatch: planEventMismatch.map((p) => ({ participantproductid: p.participantproductid, productname: p.productname, status: p.status,
+        planMonth: p.planMonth, eventMonth: p.eventMonth, eventname: p.deliveryDate?.eventname ?? null, eventStart: p.deliveryDate?.start ?? null })),
       lastCompletedProduct: completed ? { participantproductid: completed.participantproductid, productname: completed.productname, completedAt: completed.statusdates.completed ?? null } : null,
       activeProduct: active ? { participantproductid: active.participantproductid, productname: active.productname, status: active.status } : null,
       unplannedProducts: unplanned,
@@ -296,6 +306,7 @@ function project(raw, opts = {}) {
       productsActive: products.filter((p) => ACTIVE_STATUSES.includes(p.status)).length,
       productsNotStarted: products.filter((p) => p.status == null).length,
       overdueProducts: products.filter((p) => p.isOverdue).length,
+      planEventMismatch: planEventMismatch.length,
       unplannedProducts: unplanned,
     },
     items,
