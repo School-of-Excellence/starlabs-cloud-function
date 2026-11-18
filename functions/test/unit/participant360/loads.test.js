@@ -199,9 +199,9 @@ describe("tool.load() against the golden seed", () => {
     dbs.default._store.get("event participation request").set("erQ2", { profileid: PID, eventref: ref("queue generation/qg"), status: "approved" });
     const d = okData(await tool("events").load(PID, opts));
     expect(d.items.find((i) => i.requestid === "erQ")).toMatchObject({ eventname: "MIG Mumbai May", eventSource: "arena events", venue: "Mumbai", start_date: "2026-05-16T04:00:00.000Z", status: "unattended", status_norm: "approved", attendance: "unattended", isGoing: false, initiatedfrom: "queue" });
-    // erQ2: approved, event already over (end 2026-05-18 < now), no attendance flag -> past-event rule says unattended
-    expect(d.items.find((i) => i.requestid === "erQ2")).toMatchObject({ eventname: "MIG - Clone", eventSource: "queue generation", start_date: "2026-05-16T00:00:00.000Z", status_norm: "approved", attendance: "unattended" });
-    expect(d.counts).toMatchObject({ total: 4, approved: 3, unattended: 2, pending: 2 });
+    // erQ2: approved, event already over (end 2026-05-18 < now), no attendance record -> unconfirmed (never guessed, #11929)
+    expect(d.items.find((i) => i.requestid === "erQ2")).toMatchObject({ eventname: "MIG - Clone", eventSource: "queue generation", start_date: "2026-05-16T00:00:00.000Z", status_norm: "approved", attendance: "unconfirmed", attendanceSource: "none" });
+    expect(d.counts).toMatchObject({ total: 4, approved: 3, unattended: 1, unconfirmed: 1, pending: 2 });
   });
   test("events: optional collections failing are tolerated", async () => {
     dbs.default._throwOn.set("e-ticket eligibility", "x"); dbs.default._throwOn.set("event zones", "y");

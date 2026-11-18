@@ -176,6 +176,7 @@ const C = Object.freeze({
   ARENA_EVENTS: { db: "default", name: "arena events" },
   EVENT_ZONES: { db: "default", name: "event zones" },
   ETICKET: { db: "default", name: "e-ticket eligibility" },
+  ETICKET_LOG: { db: "default", name: "arena e-ticket log" }, // QR scans at the venue (qr-scanner): profileid, eventref, logdate = recorded attendance
   BIG_INVITATION: { db: "default", name: "biginvitation" },
   ARENA_PARTICIPANT: { db: "default", name: "arena participant" },
   BIG_COHORTS: { db: "default", name: "big cohorts" }, // event eligibility cohortid -> participantidlist[]
