@@ -14,6 +14,8 @@ const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
   toIso, toDay, daysUntil, refId, refPath, normalizeStatus, tally, tallyText, plural, sinceFilter,
 } = require("../envelope");
+const { datesOf } = require("../delivery");
+const { statusOf } = require("./eiflixAccess");
 
 const ACTIVE_JOURNEY_STATUS = new Set(["initiated", "ongoing"]);
 /** Product statuses with their own count; everything else (a typo, a new value) lands in `other`. */
@@ -53,9 +55,13 @@ function projectProduct(psp, names, pmd, link = {}) {
       deliverymode: null, deliverytype: null, sequenceorder: null,
       status: "missing_enrollment", statusdate: null, unlimited: false, tentativestart: null,
       subscriptionstart: null, subscriptionend: null, queuevariationid: null, eventref: null, kind: "core",
+      planMonth: null, deliveryDate: null, eventMonth: null, planMatchesEvent: null,
+      effectiveDelivery: { source: null, month: null, start: null, end: null, eventname: null, planOutdated: false, note: "no enrollment doc" },
     };
   }
   const productId = refId(psp.productref);
+  // shared date rule (../delivery.js): event dates when approved for an event (eventref), else the plan month
+  const dates = datesOf(psp, names);
   return {
     participantproductid: psp.id,
     productref: refPath(psp.productref), productname: nameOf(names, psp.productref),
@@ -66,6 +72,8 @@ function projectProduct(psp, names, pmd, link = {}) {
     subscriptionstart: toIso(psp.subscriptionstart), subscriptionend: toIso(psp.subscriptionend),
     queuevariationid: psp.queuevariationid ?? null, eventref: refPath(psp.eventref),
     kind: kindOf(productId, pmd),
+    planMonth: dates.planMonth, deliveryDate: dates.deliveryDate, eventMonth: dates.eventMonth,
+    planMatchesEvent: dates.planMatchesEvent, effectiveDelivery: dates.effectiveDelivery,
   };
 }
 
@@ -211,7 +219,11 @@ function project(raw, opts = {}) {
   const a = active[0] || null;
   const eligible = eligibleProductsOf(pmd, a ? refId(a.journeyref) : null, raw.catalog, raw.psps);
   const family = journeyFamilyOf(eligible.basisJourney?.journeyid ?? null, raw.catalog, raw.names);
+  const status = statusOf(pmd);
+  const mismatch = allProducts.filter((p) => p.planMatchesEvent === false && p.status !== "completed");
   let head = headline(active, past, unlinked, total, journeys.length);
+  if (status.isActive === false) head += ` · participant ${status.customerstatus} (EiFlix restricted; last journey ${status.lastcompletedjourney ?? "none"})`;
+  if (mismatch.length) head += ` · plan ≠ event: ${mismatch.map((p) => `${p.productname || p.participantproductid} planned ${p.planMonth}, event ${p.eventMonth}`).join("; ")}`;
   if (eligible.basisJourney) {
     head += !eligible.configured ? ` · no add-ons / upgrades configured for ${eligible.basisJourney.name || eligible.basisJourney.journeyid}`
       : eligible.notYetHeld.length ? ` · can add: ${eligible.notYetHeld.join(", ")}` : " · holds every configured add-on";
@@ -227,6 +239,9 @@ function project(raw, opts = {}) {
       subscriptionstart: a ? a.subscriptionstart : null, subscriptionend: a ? a.subscriptionend : null,
       daysRemaining: a ? a.daysRemaining : null, packagename: a ? a.package.packagename : null,
       customerstatus: pmd?.customerstatus ?? null, onboarded: a ? a.onboarded : null,
+      // same rule as eiflixAccess / contentLookup: customerstatus !== "active" -> not active, EiFlix restricted
+      participant: status, eiflixRestricted: status.isActive === false,
+      planEventMismatch: mismatch.map((p) => ({ participantproductid: p.participantproductid, productname: p.productname, status: p.status, planMonth: p.planMonth, eventMonth: p.eventMonth, eventname: p.deliveryDate?.eventname ?? null })),
       lastsubscribedjourney: pmd?.lastsubscribedjourney ?? null, lastcompletedjourney: pmd?.lastcompletedjourney ?? null,
       higherorderpurchase: pmd?.higherorderpurchase ?? null,
       eligibleProducts: eligible,
@@ -238,7 +253,7 @@ function project(raw, opts = {}) {
       products: allProducts.length, productsCompleted: tp.completed || 0, productsOngoing: tp.ongoing || 0,
       productsInitiated: tp.initiated || 0, productsNotStarted: tp.not_started || 0, productsCancelled: tp.cancelled || 0, productsOther: otherCount(tp),
       addons: allProducts.filter((p) => p.kind === "addon").length,
-      unlinkedProducts: unlinked, missingEnrollments: tp.missing_enrollment || 0,
+      unlinkedProducts: unlinked, missingEnrollments: tp.missing_enrollment || 0, planEventMismatch: mismatch.length,
     },
     items: journeys,
   });
@@ -253,7 +268,7 @@ async function load(profileid, opts = {}) {
   if (!pjps.length && !psps.length) return emptyEnvelope("No journey purchase on record for this profile.", parseOptions(opts).now);
   const refs = [];
   for (const j of pjps) { refs.push(j.journeyref, j.salesleadsref); for (const pp of j.participantproducts || []) refs.push(pp.productref); }
-  for (const e of psps) refs.push(e.productref, e.packageref);
+  for (const e of psps) refs.push(e.productref, e.packageref, e.eventref); // eventref -> event / queue dates
   // journey + products catalogues (small reference collections) to match add-on / upgrade names
   const [names, journeys, products] = await Promise.all([
     getAllByRef(refs),
@@ -265,9 +280,9 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "purchase",
-  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. NOT for amounts paid or EMI (use finance) or the delivery steps of the running product (use activeProduct).",
+  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. Each product also carries its dates on the shared rule: planMonth (tentativestart), deliveryDate (eventref), planMatchesEvent and effectiveDelivery (event dates when approved for an event, else the plan month); summary.participant / eiflixRestricted (customerstatus !== active). NOT for amounts paid or EMI (use finance) or the delivery steps of the running product (use activeProduct).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name, C.SALES_LEADS.name],
+  sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name, C.SALES_LEADS.name, C.EVENT_COLLECTION.name, C.QUEUE_GENERATION.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
   load, project, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, JOURNEY_FAMILIES,
 });
