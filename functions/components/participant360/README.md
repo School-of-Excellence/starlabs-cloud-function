@@ -45,7 +45,7 @@ tool result that breaks this shape.
 | evolutionMapping | — | liveevolutionmapping, evolutionmappingvideo, accelerated evolution level, participant AEL, evolutionwishlistlog |
 | systemBilling | — | Watson ledger (variant a — participant side; org-side vendor billing has no data source). Built from finance.ledgerOf so every payment appears once (incl. unallocated) |
 | profileAuthentication | — | auth.getUser, profile_data, new_user_data, emailOTPs, timeline log, firestore_audit_log, FCM_token |
-| crashes | `crashType` · `reportedAt` · `issueText` · `ticketNo` | Three sources: **Crashlytics BigQuery export** (native crashes only — the Flutter app never calls the Crashlytics API from Dart; matched on `user.id` / custom key `profileid`, needs `setUserIdentifier(profileid)` in the app; param `CRASHLYTICS_TABLES`), **`app exception log`** (Dart errors the app logs itself via AppServices.logException: exception, stack, date, profileid, device_os, OS version — available today) and **`FCM_token`** devices (deviceinfo model / brand / OS version, `current_version` app version.build). Counts, last crash / app error, devices, top issues, old-build check, team actions. **Complaint match**: `reportedAt` + `issueText`, or `ticketNo` (= `clientissue.issueno` of THIS participant's ticket; only issueno / reporteddate / issue / category / subcategory / status read) → `summary.match`: errors within 48 h before / 2 h after the report, symptom words ↔ error types (crash, freeze, notification, playback, boot, login, network, call), device / platform comparison, heuristic verdict `likely_related` / `possibly_related` / `unlikely_related` / `no_errors_found` with reasons. Never returns email / name / mobile / iOS device names |
+| crashes | `crashType` · `reportedAt` · `issueText` · `ticketNo` | **Crashlytics BigQuery export** (native crashes only; param `CRASHLYTICS_TABLES`) attributed **by device fingerprint** — the app sets no Crashlytics user id (operator 2026-11-18): the participant's `FCM_token` devices (model, manufacturer, OS version, app build) ↔ Crashlytics `device` / `operating_system` / `application` fields, grouped by `installation_uuid`, confidence high / medium / low from how many installs share the fingerprint (`summary.deviceMatch`, `items[].attribution`; a crash near the complaint raises it one step). **`app exception log`** = Dart errors tagged with profileid by the app (certain). Complaint match: `reportedAt` + `issueText` or `ticketNo` (this participant's `clientissue`) → `summary.match` heuristic verdict likely / possibly / unlikely related / no_errors_found with reasons. Never returns user fields, emails, device names; install ids shortened |
 
 ## Support playbook — content / playlist access (#11646)
 
@@ -103,8 +103,7 @@ participant360/
 
 ## Setup
 
-* **Crashlytics (crashes tool)**: (1) Firebase console → Integrations → BigQuery → Crashlytics, streaming on; (2) app sets
-  `setUserIdentifier(profileid)`; (3) `npm install @google-cloud/bigquery` in functions/; (4) param `CRASHLYTICS_TABLES` =
+* **Crashlytics (crashes tool)**: (1) Firebase console → Integrations → BigQuery → Crashlytics, streaming on; (2) nothing in the app — crashes are matched by device; (3) `npm install @google-cloud/bigquery` in functions/; (4) param `CRASHLYTICS_TABLES` =
   comma list of `project.dataset.table` (realtime + batch tables, de-duplicated by event_id); (5) functions service account
   `roles/bigquery.jobUser` + `roles/bigquery.dataViewer` on the dataset. Until then the tool answers "not configured".
 * **Watson**: set the secret once — `firebase functions:secrets:set WATSON_SERVICE_ACCOUNT` and paste the

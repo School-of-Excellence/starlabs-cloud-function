@@ -5,7 +5,7 @@
  *
  * Setup (nothing here works until all are done — tools report "not configured" instead of failing):
  *   1. Firebase console → Project settings → Integrations → BigQuery → Crashlytics, streaming ON.
- *   2. Mobile app: FirebaseCrashlytics.instance.setUserIdentifier(profileid) (+ setCustomKey('profileid', …)).
+ *   2. (no app change — tools/crashes.js matches crashes to a participant by device fingerprint)
  *   3. npm install @google-cloud/bigquery   (in functions/)
  *   4. Param CRASHLYTICS_TABLES = comma list of project.dataset.table, e.g.
  *      my-proj.firebase_crashlytics.com_soe_launchyourlegacy_ANDROID_REALTIME,my-proj.firebase_crashlytics.com_soe_launchyourlegacy_ANDROID

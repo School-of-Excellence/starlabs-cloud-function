@@ -4,7 +4,7 @@
  * the same key (no ADC), the read-only guard, and the tool answering through the real registry path.
  */
 const path = require("path");
-const { installFirebaseMocks, requireFresh } = require("./helpers/fake-firestore");
+const { makeFirestore, installFirebaseMocks, requireFresh } = require("./helpers/fake-firestore");
 
 const lib = require(path.join(__dirname, "../../../scripts/participant360/probe-lib.js"));
 const SA = { type: "service_account", project_id: "starlabs-test", client_email: "sa@starlabs-test.iam", private_key: "KEY" };
@@ -66,18 +66,29 @@ describe("wireCrashlytics + the crashes tool through runTool", () => {
   });
 
   test("tables + client injected; the tool queries the probed project's table and answers", async () => {
-    installFirebaseMocks();
+    // the participant's registered device is the key into Crashlytics (no user id is set by the app)
+    installFirebaseMocks({ dbs: { default: makeFirestore({ FCM_token: { f1: { profile_ref: { path: "profile_data/P1", id: "P1" }, device_os: "android", active: true,
+      current_version: "1.0.111.122", deviceinfo: { manufacturer: "Google", model: "Pixel 8 Pro", version: { release: "13" } } } } }) } });
     const p360 = requireFresh("index");
     bq = require("../../../components/participant360/bigquery");
     const seen = [];
-    function FakeBQ() { this.query = async (req) => { seen.push(req); return /MAX\(/.test(req.query) ? [[{ newest: 122 }]] : [[{ event_id: "e1", event_timestamp: { value: "2026-11-14T01:29:09Z" }, is_fatal: true, issue_id: "i1", issue_title: "BootReceiver.onReceive", display_version: "1.0.111", build_version: "122", device_manufacturer: "Google", device_model: "Pixel 8 Pro" }]]; }; }
+    const crash = { event_id: "e1", event_timestamp: { value: "2026-11-14T01:29:09Z" }, installation_uuid: "inst-1", is_fatal: true, issue_id: "i1", issue_title: "BootReceiver.onReceive",
+      display_version: "1.0.111", build_version: "122", device_manufacturer: "Google", device_model: "Pixel 8 Pro", os_version: "13" };
+    function FakeBQ() {
+      this.query = async (req) => {
+        seen.push(req);
+        if (/MAX\(/.test(req.query)) return [[{ newest: 122 }]];
+        if (/COUNT\(DISTINCT/.test(req.query)) return [[{ model: "pixel 8 pro", os_version: "13", build_version: "122", installs: 1 }]];
+        return [[crash]];
+      };
+    }
     const w = lib.wireCrashlytics({ tables: [T], sa: SA, bq, req: () => ({ BigQuery: FakeBQ }) });
     expect(w).toMatchObject({ tables: [T], client: true });
     const r = await lib.runOne(p360, "crashes", { profileid: "P1", email: null, name: null }, { limit: 20, since: null });
     expect(r.ok).toBe(true);
-    expect(r.response.data.summary).toMatchObject({ exportConfigured: true, tablesQueried: [T], onOldBuild: false });
+    expect(r.response.data.summary).toMatchObject({ exportConfigured: true, tablesQueried: [T], onOldBuild: false, deviceMatch: { best: { confidence: "high" } } });
     expect(r.response.data.counts.total).toBe(1);
     expect(seen.every((q) => q.query.includes(`\`${T}\``))).toBe(true);
-    expect(seen.find((q) => q.params && q.params.pid).params.pid).toBe("P1");
+    expect(seen.find((q) => q.params && q.params.models).params.models).toEqual(["pixel 8 pro"]);
   });
 });
