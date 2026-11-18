@@ -152,10 +152,10 @@ describe("appointment / queue / events derived-status tables", () => {
     expect(k({ eventtype: "BIG" })).toBe("big");
     expect(k({ type: "readiness" })).toBe("live");
   });
-  test("events: past event with no attendance record -> unconfirmed (never guessed, #11929); unknown status kept", () => {
+  test("events: past event never approved -> attendance none (only an approved request can be not_marked, #11929); unknown status kept", () => {
     const names = new Map([["event collection/e", { name: "E", end_date: ts("2020-01-02T00:00:00Z") }]]);
     const d = locked(T("events").project({ requests: [{ id: "r", eventref: ref("event collection/e"), status: "waitlisted" }], names }, { now: NOW }));
-    expect(d.items[0]).toMatchObject({ status: "waitlisted", status_norm: "waitlisted", attendance: "unconfirmed", attendanceSource: "none", attendanceRecorded: false, isGoing: false, daysUntil: null });
+    expect(d.items[0]).toMatchObject({ status: "waitlisted", status_norm: "waitlisted", attendance: "none", isGoing: false, daysUntil: null });
   });
 });
 

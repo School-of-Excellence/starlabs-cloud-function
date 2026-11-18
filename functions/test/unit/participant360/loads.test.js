@@ -17,7 +17,7 @@ function goldenSeed() {
       user_data: { [UID]: { email: "asha@example.com" } },
       users_roles: { ur1: { participant: true, big_participant: true, admin: false } },
       new_user_data: { n1: { profileid: PID, uid: UID, status: "completed", subscriber: true } },
-      "participant metadata": { [PID]: { profileid: PID, customerstatus: "active", participantmode: "up_mode_2", productmode: [{ productref: ref("products/tatc"), mode: "up_mode_2" }], addons: ["eiflix"], unconsumedproducts: ["live"], currentael: 2, completedael: [1, 2], updatedAt: ts("2026-09-15T21:11:04Z"), atcsummary: "NO", productevent: { eventid: "evBig", activityname: "approved", activitydate: ts("2026-08-01T06:00:00Z") } } },
+      "participant metadata": { [PID]: { profileid: PID, customerstatus: "active", participantmode: "up_mode_2", productmode: [{ productref: ref("products/tatc"), mode: "up_mode_2" }], addons: ["eiflix"], unconsumedproducts: ["live"], currentael: 2, completedael: [1, 2], updatedAt: ts("2026-09-15T21:11:04Z"), atcsummary: "NO", productevent: { live: ["evOld"] } } },
       participantjourneyproduct: { pjp1: { profileid: PID, journeyref: ref("journey/uP"), journeystatus: "ongoing", onboarded: true, subscriptionstart: ts("2026-03-02T00:00:00Z"), subscriptionend: ts("2027-03-01T23:59:59Z"), participantproducts: [{ participantproductid: "pp1", productref: ref("products/kick") }, { participantproductid: "pp2", productref: ref("products/tatc") }] } },
       participantsproduct: {
         pp1: { profileid: PID, productref: ref("products/kick"), packageref: ref("package/gold"), status: "completed", sequenceorder: 1, deliverymode: "appointment" },
@@ -189,7 +189,7 @@ describe("tool.load() against the golden seed", () => {
     expect(big).toMatchObject({ eventname: "uP! Live Dec", eventKind: "big", status_norm: "approved", eticket: { eligible: true }, invitation: { status: "accepted" }, zone: { zonename: "Zone B" } });
     expect(big.arena).toBeNull(); // ar1 carries only queueid "qg" — no eventref match (arena↔event join is inferred, see spec §7)
     expect(d.items.find((i) => i.requestid === "er2").arena).toMatchObject({ pairingmode: "auto" }); // ar2 matches by eventref
-    expect(d.summary.latestProductEvent).toMatchObject({ eventid: "evBig", activityname: "approved" });
+    expect(d.summary.productEvents).toMatchObject([{ productid: "live", eventids: ["evOld"] }]); // productevent = { productid: [attended eventid] } (eventparticipationdata_to_pmd)
     expect(d.counts).toMatchObject({ total: 2, big: 1, live: 1, invitations: 1 });
   });
   test("events: eventref pointing at a queue generation doc + arenaeventid -> name/dates from arena events; raw status 'unattended' -> attendance", async () => {
@@ -199,9 +199,9 @@ describe("tool.load() against the golden seed", () => {
     dbs.default._store.get("event participation request").set("erQ2", { profileid: PID, eventref: ref("queue generation/qg"), status: "approved" });
     const d = okData(await tool("events").load(PID, opts));
     expect(d.items.find((i) => i.requestid === "erQ")).toMatchObject({ eventname: "MIG Mumbai May", eventSource: "arena events", venue: "Mumbai", start_date: "2026-05-16T04:00:00.000Z", status: "unattended", status_norm: "approved", attendance: "unattended", isGoing: false, initiatedfrom: "queue" });
-    // erQ2: approved, event already over (end 2026-05-18 < now), no attendance record -> unconfirmed (never guessed, #11929)
-    expect(d.items.find((i) => i.requestid === "erQ2")).toMatchObject({ eventname: "MIG - Clone", eventSource: "queue generation", start_date: "2026-05-16T00:00:00.000Z", status_norm: "approved", attendance: "unconfirmed", attendanceSource: "none" });
-    expect(d.counts).toMatchObject({ total: 4, approved: 3, unattended: 1, unconfirmed: 1, pending: 2 });
+    // erQ2: approved, event already over, status never set to attended -> "approved, attendance not marked" (operator rule #11929)
+    expect(d.items.find((i) => i.requestid === "erQ2")).toMatchObject({ eventname: "MIG - Clone", eventSource: "queue generation", start_date: "2026-05-16T00:00:00.000Z", status_norm: "approved", attendance: "not_marked", attendanceLabel: "approved, attendance not marked" });
+    expect(d.counts).toMatchObject({ total: 4, approved: 3, unattended: 1, notMarked: 1, pending: 2 });
   });
   test("events: optional collections failing are tolerated", async () => {
     dbs.default._throwOn.set("e-ticket eligibility", "x"); dbs.default._throwOn.set("event zones", "y");

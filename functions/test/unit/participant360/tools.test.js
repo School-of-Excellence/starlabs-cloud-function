@@ -799,11 +799,11 @@ describe("events.project", () => {
     ["event collection/ev_past", { name: "BT Live 2025", venue: "Bengaluru", start_date: ts("2025-03-21T03:30:00Z"), end_date: ts("2025-03-23T12:30:00Z") }],
   ]);
   const raw = {
-    pmd: { productevent: { eventid: "ev_big", activityname: "approved", activitydate: ts("2026-08-01T06:00:00Z") } },
+    pmd: { productevent: { bt: ["ev_past"] } },
     requests: [
       { id: "r1", eventref: ref("event collection/ev_big"), status: "approved", doccreateddate: ts("2026-08-01T06:00:00Z") },
       { id: "r2", eventref: ref("event collection/ev_live"), status: "requested" },
-      { id: "r3", eventref: ref("event collection/ev_past"), status: "approved", attended: true },
+      { id: "r3", eventref: ref("event collection/ev_past"), status: "attended" },
     ],
     names, eticket: [{ eventref: ref("event collection/ev_big"), eligible: true }], invitations: [{ eventref: ref("event collection/ev_big"), status: "accepted", expirydate: ts("2026-09-30T00:00:00Z") }], arenas: [], zones: [{ eventref: ref("event collection/ev_big"), zonename: "Zone B", cohorts: ["c17"] }],
   };
