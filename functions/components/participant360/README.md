@@ -143,6 +143,14 @@ node scripts/participant360/probe-all.js <profileid> --sa <starlabs-test key.jso
   --crashlytics-tables starlabs-test.firebase_crashlytics.com_soe_launchyourlegacy_ANDROID_REALTIME,starlabs-test.firebase_crashlytics.com_soe_launchyourlegacy_ANDROID
 ```
 
+**--coverage** (probe-all, no participant): how many native crashes the crashes tool can tie to a participant without a
+user id — active participants (`participant metadata.customerstatus == active`) with a device model in `FCM_token`, and with
+`--crashlytics-tables` how unique (model, OS, build) fingerprints are among crashing installs in the last `--days` (default 30).
+Counts only (Firestore reads use select()); report in `probe-output/participant360-coverage-<project>.json`.
+```
+node scripts/participant360/probe-all.js --coverage --sa <starlabs-test key.json> --crashlytics-tables starlabs-test.firebase_crashlytics.com_soe_launchyourlegacy_ANDROID
+```
+
 ## Tests
 
 `npx jest test/unit/participant360` — envelope helpers, every tool's `project()` on synthetic docs,

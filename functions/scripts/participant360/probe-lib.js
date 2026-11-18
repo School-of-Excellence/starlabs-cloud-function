@@ -37,11 +37,13 @@ class ProbeError extends Error {
  * @param {{ multiTool?: boolean }} [o]  multiTool: accept --tools a,b (probe-all) instead of --tool
  */
 function parseArgs(argv, o = {}) {
-  const out = { key: null, sa: null, project: DEFAULT_PROJECT, tool: "purchase", tools: null, limit: 20, since: null, outFile: null, raw: false, help: false, continueOnError: true, crashlyticsTables: null };
+  const out = { key: null, sa: null, project: DEFAULT_PROJECT, tool: "purchase", tools: null, limit: 20, since: null, outFile: null, raw: false, help: false, continueOnError: true, crashlyticsTables: null, coverage: false, days: 30 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => { if (i + 1 >= argv.length) throw new ProbeError(`${a} needs a value`, 2); return argv[++i]; };
     if (a === "--sa") out.sa = next();
+    else if (a === "--coverage" && o.multiTool) out.coverage = true;
+    else if (a === "--days") { out.days = Number(next()); if (!Number.isInteger(out.days) || out.days < 1 || out.days > 365) throw new ProbeError("--days must be 1..365", 2); }
     else if (a === "--crashlytics-tables") out.crashlyticsTables = next().split(",").map((s) => s.trim()).filter(Boolean);
     else if (a === "--project") out.project = next();
     else if (a === "--tool") out.tool = next();
@@ -153,6 +155,137 @@ function wireCrashlytics({ tables, sa, bq, req = require }) {
   return { tables: list, client: true, note: `crashes: BigQuery ${list.length} table(s) in ${sa.project_id}, key ${sa.client_email}` };
 }
 
+// ─── --coverage: how many crashes can the crashes tool tie to a participant without a user id? ──
+/**
+ * Crashing installs per device fingerprint (model, OS version, app build) in the window. table already validated
+ * (checkCrashlyticsTables). Read-only.
+ */
+function coverageSql(table) {
+  return `SELECT LOWER(device.model) AS model, operating_system.display_version AS os_version, application.build_version AS build_version,
+  COUNT(DISTINCT installation_uuid) AS installs
+FROM \`${table}\`
+WHERE event_timestamp >= @since
+GROUP BY 1, 2, 3`;
+}
+
+/**
+ * rows from coverageSql (all tables; realtime + batch overlap -> max per fingerprint) -> how ambiguous fingerprints are.
+ * Bands match crashes.js: 1 install = high, 2-3 = medium (exact match), 4+ = low.
+ */
+function fingerprintUniqueness(rows) {
+  const by = new Map();
+  for (const r of rows || []) {
+    const k = `${String(r.model ?? "").toLowerCase()}|${r.os_version ?? ""}|${r.build_version ?? ""}`;
+    const n = Number(r.installs) || 0;
+    const cur = by.get(k);
+    if (!cur || n > cur.installs) by.set(k, { model: r.model ?? null, osVersion: r.os_version ?? null, build: r.build_version ?? null, installs: n });
+  }
+  const fps = [...by.values()].filter((f) => f.installs > 0);
+  const installs = fps.reduce((a, f) => a + f.installs, 0);
+  const band = (lo, hi) => fps.filter((f) => f.installs >= lo && f.installs <= hi).reduce((a, f) => a + f.installs, 0);
+  const pct = (n, d) => (d ? Math.round((1000 * n) / d) / 10 : null);
+  const high = band(1, 1), medium = band(2, 3), low = installs - high - medium;
+  return {
+    fingerprints: fps.length, uniqueFingerprints: fps.filter((f) => f.installs === 1).length,
+    pctFingerprintsUnique: pct(fps.filter((f) => f.installs === 1).length, fps.length),
+    crashingInstalls: installs,
+    installsByConfidence: { high, medium, low },
+    pctInstallsByConfidence: { high: pct(high, installs), medium: pct(medium, installs), low: pct(low, installs) },
+    mostShared: fps.sort((a, b) => b.installs - a.installs).slice(0, 10).filter((f) => f.installs > 1),
+  };
+}
+
+/**
+ * Which active participants have a registered device the crashes tool can match by.
+ * activeIds: profileids (participant metadata customerstatus == "active"); fcm: FCM_token docs
+ * ({ profile_ref, device_os, deviceinfo: { model, utsname: { machine } }, current_version, last_modified }).
+ */
+function deviceCoverage(activeIds, fcm, now = new Date(), staleDays = 90) {
+  const active = new Set(activeIds || []);
+  const idOf = (r) => (r && typeof r === "object" ? r.id ?? String(r.path || "").split("/").pop() : r ? String(r).split("/").pop() : null);
+  const toMs = (v) => (v && typeof v.toDate === "function" ? v.toDate().getTime() : v ? new Date(v).getTime() : null);
+  const per = new Map();
+  for (const t of fcm || []) {
+    const pid = idOf(t.profile_ref);
+    if (!pid || !active.has(pid)) continue;
+    const ios = String(t.device_os ?? "").toLowerCase() === "ios";
+    const model = ios ? t.deviceinfo?.utsname?.machine ?? t.deviceinfo?.model : t.deviceinfo?.model;
+    const cur = per.get(pid) || { any: false, model: false, version: false, fresh: false, os: new Set() };
+    cur.any = true;
+    if (model) cur.model = true;
+    if (t.current_version) cur.version = true;
+    const lm = toMs(t.last_modified);
+    if (model && lm != null && now.getTime() - lm <= staleDays * 86400000) cur.fresh = true;
+    if (t.device_os) cur.os.add(String(t.device_os).toLowerCase());
+    per.set(pid, cur);
+  }
+  const vals = [...per.values()];
+  const n = active.size;
+  const pct = (k) => (n ? Math.round((1000 * k) / n) / 10 : null);
+  const withModel = vals.filter((v) => v.model).length;
+  return {
+    activeParticipants: n,
+    withRegisteredDevice: vals.length, pctWithRegisteredDevice: pct(vals.length),
+    withDeviceModel: withModel, pctWithDeviceModel: pct(withModel),
+    withAppVersion: vals.filter((v) => v.version).length,
+    withDeviceSeenLast90d: vals.filter((v) => v.fresh).length, pctWithDeviceSeenLast90d: pct(vals.filter((v) => v.fresh).length),
+    byOs: { android: vals.filter((v) => v.os.has("android")).length, ios: vals.filter((v) => v.os.has("ios")).length },
+    noDevice: n - vals.length,
+  };
+}
+
+/** Rough share of a participant's native crashes the tool can tie to them, per confidence band. */
+function coverageEstimate(device, uniq) {
+  if (!device || device.pctWithDeviceModel == null) return null;
+  const d = device.pctWithDeviceModel / 100;
+  const band = (k) => (uniq && uniq.pctInstallsByConfidence[k] != null ? Math.round(1000 * d * (uniq.pctInstallsByConfidence[k] / 100)) / 10 : null);
+  return {
+    note: "share of active participants' native crashes the crashes tool can attribute — device registered × fingerprint ambiguity among crashing installs",
+    pctHigh: band("high"), pctMedium: band("medium"), pctLow: band("low"),
+    pctNoMatchNoDevice: Math.round(1000 * (1 - d)) / 10,
+  };
+}
+
+/**
+ * The whole --coverage run, with injected readers (testable). Read-only.
+ * readActiveIds() -> string[]; readDevices() -> FCM_token docs; bq: read-only client or null; tables: checked list.
+ */
+async function runCoverage({ readActiveIds, readDevices, bq, tables, days = 30, now = new Date(), log = () => {} }) {
+  const [activeIds, fcm] = await Promise.all([readActiveIds(), readDevices()]);
+  log(`▶ coverage: ${activeIds.length} active participants, ${fcm.length} FCM_token docs`);
+  const device = deviceCoverage(activeIds, fcm, now);
+  let uniq = null;
+  const bigquery = { tables: tables || [], errors: [], ran: false };
+  if (bq && tables && tables.length) {
+    const since = new Date(now.getTime() - days * 86400000);
+    const rows = [];
+    for (const t of tables) {
+      try { const r = await bq.query({ query: coverageSql(t), params: { since }, useLegacySql: false, maximumBytesBilled: String(2 * 1024 ** 3) }); rows.push(...(r[0] || [])); }
+      catch (e) { bigquery.errors.push({ table: t, message: String(e && e.message || e).slice(0, 300) }); }
+    }
+    bigquery.ran = true;
+    uniq = fingerprintUniqueness(rows);
+  }
+  return { mode: "coverage", generatedAt: now.toISOString(), windowDays: days, deviceCoverage: device, crashlytics: bigquery, fingerprintUniqueness: uniq, estimate: coverageEstimate(device, uniq) };
+}
+
+/** Terminal lines for a coverage report. */
+function coverageSummary(rep) {
+  const d = rep.deviceCoverage, u = rep.fingerprintUniqueness, e = rep.estimate;
+  const lines = [
+    `Active participants: ${d.activeParticipants}`,
+    `  with a registered device (FCM_token): ${d.withRegisteredDevice} (${d.pctWithRegisteredDevice ?? "-"}%)`,
+    `  with a device MODEL to match by:      ${d.withDeviceModel} (${d.pctWithDeviceModel ?? "-"}%) · seen in last 90 days: ${d.withDeviceSeenLast90d} · android ${d.byOs.android} / ios ${d.byOs.ios}`,
+  ];
+  if (u) {
+    lines.push(`Crashing installs (last ${rep.windowDays} days): ${u.crashingInstalls} over ${u.fingerprints} fingerprints (${u.pctFingerprintsUnique ?? "-"}% unique)`);
+    lines.push(`  confidence if matched: high ${u.pctInstallsByConfidence.high ?? "-"}% · medium ${u.pctInstallsByConfidence.medium ?? "-"}% · low ${u.pctInstallsByConfidence.low ?? "-"}%`);
+  } else lines.push("Crashlytics: not measured (no --crashlytics-tables or @google-cloud/bigquery not installed)");
+  if (rep.crashlytics.errors.length) lines.push(`  table errors: ${rep.crashlytics.errors.map((x) => `${x.table}: ${x.message}`).join("; ")}`);
+  if (e && u) lines.push(`Estimate — native crashes attributable: high ${e.pctHigh}% · medium ${e.pctMedium}% · low ${e.pctLow}% · no device ${e.pctNoMatchNoDevice}%`);
+  return lines.join("\n");
+}
+
 // ─── tools ───────────────────────────────────────────────────────────────────────────────────
 function listTools(dir = TOOLS_DIR, fsx = fs) {
   return fsx.readdirSync(dir).filter((f) => f.endsWith(".js")).map((f) => f.replace(/\.js$/, "")).sort();
@@ -232,4 +365,4 @@ function exitCodeFor(results) {
   return results.length && results.every((r) => r.ok) ? 0 : 1;
 }
 
-module.exports = { ProbeError, DEFAULT_PROJECT, PRODUCTION_PROJECT, DENYLIST, ALLOWLIST, ALL_ORDER, ADC_ENV, TOOLS_DIR, OUTPUT_DIR, CRASH_TABLE_RE, parseArgs, expandHome, loadServiceAccount, checkProject, hardenEnv, checkCrashlyticsTables, readOnlyBigQuery, makeBigQueryClient, wireCrashlytics, listTools, selectTools, toPlain, runOne, runMany, summaryTable, buildReport, exitCodeFor };
+module.exports = { ProbeError, DEFAULT_PROJECT, PRODUCTION_PROJECT, DENYLIST, ALLOWLIST, ALL_ORDER, ADC_ENV, TOOLS_DIR, OUTPUT_DIR, CRASH_TABLE_RE, parseArgs, expandHome, loadServiceAccount, checkProject, hardenEnv, checkCrashlyticsTables, readOnlyBigQuery, makeBigQueryClient, wireCrashlytics, coverageSql, fingerprintUniqueness, deviceCoverage, coverageEstimate, runCoverage, coverageSummary, listTools, selectTools, toPlain, runOne, runMany, summaryTable, buildReport, exitCodeFor };
