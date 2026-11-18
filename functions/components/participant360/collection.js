@@ -120,6 +120,8 @@ const C = Object.freeze({
   EIS_ROLES: { db: "default", name: "eisroles" },
   DASHBOARD: { db: "default", name: "dashboard" },
   FCM_TOKEN: { db: "default", name: "FCM_token" },
+  APP_EXCEPTION_LOG: { db: "default", name: "app exception log" }, // Dart errors from the Flutter app (AppServices.logException)
+  CLIENT_ISSUE: { db: "default", name: "clientissue" }, // support tickets — crashes reads only issueno / reporteddate / issue / category
   EMAIL_OTPS: { db: "default", name: "emailOTPs" },
   TIMELINE_LOG: { db: "default", name: "timeline log" },
   AUDIT_LOG: { db: "default", name: "firestore_audit_log" },
