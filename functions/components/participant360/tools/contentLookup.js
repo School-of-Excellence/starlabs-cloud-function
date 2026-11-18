@@ -24,22 +24,10 @@ const {
   refId, refPath, daysUntil,
 } = require("../envelope");
 
-/**
- * Who the participant is for the reply. NOTE: eiflix-tier.js keeps assigning tiers from lastcompletedjourney when
- * there is no active journey, so a non-active participant can still HOLD a tier — the verdict is not changed here
- * (whether the app blocks EiFlix for non-active participants is unconfirmed); it is reported instead.
- */
-function statusOf(pmd) {
-  const s = pmd?.customerstatus ?? null;
-  return {
-    customerstatus: s, isActive: s == null ? null : s === "active",
-    activejourney: refId(pmd?.activejourney ?? null), lastcompletedjourney: refId(pmd?.lastcompletedjourney ?? null),
-    tierJourneySource: pmd?.activejourney ? "activejourney" : pmd?.lastcompletedjourney ? "lastcompletedjourney" : null,
-  };
-}
+// statusOf (participant status + the inactive restriction rule) is shared with eiflixAccess
 const { validityOf } = require("./recommendation");
 const P = require("../progress");
-const { evaluateTiers } = require("./eiflixAccess");
+const { evaluateTiers, statusOf } = require("./eiflixAccess");
 
 const CONTENT_TYPES = Object.freeze({ eiflix: "series", solarvoice: "solar voice playlist", generalcontent: "content_urls" });
 const MAX_MATCHES = 10;
@@ -225,14 +213,18 @@ function project(raw, opts = {}) {
     ...ownItems.filter((x) => !x.deleted && x.isExpired),
   ];
   const byTier = seriesItems.filter((x) => x.eligibleNow);
-  const access = !all.length ? "not_found" : liveVia.length ? "via_playlist_active" : byTier.length ? "eligible_by_tier"
+  const accessIfActive = !all.length ? "not_found" : liveVia.length ? "via_playlist_active" : byTier.length ? "eligible_by_tier"
     : notCopied.length ? "assigned_not_copied" : expiredVia.length ? "via_playlist_expired" : "locked";
+  // operator decision 2026-11-18: EiFlix is restricted for non-active participants, whatever tier / playlist they still hold
+  // (eiflix-tier.js keeps tiers from lastcompletedjourney). Unknown status (no customerstatus) is not restricted.
+  const restricted = status.isActive === false && accessIfActive !== "not_found";
+  const access = restricted ? "restricted_inactive" : accessIfActive;
   const soonest = liveVia.filter((x) => x.accessUntil).sort((a, b) => a.accessUntil.localeCompare(b.accessUntil))[0] || null;
 
-  // team actions — REPORTED only
+  // team actions — REPORTED only. Restricted: no access actions (the reply is "restart your journey"); setup fixes still listed.
   const teamActions = [];
   const where = { playlist: "App Engagement > Manage Recommended Playlist", series: "Content > Series", tier: "Content > Participant Tier Access" };
-  if (access === "assigned_not_copied") {
+  if (!restricted && access === "assigned_not_copied") {
     for (const x of notCopied) teamActions.push({ action: "create_missing_copy", where: where.playlist, id: x.id, title: x.title, types: x.missingCopyTypes, detail: `Participant is on "${x.title}" but has no copy (${x.missingCopyTypes.join(" / ")}) — re-share it to them so it appears in the app.` });
   }
   if (access === "locked" || access === "via_playlist_expired") {
@@ -248,7 +240,7 @@ function project(raw, opts = {}) {
       teamActions.push({ action: "grant_playlist", where: where.playlist, id: null, title: null, detail: `No curated playlist holds "${seriesItems[0].name}" — create one with it and an expiry date, or explain how to reach the tier.` });
     }
   }
-  if (seriesItems.some((x) => !x.eligibleNow && x.eligibleWithExpectedTier)) {
+  if (!restricted && seriesItems.some((x) => !x.eligibleNow && x.eligibleWithExpectedTier)) {
     teamActions.push({ action: "correct_tier", where: where.tier, detail: `Participant's tier is wrong: the rules give ${expected.map(tierName).join(", ")}, which unlocks this content.` });
   }
   for (const x of all) for (const i of x.configIssues) {
@@ -260,7 +252,7 @@ function project(raw, opts = {}) {
     : !all.length ? `No series or playlist matches "${query}".`
       : `"${query}": ${all.length} ${all.length === 1 ? "match" : "matches"} — best ${best.kind} "${best.name ?? best.title}" · access ${access}` +
         (soonest ? ` until ${soonest.accessUntil.slice(0, 10)}` : "") +
-        (status.isActive === false ? ` · participant ${status.customerstatus ?? "not active"} (tiers come from ${status.tierJourneySource ?? "no journey"})` : "") +
+        (restricted ? ` (would be ${accessIfActive} if active) · participant ${status.customerstatus ?? "not active"}, last journey ${status.lastcompletedjourney ?? "none"} — restart the journey to regain access` : "") +
         (access === "locked" && seriesItems[0] ? ` · unlocked by ${seriesItems[0].unlockedBy.map((u) => u.name).join(", ") || "no tier"}` : "") +
         (teamActions.length ? ` · team actions: ${[...new Set(teamActions.map((a) => a.action))].join(", ")}` : "");
 
@@ -268,7 +260,7 @@ function project(raw, opts = {}) {
   return envelope({
     now,
     summary: {
-      headline, query, access, participant: status,
+      headline, query, access, accessIfActive, restricted, participant: status,
       bestMatch: best ? { kind: best.kind, id: best.id, name: best.name ?? best.title } : null,
       expiresOn: soonest ? soonest.accessUntil : null, daysLeft: soonest ? daysUntil(new Date(soonest.accessUntil), now) : null,
       currentTiers: current.map((t) => ({ tierid: t, name: tierName(t) })),
@@ -322,7 +314,7 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "contentLookup",
-  description: "Find EiFlix content BY NAME for a participant (contentName=…): every matching series (any tier) and curated playlist (master playlists by title or containing the series, and the participant's own copies). Says whether they can watch it (eligible_by_tier | via_playlist_active | via_playlist_expired | locked | not_found), which tier unlocks it and the rules to reach it, progress, expiry, and content setup problems (series without tier / episodes, missing episodes, deleted or expired playlists, assignment not copied to the participant). Team actions are reported, never performed.",
+  description: "Find EiFlix content BY NAME for a participant (contentName=…): every matching series (any tier) and curated playlist (master playlists by title or containing the series, and the participant's own copies). Says whether they can watch it (via_playlist_active | eligible_by_tier | assigned_not_copied | via_playlist_expired | locked | not_found; restricted_inactive when the participant is not active, with accessIfActive), which tier unlocks it and the rules to reach it, progress, expiry, and content setup problems (series without tier / episodes, missing episodes, deleted or expired playlists, assignment not copied to the participant). Team actions are reported, never performed.",
   input_schema: withFilter("contentName", { type: "string", description: "Name (or part of it) of the series or playlist the participant asked for" }),
   sources: [C.SERIES.name, C.BUFFERMIX.name, C.RECOMMENDED_PLAYLIST.name, C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.SOLAR_VOICE_AUDIOS.name, C.EPISODES.name, C.SOLAR_VOICE_PLAYLIST.name, C.CONTENT_URLS.name, C.PRODUCTS.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),

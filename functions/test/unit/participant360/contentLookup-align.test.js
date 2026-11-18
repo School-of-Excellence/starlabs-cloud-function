@@ -61,11 +61,38 @@ describe("participant status (inactive participants keep tiers from lastcomplete
   test("active", () => {
     expect(run(base()).summary.participant).toEqual({ customerstatus: "active", isActive: true, activejourney: "lyl", lastcompletedjourney: null, tierJourneySource: "activejourney" });
   });
-  test("non active: reported in summary + headline, verdict unchanged", () => {
+  test("non active: restricted_inactive, underlying verdict kept in accessIfActive, headline says restart", () => {
     const d = run(base({ pmd: { customerstatus: "non active", lastcompletedjourney: "lyl" } }));
-    expect(d.summary.participant).toMatchObject({ isActive: false, tierJourneySource: "lastcompletedjourney" });
-    expect(d.summary.access).toBe("via_playlist_active");
-    expect(d.summary.headline).toMatch(/participant non active \(tiers come from lastcompletedjourney\)/);
+    expect(d.summary).toMatchObject({ access: "restricted_inactive", accessIfActive: "via_playlist_active", restricted: true,
+      participant: { isActive: false, tierJourneySource: "lastcompletedjourney" } });
+    expect(d.summary.headline).toMatch(/access restricted_inactive .*\(would be via_playlist_active if active\) · participant non active, last journey lyl — restart the journey/);
+  });
+  test("restricted: no access team actions (grant / copy / extend / tier), setup fixes still listed", () => {
+    const d = run(base({ pmd: { customerstatus: "non active", lastcompletedjourney: "lyl" }, myPlaylists: [] }));
+    expect(d.summary.accessIfActive).toBe("assigned_not_copied");
+    const acts = d.summary.teamActions.map((a) => a.action);
+    expect(acts).not.toContain("create_missing_copy");
+    expect(acts.every((a) => a === "fix_content_config")).toBe(true);
+  });
+  test("unknown status (no customerstatus) is not restricted; nothing matched stays not_found", () => {
+    expect(run(base({ pmd: {} })).summary).toMatchObject({ access: "via_playlist_active", restricted: false });
+    expect(run(base({ pmd: { customerstatus: "non active" }, masters: [], myPlaylists: [] })).summary.access).toBe("not_found");
+  });
+});
+
+describe("eiflixAccess: same restriction", () => {
+  const raw = (pmd) => ({ pmd: { tier: ["T1"], activejourney: null, lastcompletedjourney: "ftm", consumedproducts: ["cpm"], ...pmd },
+    rules: [{ id: "r", tierid: "T1", tieraccessby: "product", productaccess: { ftm: [{ productid: "cpm", count: 2 }] } }],
+    tiers: new Map([["T1", { id: "T1", tier: "uP" }]]), series: [], analytics: [], playlists: [{ id: "p", title: "Old", list: [], expiredate: ts("2026-10-01T00:00:00Z") }] });
+  test("non active: eiflixRestricted, headline first, no team actions", () => {
+    const d = requireFresh("tools/eiflixAccess").project(raw({ customerstatus: "non active" }), { now: NOW }).data;
+    expect(d.summary).toMatchObject({ eiflixRestricted: true, participant: { isActive: false }, teamActions: [] });
+    expect(d.summary.headline).toMatch(/^EiFlix RESTRICTED — participant non active, last journey/);
+  });
+  test("active: not restricted, team actions as before", () => {
+    const d = requireFresh("tools/eiflixAccess").project(raw({ customerstatus: "active" }), { now: NOW }).data;
+    expect(d.summary.eiflixRestricted).toBe(false);
+    expect(d.summary.teamActions.map((a) => a.action)).toContain("extend_playlist");
   });
 });
 

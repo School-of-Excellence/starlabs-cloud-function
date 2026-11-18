@@ -32,6 +32,21 @@ const P = require("../progress");
 const DEFAULT_TIER_ACTIVE = "2yDtPQVMVqe80S8cB2DR";      // journey, but no product rule met / nothing consumed
 const DEFAULT_TIER_NO_JOURNEY = "2UjrsgbxwY2nitzMSxRN";  // no active or last completed journey
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
+
+/**
+ * Participant status for EiFlix access, shared with contentLookup. eiflix-tier.js keeps assigning tiers from
+ * lastcompletedjourney when there is no active journey, so a non-active participant can still HOLD a tier.
+ * Operator decision 2026-11-18: EiFlix is RESTRICTED for non-active participants (customerstatus !== "active").
+ * No customerstatus at all = unknown (isActive null) = not restricted.
+ */
+function statusOf(pmd) {
+  const s = pmd?.customerstatus ?? null;
+  return {
+    customerstatus: s, isActive: s == null ? null : s === "active",
+    activejourney: refId(pmd?.activejourney ?? null), lastcompletedjourney: refId(pmd?.lastcompletedjourney ?? null),
+    tierJourneySource: pmd?.activejourney ? "activejourney" : pmd?.lastcompletedjourney ? "lastcompletedjourney" : null,
+  };
+}
 const nameOf = (d) => (d ? first(d.tier, d.seriesName, d.journey, d.product, d.name, d.title, d.level) : null);
 
 /** Same algorithm as eiflix-tier.js updateParticipantMetadataTierAccess, as data. */
@@ -162,16 +177,20 @@ function project(raw, opts = {}) {
     const d = tiers.get(String(t));
     return (Array.isArray(d?.customersupport) ? d.customersupport : []).map((s) => String(s).trim()).filter(Boolean).map((text) => ({ tierid: t, tier: tierName(t), text }));
   });
-  // Team actions: REPORTED only — this tool never changes a tier or a playlist.
+  // Non-active participants: EiFlix is restricted (operator decision 2026-11-18) even though eiflix-tier.js keeps
+  // their tier from lastcompletedjourney. Eligible series stay listed (what they would get back on restart).
+  const status = statusOf(pmd);
+  const restricted = status.isActive === false;
+  // Team actions: REPORTED only — this tool never changes a tier or a playlist. None while restricted.
   const teamActions = [];
-  if (mismatch) {
+  if (mismatch && !restricted) {
     teamActions.push({
       action: "correct_tier", who: "team", where: "Content > Participant Tier Access",
       detail: `Tier is ${current.length ? tn(current).join(", ") : "none"}; the rules give ${tn(expectedIds).join(", ")}. Correct it there, or re-trigger the tier update (it re-runs on any profile / journey / product change).`,
       current: tn(current), expected: tn(expectedIds),
     });
   }
-  for (const p of playlistItems.filter((x) => x.isExpired)) {
+  for (const p of restricted ? [] : playlistItems.filter((x) => x.isExpired)) {
     teamActions.push({
       action: "extend_playlist", who: "team", where: "App Engagement > Manage Recommended Playlist",
       detail: `Playlist "${p.title || p.playlistid}" expired on ${p.expiredate ? p.expiredate.slice(0, 10) : "?"} — extend its expiry date if the participant still needs it.`,
@@ -187,11 +206,13 @@ function project(raw, opts = {}) {
   if (playlistItems.length) head.push(`${plural(playlistItems.length, "playlist")}${expiredPl ? ` (${expiredPl} expired)` : ""}`);
   if (locked.length) head.push(`locked tiers: ${locked.map((t) => t.name || t.tierid).join(", ")}`);
   if (teamActions.length) head.push(`team actions: ${teamActions.map((a) => a.action).join(", ")}`);
+  if (restricted) head.unshift(`EiFlix RESTRICTED — participant ${status.customerstatus}, last journey ${basisName || status.lastcompletedjourney || "none"}; restart the journey to regain access`);
 
   return envelope({
     now,
     summary: {
       headline: head.join(" · "),
+      eiflixRestricted: restricted, participant: status,
       isActiveSubscriber: !!pmd.activejourney,
       basisJourney: ev.basis ? { journeyid: ev.basis, name: basisName, source: pmd.activejourney ? "activejourney" : "lastcompletedjourney" } : null,
       consumedProductCount: ev.consumedCount,
@@ -264,5 +285,5 @@ module.exports = Object.freeze({
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.SERIES.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.EPISODES.name, C.RECOMMENDED_PLAYLIST.name, C.JOURNEY.name, C.PRODUCTS.name, C.BIG_LEVEL.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, evaluateTiers, seriesProgress, DEFAULT_TIER_ACTIVE, DEFAULT_TIER_NO_JOURNEY,
+  load, project, evaluateTiers, seriesProgress, statusOf, DEFAULT_TIER_ACTIVE, DEFAULT_TIER_NO_JOURNEY,
 });
