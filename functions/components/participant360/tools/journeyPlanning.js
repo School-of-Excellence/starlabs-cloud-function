@@ -33,29 +33,15 @@ const {
 } = require("../envelope");
 const { ACTIVE_STATUSES } = require("./activeProduct");
 const P = require("../progress");
+const { monthKeyOf, monthStartIso, deliveryDateOf, datesOf } = require("../delivery");
 
-const IST_OFFSET_MS = 330 * 60 * 1000;
 const CONTENT_KINDS = Object.freeze(["solarvoice", "eiflix", "generalcontent"]);
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
-
-/** "YYYY-MM" of a Timestamp / Date / ISO in IST, or null. */
-function monthKeyOf(v) {
-  const ms = toMs(v);
-  if (ms == null) return null;
-  const d = new Date(ms + IST_OFFSET_MS);
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
-}
 
 /** participantplanning month: from the doc id `{profileid}_{MM}_{YYYY}`, else monthstartdate. */
 function planningMonthOf(p) {
   const m = /_(\d{2})_(\d{4})$/.exec(String(p?.id ?? p?.docid ?? ""));
   return m ? `${m[2]}-${m[1]}` : monthKeyOf(p?.monthstartdate);
-}
-
-/** ISO of the first instant of an IST month "YYYY-MM". */
-function monthStartIso(key) {
-  const [y, m] = key.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, 1) - IST_OFFSET_MS).toISOString();
 }
 
 function statusDatesOf(v) {
@@ -84,47 +70,12 @@ function deliveryOf(psp, seqDoc, templates) {
   return { source: seq.length ? "productToDeliverySequence" : null, completedSteps: 0, totalSteps: seq.length || null, currentStep: seq[0] ? first(seq[0].label, refPath(seq[0].activity)) : null, currentStepStatus: null };
 }
 
-/**
- * Exact delivery date of a product delivered through an event or a queue: participantsproduct.eventref points to its
- * `event collection` doc (start_date / end_date) or `queue generation` doc (queuestartdate / queueenddate) — the same
- * dates participantproduct.js uses for the event / fieldwork / queue deliverable. null = not event-based (plan month only).
- */
-function deliveryDateOf(psp, names) {
-  const path = refPath(psp.eventref);
-  if (!path) return null;
-  const ev = names.get(path);
-  if (!ev) return { eventref: path, eventname: null, start: null, end: null, source: null };
-  const queue = path.startsWith("queue generation/");
-  return {
-    eventref: path, eventname: first(ev.name, ev.eventname, ev.queuename),
-    start: toIso(queue ? ev.queuestartdate : ev.start_date ?? ev.startdate), end: toIso(queue ? ev.queueenddate : ev.end_date ?? ev.enddate),
-    source: queue ? "queue generation" : "event collection",
-  };
-}
-
 function projectProduct(psp, names, seqDoc, templates, nowMs) {
   const statusdates = statusDatesOf(psp.statusdate);
   const raw = psp.status ?? null;
-  const tentative = toIso(psp.tentativestart);
-  const planMonth = monthKeyOf(psp.tentativestart);
   const startedAt = statusdates.initiated ?? statusdates.ongoing ?? null;
-  const deliveryDate = deliveryDateOf(psp, names);
-  // Approving an event / queue sets eventref but never updates tentativestart, so the plan month can go stale.
-  // true = event starts in the planned month · false = it does not · null = no plan month or no event date to compare
-  const eventMonth = deliveryDate?.start ? monthKeyOf(deliveryDate.start) : null;
-  const planMatchesEvent = planMonth && eventMonth ? planMonth === eventMonth : null;
-  // THE date to use for this product (operator rule 2026-11-18):
-  //   approved for an event / queue (eventref with dates) -> the event's start / end;
-  //   not tied to an event                                -> the plan month (tentativestart);
-  //   plan month differs from the event                   -> trust the event, the plan month is outdated.
-  const effectiveDelivery = eventMonth
-    ? { source: "event", month: eventMonth, start: deliveryDate.start, end: deliveryDate.end, eventname: deliveryDate.eventname,
-      planOutdated: planMatchesEvent === false,
-      note: planMatchesEvent === false ? `planned ${planMonth}, but the event is ${eventMonth} — use the event dates` : null }
-    : planMonth
-      ? { source: "planMonth", month: planMonth, start: null, end: null, eventname: null, planOutdated: false,
-        note: "not tied to an event yet — month only" }
-      : { source: null, month: null, start: null, end: null, eventname: null, planOutdated: false, note: "not planned" };
+  // event dates (eventref) / plan month (tentativestart) / which to use — shared rule, ../delivery.js
+  const { tentativestart: tentative, planMonth, deliveryDate, eventMonth, planMatchesEvent, effectiveDelivery } = datesOf(psp, names);
   // overdue = not started and its effective date has passed (an event still to come is not overdue)
   const overdueRef = effectiveDelivery.source === "event" ? effectiveDelivery.end ?? effectiveDelivery.start : tentative;
   return {
@@ -371,5 +322,5 @@ module.exports = Object.freeze({
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PSP.name, C.PARTICIPANT_PLANNING.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.EPISODES.name, C.SOLAR_VOICE_AUDIOS.name, C.DELIVERY_SEQUENCE.name, C.PRODUCT_TO_SEQUENCE.name, C.PRODUCTS.name, C.PACKAGE.name, C.PROFILE.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, monthKeyOf, planningMonthOf, deliveryOf,
+  load, project, monthKeyOf, planningMonthOf, deliveryOf, deliveryDateOf,
 });
