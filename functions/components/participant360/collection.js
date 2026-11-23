@@ -8,21 +8,18 @@
  * Databases:
  *   default  — StarLabs (fir-sample-aae4a)
  *   forms    — named database "firestore-forms" (form submissions written by the Flutter app)
- *   watson   — the Watson finance project, opened as a secondary admin app from the WATSON_SERVICE_ACCOUNT secret,
- *              or keyless with WATSON_PROJECT_ID (the function identity; see watsonDb). Neither set => Watson
- *              reads are skipped.
+ *   watson   — the Watson finance project, opened as a secondary admin app from the
+ *              WATSON_SERVICE_ACCOUNT secret (JSON). Absent secret => Watson reads are skipped.
  *
  * There is deliberately NO "atc" branch. `firestore-atc` / atc_* collections are off-limits for
  * anything automated (operator rule) — adding a branch here is a review-blocking change.
  */
 const admin = require("firebase-admin");
 const { getFirestore } = require("firebase-admin/firestore");
-const { defineSecret, defineString } = require("firebase-functions/params");
+const { defineSecret } = require("firebase-functions/params");
 
 /** Declared here, listed in index.js onRequest({ secrets }); .value() is only readable inside a request. */
 const WATSON_SERVICE_ACCOUNT = defineSecret("WATSON_SERVICE_ACCOUNT");
-/** Watson project id for the keyless connection (.env.<project>), e.g. watson-test-19. Empty = not used. */
-const WATSON_PROJECT_ID = defineString("WATSON_PROJECT_ID", { default: "" });
 
 if (!admin.apps.length) admin.initializeApp();
 
@@ -32,57 +29,28 @@ let _forms = null;
 let _watson = null;
 let _watsonUnavailable = null;
 
-/** GCP project id: 6-30 chars, lowercase letters / digits / hyphens, starts with a letter. */
-const PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
-
-/** How the Watson app was opened: "service account key" | "function identity" | null. */
-let _watsonAuth = null;
-
-/**
- * Watson Firestore, opened as a secondary admin app (read-only use). Two ways, first that is configured wins:
- *   1. WATSON_SERVICE_ACCOUNT secret (key JSON);
- *   2. WATSON_PROJECT_ID param, NO key: the function's own identity (Application Default Credentials — the
- *      runtime service account). Works when that account has roles/datastore.viewer on the Watson project
- *      (operator, 2026-11-23: the permission is already granted). A missing permission shows up on the first read
- *      (PERMISSION_DENIED), which finance reports and then answers from participant metadata.
- */
 function watsonDb() {
   if (_watson) return _watson;
   if (_watsonUnavailable) return null;
   let raw = null;
   try { raw = WATSON_SERVICE_ACCOUNT.value(); } catch { raw = null; }
-  let projectId = "";
-  try { projectId = String(WATSON_PROJECT_ID.value() || "").trim(); } catch { projectId = ""; }
-  if (!raw && !projectId) {
-    _watsonUnavailable = "Watson not configured (no WATSON_SERVICE_ACCOUNT secret, no WATSON_PROJECT_ID)";
-    console.warn("[participant360] " + _watsonUnavailable + " — finance/systemBilling use participant metadata / return empty");
-    return null;
-  }
-  if (!raw && !PROJECT_ID_RE.test(projectId)) {
-    _watsonUnavailable = "WATSON_PROJECT_ID is not a valid project id";
-    console.error("[participant360] " + _watsonUnavailable);
+  if (!raw) {
+    _watsonUnavailable = "WATSON_SERVICE_ACCOUNT secret not set";
+    console.warn("[participant360] " + _watsonUnavailable + " — finance/systemBilling return empty");
     return null;
   }
   try {
     const existing = admin.apps.find((a) => a && a.name === WATSON_APP_NAME);
-    const app = existing || (raw
-      ? admin.initializeApp({ credential: admin.credential.cert(JSON.parse(raw)) }, WATSON_APP_NAME)
-      // no credential -> Application Default Credentials (the function's runtime service account)
-      : admin.initializeApp({ projectId }, WATSON_APP_NAME));
-    _watsonAuth = raw ? "service account key" : "function identity";
+    const app =
+      existing ||
+      admin.initializeApp({ credential: admin.credential.cert(JSON.parse(raw)) }, WATSON_APP_NAME);
     _watson = getFirestore(app);
     return _watson;
   } catch (err) {
-    _watsonUnavailable = (raw ? "WATSON_SERVICE_ACCOUNT invalid: " : "Watson app init failed: ") + err.message;
+    _watsonUnavailable = "WATSON_SERVICE_ACCOUNT invalid: " + err.message;
     console.error("[participant360] " + _watsonUnavailable);
     return null;
   }
-}
-
-/** -> { auth, unavailable } for reporting (summary.watson). */
-function watsonConnection() {
-  watsonDb();
-  return { auth: _watsonAuth, unavailable: _watsonUnavailable };
 }
 
 /** Firestore instance for a registry entry, or null when that database is unavailable. */
@@ -275,4 +243,4 @@ function stripHidden(obj) {
   return out;
 }
 
-module.exports = { C, col, dbFor, docsOf, docById, getAllByRef, stripHidden, HIDDEN_KEYS, admin, WATSON_SERVICE_ACCOUNT, WATSON_PROJECT_ID, watsonConnection };
+module.exports = { C, col, dbFor, docsOf, docById, getAllByRef, stripHidden, HIDDEN_KEYS, admin, WATSON_SERVICE_ACCOUNT };
