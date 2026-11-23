@@ -21,7 +21,8 @@ const BODY = {
 };
 
 let post, mocks;
-function boot({ secrets = { WATSON_FINANCE_URL: URL }, watson = {}, reply } = {}) {
+const KEY = "test-key-123";
+function boot({ secrets = { WATSON_FINANCE_URL: URL, WATSON_FINANCE_KEY: KEY }, watson = {}, reply } = {}) {
   mocks = installFirebaseMocks({ secrets, dbs: { default: makeFirestore({ "participant metadata": { P1: PMD } }), watson: makeFirestore(watson) } });
   jest.spyOn(console, "warn").mockImplementation(() => {});
   jest.spyOn(console, "error").mockImplementation(() => {});
@@ -32,9 +33,9 @@ const load = async () => (await requireFresh("tools/finance").load("P1", { now: 
 
 describe("endpoint answers", () => {
   beforeEach(() => boot());
-  test("POSTs {email, profileid} to WATSON_FINANCE_URL with an 8 s timeout", async () => {
+  test("POSTs {email, profileid} to WATSON_FINANCE_URL with the x-api-key header and an 8 s timeout", async () => {
     await load();
-    expect(post).toHaveBeenCalledWith(URL, { email: "asha@example.com", profileid: "P1" }, { timeout: 8000 });
+    expect(post).toHaveBeenCalledWith(URL, { email: "asha@example.com", profileid: "P1" }, { timeout: 8000, headers: { "x-api-key": KEY } });
   });
   test("Watson figures win; serialised Firestore timestamps are read; summary.watson via http", async () => {
     const d = await load();
@@ -49,7 +50,7 @@ describe("endpoint answers", () => {
 
 describe("no Watson record", () => {
   test("404 -> not_found, metadata answers, and the direct read is NOT tried even with the secret set", async () => {
-    boot({ secrets: { WATSON_FINANCE_URL: URL, WATSON_SERVICE_ACCOUNT: SA }, watson: { Participants: { W1: { email: "asha@example.com", pp_totalpaid: 1 } } }, reply: async () => ({ status: 404, data: "" }) });
+    boot({ secrets: { WATSON_FINANCE_URL: URL, WATSON_FINANCE_KEY: KEY, WATSON_SERVICE_ACCOUNT: SA }, watson: { Participants: { W1: { email: "asha@example.com", pp_totalpaid: 1 } } }, reply: async () => ({ status: 404, data: "" }) });
     const d = await load();
     expect(d.summary).toMatchObject({ watsonparticipantid: null, totalsSource: "participant metadata", watson: { via: "http", status: "not_found" } });
     expect(d.summary.headline).toMatch(/^No Watson finance record for this participant\./);
@@ -65,7 +66,7 @@ describe("endpoint fails -> fallback", () => {
     boot({ reply: async () => ({ status: 500, data: "boom" }) });
     const d = await load();
     expect(d.summary).toMatchObject({ totalsSource: "participant metadata", balance: 77002, installmentsRemaining: { value: 8, source: "estimate" },
-      watson: { via: null, status: "error", error: "HTTP 500" } });
+      watson: { via: "http", status: "error", error: "HTTP 500" } });
     expect(d.summary.headline).toMatch(/^Watson endpoint failed \(HTTP 500\)\. · /);
   });
   test("timeout -> 'timeout after 8 s'", async () => {
@@ -76,11 +77,17 @@ describe("endpoint fails -> fallback", () => {
     boot({ reply: async () => ({ status: 200, data: ["x"] }) });
     expect((await load()).summary.watson).toMatchObject({ status: "error", error: "response is not a JSON object" });
   });
-  test("endpoint fails but the secret is set -> the direct Watson read answers (via firestore)", async () => {
-    boot({ secrets: { WATSON_FINANCE_URL: URL, WATSON_SERVICE_ACCOUNT: SA }, reply: async () => ({ status: 503, data: "" }),
-      watson: { Participants: { W1: { email: "asha@example.com", pp_totalpurchasevalue: 285000, pp_totalpaid: 207998 } } } });
+  test("endpoint fails -> participant metadata, never a direct Watson Firestore read (even with the old secret set)", async () => {
+    boot({ secrets: { WATSON_FINANCE_URL: URL, WATSON_FINANCE_KEY: KEY, WATSON_SERVICE_ACCOUNT: SA }, reply: async () => ({ status: 503, data: "" }),
+      watson: { Participants: { W1: { email: "asha@example.com", pp_totalpurchasevalue: 1, pp_totalpaid: 1 } } } });
     const d = await load();
-    expect(d.summary).toMatchObject({ watsonparticipantid: "W1", totalsSource: "watson", watson: { via: "firestore", status: "ok", endpoint: { status: "error", error: "HTTP 503" } } });
+    expect(d.summary).toMatchObject({ watsonparticipantid: null, totalsSource: "participant metadata", balance: 77002, watson: { via: "http", status: "error", error: "HTTP 503" } });
+  });
+  test("401 / 403 -> 'unauthorized' (wrong key), metadata answers", async () => {
+    boot({ reply: async () => ({ status: 401, data: "unauthorized" }) });
+    const d = await load();
+    expect(d.summary.watson).toMatchObject({ status: "error", error: "unauthorized (HTTP 401) — check WATSON_FINANCE_KEY matches the Watson key" });
+    expect(d.summary.totalsSource).toBe("participant metadata");
   });
 });
 
@@ -92,8 +99,13 @@ describe("not configured", () => {
     expect(d.summary).toMatchObject({ totalsSource: "participant metadata", watson: { status: "not_configured", error: "WATSON_FINANCE_URL not set" } });
     expect(d.summary.headline).toMatch(/^Finance unavailable: Watson endpoint not configured\./);
   });
+  test("URL set but no WATSON_FINANCE_KEY -> not_configured, never called (no unauthenticated call)", async () => {
+    boot({ secrets: { WATSON_FINANCE_URL: URL } });
+    expect((await load()).summary.watson).toMatchObject({ via: null, status: "not_configured", error: "WATSON_FINANCE_KEY not set" });
+    expect(post).not.toHaveBeenCalled();
+  });
   test("a non-https URL is refused (never called)", async () => {
-    boot({ secrets: { WATSON_FINANCE_URL: "http://evil.example/x" } });
+    boot({ secrets: { WATSON_FINANCE_URL: "http://evil.example/x", WATSON_FINANCE_KEY: KEY } });
     expect((await load()).summary.watson).toMatchObject({ status: "not_configured", error: "WATSON_FINANCE_URL is not a valid https URL" });
     expect(post).not.toHaveBeenCalled();
   });

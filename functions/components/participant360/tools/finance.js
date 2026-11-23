@@ -1,8 +1,9 @@
 /**
  * finance — purchases (with GST split and purchase status), payments, EMI plan, balance and next due.
  *
- * Source order (2026-11-23): Watson HTTP endpoint (../watsonApi.js) -> direct Watson Firestore read (if the secret is
- * set) -> participant metadata. See loadWatson().
+ * Source order (operator, 2026-11-23): the Watson HTTP endpoint (../watsonApi.js — Watson serves the data) ->
+ * participant metadata when it is not configured or fails. finance no longer reads the Watson Firestore directly
+ * (loadRaw / findWatsonParticipant stay for systemBilling). See loadWatson().
  * Watson project (joined by EMAIL, never by profileid: profileid != Watson participantid).
  * Field names are the ones the onboarding screen WRITES into Watson
  * (starlabs-angular create-watson-profile.component.ts ~1745-1965):
@@ -290,8 +291,8 @@ function project(raw, opts = {}) {
     summary: {
       headline: head + tail,
       watsonparticipantid: w.id ?? null,
-      // where the Watson data came from: via http | firestore | null; status ok | not_found | not_configured | error
-      watson: raw.watson ?? { via: raw.participant ? "unknown" : null, status: raw.participant ? "ok" : null, error: null, ms: null, endpoint: null },
+      // Watson endpoint result: via http | null; status ok | not_found | not_configured | error
+      watson: raw.watson ?? { via: raw.participant ? "unknown" : null, status: raw.participant ? "ok" : null, error: null, ms: null },
       customerstatus: w.customerstatus ?? null, financialstatus, currency: "INR",
       financialBranch, // regular | locked | payment_completed | not_covered (defaulted / late / discontinued / banned …)
       totalPurchaseValue: totalValue, totalPaid, balance, fullyPaid, totalsSource,
@@ -367,29 +368,19 @@ async function loadRaw(participant) {
 }
 
 /**
- * Where the Watson data comes from (operator decision 2026-11-23):
- *   1. the Watson HTTP endpoint (../watsonApi.js, WATSON_FINANCE_URL);
- *   2. if it is not configured or fails: the direct Watson Firestore read (only when WATSON_SERVICE_ACCOUNT is set);
- *   3. otherwise participant metadata answers (the pp_* / financedata copy Watson pushes).
- * A "not found" from the endpoint is an answer (no Watson record) — it does not fall through to step 2.
- * -> { raw | null, watson: { via, status, error, ms, endpoint }, note }
+ * Watson data for finance (operator, 2026-11-23): the Watson HTTP endpoint only (Watson serves its own data — no
+ * direct read of the Watson Firestore). Not configured / failed -> participant metadata answers. A "not found" from
+ * the endpoint means no Watson record.
+ * -> { raw | null, watson: { via, status, error, ms }, note }
  */
 async function loadWatson(participant) {
   const api = await watsonApi.fetchFinance(participant);
-  const endpoint = { status: api.status, error: api.error ?? null, ms: api.ms ?? null };
-  if (api.status === "ok") return { raw: api.raw, watson: { via: "http", status: "ok", error: null, ms: api.ms, endpoint } };
-  if (api.status === "not_found") return { raw: null, watson: { via: "http", status: "not_found", error: null, ms: api.ms, endpoint }, note: "No Watson finance record for this participant." };
-  if (dbFor(C.W_PARTICIPANTS)) {
-    try {
-      const raw = await loadRaw(participant);
-      return raw ? { raw, watson: { via: "firestore", status: "ok", error: null, ms: null, endpoint } }
-        : { raw: null, watson: { via: "firestore", status: "not_found", error: null, ms: null, endpoint }, note: "No Watson finance record for this participant." };
-    } catch (err) {
-      return { raw: null, watson: { via: "firestore", status: "error", error: String(err?.message || err), ms: null, endpoint }, note: `Watson read failed (${err?.message || err}).` };
-    }
-  }
-  const note = api.status === "not_configured" ? "Finance unavailable: Watson endpoint not configured." : `Watson endpoint failed (${api.error}).`;
-  return { raw: null, watson: { via: null, status: api.status, error: api.error ?? null, ms: api.ms ?? null, endpoint }, note };
+  const watson = { via: api.status === "not_configured" ? null : "http", status: api.status, error: api.error ?? null, ms: api.ms ?? null };
+  if (api.status === "ok") return { raw: api.raw, watson };
+  const note = api.status === "not_found" ? "No Watson finance record for this participant."
+    : api.status === "not_configured" ? "Finance unavailable: Watson endpoint not configured."
+      : `Watson endpoint failed (${api.error}).`;
+  return { raw: null, watson, note };
 }
 
 async function load(profileid, opts = {}, ctx = {}) {
@@ -408,7 +399,7 @@ async function load(profileid, opts = {}, ctx = {}) {
 
 module.exports = Object.freeze({
   name: "finance",
-  description: "Purchases from Watson — fetched from the Watson HTTP endpoint (WATSON_FINANCE_URL), else the direct Watson read, else participant metadata; summary.watson says which (via http | firestore, status ok | not_found | not_configured | error) — (fee + GST = gross, product, purchase status active | upgrade | downgrade | addons | cancelled), payments (receipt with GST split), EMI plan (pp_*), balance, next due, plus participant metadata: financialstatus -> financialBranch (regular | locked | payment_completed | not_covered), totals and balance (value - paid; < 100 = fully paid, the app's rule) used when Watson has no record, the full next-EMI map (financedata incl. paymentstatus missed / extrapaid, lockedemi), consumed / active / available products and the subscription window; team actions (review_emi_pause when issueText asks to stop / pause the EMI, finance_review_status, follow_up_missed_emi) are reported only. NOT for what products are in the package (use purchase).",
+  description: "Purchases from Watson — fetched from the Watson HTTP endpoint (WATSON_FINANCE_URL, x-api-key WATSON_FINANCE_KEY), else participant metadata; summary.watson says what happened (status ok | not_found | not_configured | error) — (fee + GST = gross, product, purchase status active | upgrade | downgrade | addons | cancelled), payments (receipt with GST split), EMI plan (pp_*), balance, next due, plus participant metadata: financialstatus -> financialBranch (regular | locked | payment_completed | not_covered), totals and balance (value - paid; < 100 = fully paid, the app's rule) used when Watson has no record, the full next-EMI map (financedata incl. paymentstatus missed / extrapaid, lockedemi), consumed / active / available products and the subscription window; team actions (review_emi_pause when issueText asks to stop / pause the EMI, finance_review_status, follow_up_missed_emi) are reported only. NOT for what products are in the package (use purchase).",
   input_schema: Object.freeze({ ...PARTICIPANT_INPUT_SCHEMA, properties: { ...PARTICIPANT_INPUT_SCHEMA.properties,
     issueText: { type: "string", description: "The participant's own words. A request to stop / pause the EMI adds team action review_emi_pause (finance team, subject to approval)." } } }),
   sources: [C.PRODUCTS.name, C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name, C.PMD.name],

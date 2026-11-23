@@ -4,7 +4,8 @@
  * participant metadata).
  *
  * CONTRACT (the Watson team builds the endpoint to this — it does not exist yet):
- *   POST <WATSON_FINANCE_URL>            e.g. https://us-central1-watson-test-19.cloudfunctions.net/<name>
+ *   POST <WATSON_FINANCE_URL>            e.g. https://us-central1-watson-test-19.cloudfunctions.net/getParticipantFinance
+ *   header x-api-key: <WATSON_FINANCE_KEY>  (Watson compares it with its own copy of the key; else 401)
  *   body  { "email": "…", "profileid": "…" }   (Watson joins by email first, then profileid)
  *   200   { "participant": { id, pp_totalpurchasevalue, pp_totalpaid, pp_balance, pp_status, pp_frequency,
  *                            pp_installmentamount, pp_installmentspaid, pp_installmentsdue, pp_paymentday,
@@ -15,14 +16,18 @@
  *         Field names = the Watson Firestore field names (tools/finance.js reads them unchanged).
  *         Timestamps may be ISO strings or serialised Firestore Timestamps ({_seconds, _nanoseconds}).
  *   404 or { "participant": null }  -> no Watson record for this participant
+ *   401 / 403                       -> error "unauthorized" (wrong or missing key)
  *   anything else / timeout (8 s)   -> error -> finance falls back to participant metadata
  *
- * Setup: param WATSON_FINANCE_URL per project (.env.<project>). Empty = not configured (finance says so and uses
- * participant metadata). Auth is NOT part of the contract yet — agree it with the Watson team before production.
+ * Setup (StarLabs side): param WATSON_FINANCE_URL per project (.env.<project>) + secret WATSON_FINANCE_KEY (the same
+ * value Watson holds, e.g. as STARLABS_FINANCE_KEY). Either missing = not configured (no call is made; finance says so
+ * and uses participant metadata). The key is only ever sent as a header, never logged or returned.
  */
-const { defineString } = require("firebase-functions/params");
+const { defineString, defineSecret } = require("firebase-functions/params");
 
 const WATSON_FINANCE_URL = defineString("WATSON_FINANCE_URL", { default: "" });
+/** Listed in index.js onRequest({ secrets }); .value() is only readable inside a request. */
+const WATSON_FINANCE_KEY = defineSecret("WATSON_FINANCE_KEY");
 const TIMEOUT_MS = 8000;
 const URL_RE = /^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9._~/-]*)?$/;
 
@@ -40,13 +45,23 @@ function financeUrl() {
   return { url: raw };
 }
 
+let _keyOverride = null;
+/** Tests / the probe pass their own key. null resets to the secret. */
+function setKey(k) { _keyOverride = k ?? null; }
+
+function financeKey() {
+  let k = _keyOverride;
+  if (k == null) { try { k = WATSON_FINANCE_KEY.value(); } catch { k = ""; } }
+  return String(k || "").trim();
+}
+
 let _post = null;
-/** Tests inject a fake: async (url, body, { timeout }) -> { status, data }. null resets to axios. */
+/** Tests inject a fake: async (url, body, { timeout, headers }) -> { status, data }. null resets to axios. */
 function setPost(fn) { _post = fn; }
 
 async function defaultPost(url, body, cfg) {
   const axios = require("axios");
-  const res = await axios.post(url, body, { ...cfg, validateStatus: () => true, headers: { "Content-Type": "application/json" } });
+  const res = await axios.post(url, body, { timeout: cfg.timeout, validateStatus: () => true, headers: { "Content-Type": "application/json", ...cfg.headers } });
   return { status: res.status, data: res.data };
 }
 
@@ -70,11 +85,14 @@ const rows = (x) => (Array.isArray(x) ? x.filter((r) => r && typeof r === "objec
 async function fetchFinance({ email, profileid }) {
   const cfg = financeUrl();
   if (!cfg.url) return { status: "not_configured", error: cfg.unavailable };
+  const key = financeKey();
+  if (!key) return { status: "not_configured", error: "WATSON_FINANCE_KEY not set" };
   const t0 = Date.now();
   try {
-    const res = await (_post || defaultPost)(cfg.url, { email: email ?? null, profileid: profileid ?? null }, { timeout: TIMEOUT_MS });
+    const res = await (_post || defaultPost)(cfg.url, { email: email ?? null, profileid: profileid ?? null }, { timeout: TIMEOUT_MS, headers: { "x-api-key": key } });
     const ms = Date.now() - t0;
     if (res.status === 404) return { status: "not_found", ms };
+    if (res.status === 401 || res.status === 403) return { status: "error", error: `unauthorized (HTTP ${res.status}) — check WATSON_FINANCE_KEY matches the Watson key`, ms };
     if (res.status !== 200) return { status: "error", error: `HTTP ${res.status}`, ms };
     const d = res.data;
     if (!d || typeof d !== "object" || Array.isArray(d)) return { status: "error", error: "response is not a JSON object", ms };
@@ -87,4 +105,4 @@ async function fetchFinance({ email, profileid }) {
   }
 }
 
-module.exports = { WATSON_FINANCE_URL, TIMEOUT_MS, financeUrl, setUrl, setPost, fetchFinance, revive };
+module.exports = { WATSON_FINANCE_URL, WATSON_FINANCE_KEY, TIMEOUT_MS, financeUrl, setUrl, setKey, setPost, fetchFinance, revive };

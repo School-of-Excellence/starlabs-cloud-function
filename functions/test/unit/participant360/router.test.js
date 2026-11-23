@@ -57,7 +57,7 @@ describe("participant360 HTTP handler", () => {
 
   test("is registered with cors, the Watson secret and a 60s timeout", () => {
     const { idx } = setup();
-    expect(idx.participant360.__opts).toMatchObject({ cors: true, timeoutSeconds: 60, secrets: [expect.objectContaining({ name: "WATSON_SERVICE_ACCOUNT" })] });
+    expect(idx.participant360.__opts).toMatchObject({ cors: true, timeoutSeconds: 60, secrets: [expect.objectContaining({ name: "WATSON_SERVICE_ACCOUNT" }), expect.objectContaining({ name: "WATSON_FINANCE_KEY" })] });
   });
   test("405 for non GET/POST; catalogue without auth on bare path", async () => {
     const { idx } = setup();

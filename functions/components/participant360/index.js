@@ -13,6 +13,7 @@
  */
 const { onRequest } = require("firebase-functions/v2/https");
 const { C, col, getAllByRef, admin, WATSON_SERVICE_ACCOUNT } = require("./collection");
+const { WATSON_FINANCE_KEY } = require("./watsonApi");
 const { VERSION, refPath } = require("./envelope");
 const { resolveParticipant, resolveTool } = require("./resolve");
 
@@ -156,7 +157,7 @@ async function requireRole(req) {
 
 const STATUS = { bad_request: 400, unauthenticated: 401, forbidden: 403, unknown_tool: 404, participant_not_found: 404, internal: 500 };
 
-const participant360 = onRequest({ cors: true, secrets: [WATSON_SERVICE_ACCOUNT], memory: "512MiB", timeoutSeconds: 60 }, async (req, res) => {
+const participant360 = onRequest({ cors: true, secrets: [WATSON_SERVICE_ACCOUNT, WATSON_FINANCE_KEY], memory: "512MiB", timeoutSeconds: 60 }, async (req, res) => {
   if (req.method !== "GET" && req.method !== "POST") return res.status(405).json(failure("method_not_allowed"));
   const [tool, key] = req.path.split("/").filter(Boolean).map(decodeURIComponent);
   if (!tool) return res.status(200).json(catalogue());

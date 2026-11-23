@@ -120,12 +120,27 @@ describe("tool.load() against the golden seed", () => {
     expect((await tool("purchase").load("NOBODY", opts)).data.summary.headline).toMatch(/No journey purchase/);
   });
 
+  // finance reads Watson over HTTP only (2026-11-23); the golden Watson seed is served by a stub endpoint
+  const serveWatson = () => {
+    const w = goldenSeed().watson;
+    const rows = (c, pid) => Object.entries(w[c] || {}).filter(([, d]) => d.participantid === pid).map(([id, d]) => ({ id, ...d }));
+    const api = requireFresh("watsonApi");
+    api.setUrl("https://watson.example/getParticipantFinance"); api.setKey("k");
+    api.setPost(async (url, body) => {
+      const hit = Object.entries(w.Participants).find(([, d]) => d.email === body.email) || Object.entries(w.Participants).find(([, d]) => d.profileid === body.profileid);
+      if (!hit) return { status: 404, data: { participant: null } };
+      const [id, d] = hit;
+      return { status: 200, data: { participant: { id, ...d }, purchases: rows("ParticipantPurchases", id), payments: rows("ParticipantPayments", id), schedule: rows("Payment Schedule", id) } };
+    });
+  };
   test("finance: Watson participant found by email, sub-collections by Watson id", async () => {
+    serveWatson();
     const d = okData(await tool("finance").load(PID, opts, { participant }));
     expect(d.summary).toMatchObject({ watsonparticipantid: "WPT1", totalPaid: 75000, balance: 75000, emiStatus: "ongoing", nextDueDate: "2026-10-05T00:00:00.000Z" });
     expect(d.items[0]).toMatchObject({ id: "WP1", counts: { payments: 1, scheduleUpcoming: 1 } });
   });
   test("finance: falls back to profileid when email is unknown; empty when neither matches", async () => {
+    serveWatson();
     expect((await tool("finance").load(PID, opts, { participant: { profileid: PID, email: "other@x.com" } })).data.summary.watsonparticipantid).toBe("WPT1");
     expect((await tool("finance").load("ZZ", opts, { participant: { profileid: "ZZ", email: "no@x.com" } })).data.summary.headline).toMatch(/No Watson finance record/);
   });
