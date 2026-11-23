@@ -1015,7 +1015,7 @@ describe("finance: real Watson field names (as create-watson-profile writes them
     expect(d.summary).toMatchObject({ totalPurchaseValue: 560500, totalPaid: 452600, balance: 107900, totalFee: 475000, totalGst: 85500, paidFee: 100254, paidGst: 18046, installmentAmount: 18300,
       financialstatus: "regular", currentPurchase: { id: "P_up", product: "CPM Continuity", purchasestatus: "upgrade", fee: 475000, gst: 85500, gross: 560500, installmentstartmonth: "2026-06" } });
     expect(d.summary.headline).toMatch(/^Purchase value ₹5,60,500 \(₹4,75,000 \+ ₹85,500 GST\), paid ₹4,52,600 \(₹1,00,254 \+ ₹18,046 GST\), balance ₹1,07,900 · EMI ongoing/);
-    expect(d.summary.headline).toMatch(/latest purchase CPM Continuity \(upgrade\) · finance status regular$/);
+    expect(d.summary.headline).toMatch(/latest purchase CPM Continuity \(upgrade\) · finance status regular · branch regular$/);
   });
   test("several purchases: unlinked payments are NOT copied into each; cancelled / upgrade / addons counted; StarLabs finance block", () => {
     const d = expectLocked(T("finance").project({ participant: W, purchases: [UP, OLD, ADD], payments: [R0, R1], schedule: [], pmd: PMD }, { now: NOW }));
@@ -1025,7 +1025,7 @@ describe("finance: real Watson field names (as create-watson-profile writes them
     expect(d.summary.purchaseStatuses).toEqual({ upgrade: 1, cancelled: 1, addons: 1 });
     expect(d.summary).toMatchObject({ totalFee: 483475, totalGst: 87025, currentPurchase: { id: "P_add", purchasestatus: "addons" } }); // cancelled purchase left out of the totals
     expect(d.counts).toMatchObject({ total: 3, purchasesCancelled: 1, upgrades: 1, addonPurchases: 1, payments: 2, paymentsSuccess: 2, unallocatedPayments: 2 });
-    expect(d.summary.starlabs).toEqual({
+    expect(d.summary.starlabs).toMatchObject({ // block grew (balance, products, subscription, full financedata) — see finance-metadata.test.js
       source: "participant metadata", financialstatus: "regular", paymentplan: "emi", lastpaymentdate: "2026-10-05T00:00:00.000Z", totalpaid: 452600, totalpurchasevalue: 560500,
       currentemi: 18300, minimumpayment: null,
       nextEmi: { date: "2026-11-05T00:00:00.000Z", status: "schedule", computedamount: 18300, scheduleamount: 18300, receipt: null, newpaymentamount: null, additionalamount: null },

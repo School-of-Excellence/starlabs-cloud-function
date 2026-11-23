@@ -20,7 +20,7 @@
  * paymentplan, lastpaymentdate, pp_totalpaid, pp_totalpurchasevalue, currentemi, financedata (next EMI) —
  * a copy Watson pushes through dashboardPaymentplanWatsonRequest.
  */
-const { C, docsOf, docById, dbFor } = require("../collection");
+const { C, docsOf, docById, dbFor, getAllByRef } = require("../collection");
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
   toIso, toDay, daysUntil, refId, normalizeStatus, newestFirst, sinceFilter, tally,
@@ -117,20 +117,80 @@ function projectPurchase(pu, pays, sch) {
   };
 }
 
-/** StarLabs participant metadata copy of the finance state (written by dashboardPaymentplanWatsonRequest). */
-function starlabsFinance(pmd) {
+/** Balance under this is treated as fully paid — the app's own rule (journeycoach-dashboard AR health: balance < 100). */
+const FULLY_PAID_BELOW = 100;
+
+/**
+ * financialstatus (participant metadata, pushed by Watson) -> the support process branch (#11942):
+ *   regular -> regular · locked -> locked · "fully paid" (or balance < 100) -> payment_completed ·
+ *   defaulted / late / discontinued / banned / anything else -> not_covered (no branch in the process yet).
+ */
+function financialBranchOf(status, fullyPaid) {
+  const s = String(status ?? "").trim().toLowerCase();
+  if (s === "fully paid" || s === "fully_paid" || s === "payment completed" || fullyPaid === true) return "payment_completed";
+  if (s === "regular") return "regular";
+  if (s === "locked") return "locked";
+  return s ? "not_covered" : null;
+}
+
+/**
+ * StarLabs participant metadata — the finance state Watson pushes (dashboardPaymentplanWatsonRequest: financialstatus,
+ * paymentplan, lastpaymentdate, pp_totalpaid, pp_totalpurchasevalue, currentemi, financedata) plus what
+ * participantmetadata.js projects from participantsproduct (consumed / unconsumed / active products, gifts / addons /
+ * bonus, subscription window). names: Map("products/<id>" -> doc) for product names.
+ */
+function starlabsFinance(pmd, names = new Map()) {
   if (!pmd) return null;
   const fd = pmd.financedata && typeof pmd.financedata === "object" ? pmd.financedata : null;
+  const value = numOrNull(pmd.pp_totalpurchasevalue), paid = numOrNull(pmd.pp_totalpaid);
+  // the app computes the balance the same way (journeycoach-dashboard: pp_totalpurchasevalue - pp_totalpaid)
+  const balance = value != null && paid != null ? Math.max(0, value - paid) : null;
+  const fullyPaid = balance != null && value > 0 ? balance < FULLY_PAID_BELOW : null;
+  const ids = (k) => (Array.isArray(pmd[k]) ? pmd[k].map((x) => refId(x) ?? String(x)).filter(Boolean) : []);
+  const named = (k) => ids(k).map((id) => {
+    const d = names.get(`products/${id}`);
+    return { productid: id, productname: d ? first(d.product, d.name, d.title) : null };
+  });
   return {
     source: "participant metadata",
     financialstatus: pmd.financialstatus ?? null, paymentplan: pmd.paymentplan ?? null,
-    lastpaymentdate: toIso(pmd.lastpaymentdate), totalpaid: numOrNull(pmd.pp_totalpaid), totalpurchasevalue: numOrNull(pmd.pp_totalpurchasevalue),
+    lastpaymentdate: toIso(pmd.lastpaymentdate), totalpaid: paid, totalpurchasevalue: value, balance, fullyPaid,
     currentemi: numOrNull(pmd.currentemi), minimumpayment: numOrNull(pmd.minimumpayment),
     nextEmi: fd ? {
-      date: toIso(fd.date), status: fd.status ?? null, computedamount: numOrNull(fd.computedamount), scheduleamount: numOrNull(fd.scheduleamount),
+      date: toIso(fd.date),
+      status: fd.status ?? null,                         // schedule | newpayment
+      paymentstatus: fd.paymentstatus ?? null,           // missed | extrapaid | …
+      computedamount: numOrNull(fd.computedamount), scheduleamount: numOrNull(fd.scheduleamount),
       receipt: numOrNull(fd.receipt), newpaymentamount: numOrNull(fd.newpaymentamount), additionalamount: numOrNull(fd.additionalamount),
+      revivedreceipts: numOrNull(fd.revivedreceipts), lockedemi: numOrNull(fd.lockedemi),
+      paymentday: fd.paymentday ?? null, customerstatus: fd.customerstatus ?? null,
+      paymentmap: fd.paymentmap && typeof fd.paymentmap === "object" ? Object.fromEntries(Object.entries(fd.paymentmap).map(([k, v]) => [k, numOrNull(v)])) : null,
     } : null,
+    // product usage (participantmetadata.js from participantsproduct.status)
+    products: {
+      consumed: named("consumedproducts"),        // status completed
+      active: named("activeproduct"),             // initiated / ongoing
+      available: named("unconsumedproducts"),     // not started yet
+      gifts: ids("gifts"), addons: ids("addons"), bonus: ids("bonus"),
+    },
+    subscriptionstart: toIso(pmd.subscriptionstart), subscriptionend: toIso(pmd.subscriptionend),
+    lastsubscriptionstart: toIso(pmd.lastsubscriptionstart), lastsubscriptionend: toIso(pmd.lastsubscriptionend),
+    activejourney: refId(pmd.activejourney ?? null), journeystatus: pmd.journeystatus ?? null,
   };
+}
+
+const EMI_PAUSE = /\b(stop|pause|hold|halt|defer|postpone|suspend|freeze|skip)\b[^.]{0,40}\b(emi|instal+ments?|payments?)\b|\b(emi|instal+ments?)\b[^.]{0,40}\b(stop|pause|hold|halt|defer|postpone|suspend|freeze|skip)/i;
+
+/** Team actions — REPORTED only (the finance team acts in Watson). */
+function teamActionsOf({ issueText, branch, status, nextEmi, balance }) {
+  const acts = [];
+  if (issueText && EMI_PAUSE.test(issueText)) {
+    acts.push({ action: "review_emi_pause", who: "finance team", subjectToApproval: true,
+      detail: `Participant asks to stop / pause the EMI. Route to the finance team for review — a pause is subject to approval.${balance != null ? ` Balance ₹${Number(balance).toLocaleString("en-IN")}.` : ""}${nextEmi?.date ? ` Next EMI ${nextEmi.date.slice(0, 10)}.` : ""}` });
+  }
+  if (branch === "not_covered") acts.push({ action: "finance_review_status", who: "finance team", detail: `Financial status "${status}" has no branch in the support process — confirm the reply with the finance team.` });
+  if (nextEmi?.paymentstatus === "missed") acts.push({ action: "follow_up_missed_emi", who: "finance team", detail: `The scheduled EMI${nextEmi.date ? ` of ${nextEmi.date.slice(0, 10)}` : ""} is marked missed.` });
+  return acts;
 }
 
 /** Pure ledger used by finance AND systemBilling: every payment / schedule row exactly once. */
@@ -147,7 +207,7 @@ function ledgerOf(raw, now) {
 function project(raw, opts = {}) {
   const { limit, since, now } = parseOptions(opts);
   const w = raw.participant || {};
-  const sl = starlabsFinance(raw.pmd);
+  const sl = starlabsFinance(raw.pmd, raw.names || new Map());
   const led = ledgerOf(raw, now);
   let purchases = newestFirst(led.purchases, "purchasedate");
   const total = purchases.length;
@@ -157,14 +217,25 @@ function project(raw, opts = {}) {
 
   const upcoming = led.schedule.filter((s) => s.status === "upcoming").sort((a, b) => (a.date || "").localeCompare(b.date || ""));
   const paidRows = led.payments.filter(isPaid);
-  const totalValue = num(w.pp_totalpurchasevalue, live.reduce((a, p) => a + p.purchaseValue, 0));
-  const totalPaid = num(w.pp_totalpaid, paidRows.reduce((a, p) => a + p.amount, 0));
-  const balance = num(w.pp_balance, Math.max(0, totalValue - totalPaid));
+  // totals: Watson first; without a Watson record, participant metadata (it carries the same pp_* Watson pushes) —
+  // never 0 just because Watson could not be read
+  const hasWatson = !!raw.participant;
+  const totalsSource = hasWatson ? "watson" : sl && (sl.totalpurchasevalue != null || sl.totalpaid != null) ? "participant metadata" : null;
+  const totalValue = hasWatson ? num(w.pp_totalpurchasevalue, live.reduce((a, p) => a + p.purchaseValue, 0)) : num(sl?.totalpurchasevalue);
+  const totalPaid = hasWatson ? num(w.pp_totalpaid, paidRows.reduce((a, p) => a + p.amount, 0)) : num(sl?.totalpaid);
+  const balance = hasWatson ? num(w.pp_balance, Math.max(0, totalValue - totalPaid)) : Math.max(0, totalValue - totalPaid);
+  const fullyPaid = totalValue > 0 ? balance < FULLY_PAID_BELOW : null;
   const sumOrNull = (rows, k) => (rows.length && rows.every((r) => r[k] != null) ? rows.reduce((a, r) => a + r[k], 0) : null);
   const totalFee = sumOrNull(live, "fee"), totalGst = sumOrNull(live, "gst");
   const paidFee = sumOrNull(paidRows, "fee"), paidGst = sumOrNull(paidRows, "gst");
   const next = upcoming[0] || null;
   const financialstatus = sl?.financialstatus ?? null;
+  const financialBranch = financialBranchOf(financialstatus, fullyPaid);
+  // next EMI: Watson schedule when there is one, else participant metadata financedata
+  const nextEmi = next ? { date: next.date, amount: next.amount, source: "watson schedule" }
+    : sl?.nextEmi?.date ? { date: sl.nextEmi.date, amount: sl.nextEmi.computedamount ?? sl.nextEmi.scheduleamount ?? null, paymentstatus: sl.nextEmi.paymentstatus, source: "participant metadata" } : null;
+  const teamActions = teamActionsOf({ issueText: opts.issueText, branch: financialBranch, status: financialstatus, nextEmi: { ...(sl?.nextEmi || {}), date: nextEmi?.date ?? null }, balance });
+  const prodList = (xs) => (xs || []).map((p) => p.productname || p.productid).join(", ");
 
   const head = raw.participant
     ? `Purchase value ${inr(totalValue)}${totalFee != null && totalGst != null ? ` (${inr(totalFee)} + ${inr(totalGst)} GST)` : ""}, paid ${inr(totalPaid)}${paidFee != null && paidGst != null ? ` (${inr(paidFee)} + ${inr(paidGst)} GST)` : ""}, balance ${inr(balance)}` +
@@ -172,14 +243,25 @@ function project(raw, opts = {}) {
       (next ? ` · next due ${toDay(next.date)} ${inr(next.amount)}` : "") +
       (current ? ` · latest purchase ${current.product || current.id} (${current.purchasestatus || current.status})` : "") +
       (financialstatus ? ` · finance status ${financialstatus}` : "")
-    : `${raw.watsonNote || "No Watson finance record for this participant."}${financialstatus ? ` · finance status ${financialstatus} (participant metadata)` : ""}`;
+    : `${raw.watsonNote || "No Watson finance record for this participant."}${financialstatus ? ` · finance status ${financialstatus} (participant metadata)` : ""}` +
+      (totalsSource ? ` · from participant metadata: value ${inr(totalValue)}, paid ${inr(totalPaid)}, balance ${inr(balance)}${fullyPaid ? " (fully paid)" : ""}` : "") +
+      (nextEmi ? ` · next EMI ${toDay(nextEmi.date)}${nextEmi.amount != null ? ` ${inr(nextEmi.amount)}` : ""}${nextEmi.paymentstatus ? ` (${nextEmi.paymentstatus})` : ""}` : "");
+  const tail = (financialBranch ? ` · branch ${financialBranch}` : "") +
+    (sl?.subscriptionend ? ` · subscription until ${toDay(sl.subscriptionend)}` : "") +
+    (sl?.products.consumed.length || sl?.products.available.length ? ` · consumed: ${prodList(sl.products.consumed) || "none"}; available: ${prodList(sl.products.available) || "none"}` : "") +
+    (teamActions.length ? ` · team actions: ${teamActions.map((a) => a.action).join(", ")}` : "");
 
   return envelope({
     now,
     summary: {
-      headline: head,
+      headline: head + tail,
       watsonparticipantid: w.id ?? null, customerstatus: w.customerstatus ?? null, financialstatus, currency: "INR",
-      totalPurchaseValue: totalValue, totalPaid, balance,
+      financialBranch, // regular | locked | payment_completed | not_covered (defaulted / late / discontinued / banned …)
+      totalPurchaseValue: totalValue, totalPaid, balance, fullyPaid, totalsSource,
+      nextEmi,
+      products: sl?.products ?? null, // consumed / active / available (+ gifts / addons / bonus) from participant metadata
+      subscriptionstart: sl?.subscriptionstart ?? null, subscriptionend: sl?.subscriptionend ?? null,
+      teamActions,
       totalFee, totalGst, paidFee, paidGst,
       currentPurchase: current ? {
         id: current.id, product: current.product, purchasestatus: current.purchasestatus, purchasetype: current.purchasetype, purchasedate: current.purchasedate,
@@ -243,21 +325,25 @@ async function loadRaw(participant) {
 async function load(profileid, opts = {}, ctx = {}) {
   const { now } = parseOptions(opts);
   const pmd = await docById(C.PMD, profileid).catch(() => null);
-  const sl = starlabsFinance(pmd);
+  // product names for the consumed / active / available lists on participant metadata
+  const pids = pmd ? [...new Set(["consumedproducts", "unconsumedproducts", "activeproduct"].flatMap((k) => (Array.isArray(pmd[k]) ? pmd[k] : []).map((x) => refId(x) ?? String(x))))].filter(Boolean) : [];
+  const names = pids.length ? await getAllByRef(pids.slice(0, 200).map((id) => `products/${id}`)).catch(() => new Map()) : new Map();
+  const sl = starlabsFinance(pmd, names);
   const watsonOn = !!dbFor(C.W_PARTICIPANTS);
   const raw = watsonOn ? await loadRaw(ctx.participant || { profileid, email: null }) : null;
-  if (raw) return project({ ...raw, pmd }, opts);
+  if (raw) return project({ ...raw, pmd, names }, opts);
   const note = watsonOn ? "No Watson finance record for this participant." : "Finance unavailable: Watson service account not configured.";
   // StarLabs copy still answers "what is their finance status" when Watson cannot be read
-  if (sl) return project({ participant: null, purchases: [], payments: [], schedule: [], pmd, watsonNote: note }, opts);
+  if (sl) return project({ participant: null, purchases: [], payments: [], schedule: [], pmd, names, watsonNote: note }, opts);
   return emptyEnvelope(note, now);
 }
 
 module.exports = Object.freeze({
   name: "finance",
-  description: "Purchases from Watson (fee + GST = gross, product, purchase status active | upgrade | downgrade | addons | cancelled), payments (receipt with GST split), EMI plan (pp_*), balance, next due, plus the StarLabs finance status (participant metadata.financialstatus, next EMI) — the StarLabs part is returned even when Watson is not configured. NOT for what products are in the package (use purchase).",
-  input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name, C.PMD.name],
+  description: "Purchases from Watson (fee + GST = gross, product, purchase status active | upgrade | downgrade | addons | cancelled), payments (receipt with GST split), EMI plan (pp_*), balance, next due, plus participant metadata: financialstatus -> financialBranch (regular | locked | payment_completed | not_covered), totals and balance (value - paid; < 100 = fully paid, the app's rule) used when Watson has no record, the full next-EMI map (financedata incl. paymentstatus missed / extrapaid, lockedemi), consumed / active / available products and the subscription window; team actions (review_emi_pause when issueText asks to stop / pause the EMI, finance_review_status, follow_up_missed_emi) are reported only. NOT for what products are in the package (use purchase).",
+  input_schema: Object.freeze({ ...PARTICIPANT_INPUT_SCHEMA, properties: { ...PARTICIPANT_INPUT_SCHEMA.properties,
+    issueText: { type: "string", description: "The participant's own words. A request to stop / pause the EMI adds team action review_emi_pause (finance team, subject to approval)." } } }),
+  sources: [C.PRODUCTS.name, C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name, C.PMD.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
-  load, loadRaw, project, findWatsonParticipant, ledgerOf, starlabsFinance, allocate,
+  load, loadRaw, project, findWatsonParticipant, ledgerOf, starlabsFinance, allocate, financialBranchOf, teamActionsOf, FULLY_PAID_BELOW,
 });
