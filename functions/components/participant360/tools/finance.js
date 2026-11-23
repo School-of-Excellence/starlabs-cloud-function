@@ -1,6 +1,8 @@
 /**
  * finance — purchases (with GST split and purchase status), payments, EMI plan, balance and next due.
  *
+ * Source order (2026-11-23): Watson HTTP endpoint (../watsonApi.js) -> direct Watson Firestore read (if the secret is
+ * set) -> participant metadata. See loadWatson().
  * Watson project (joined by EMAIL, never by profileid: profileid != Watson participantid).
  * Field names are the ones the onboarding screen WRITES into Watson
  * (starlabs-angular create-watson-profile.component.ts ~1745-1965):
@@ -25,6 +27,7 @@ const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
   toIso, toDay, daysUntil, refId, normalizeStatus, newestFirst, sinceFilter, tally,
 } = require("../envelope");
+const watsonApi = require("../watsonApi");
 
 const num = (...vals) => { for (const v of vals) { const n = Number(v); if (v != null && v !== "" && Number.isFinite(n)) return n; } return 0; };
 const numOrNull = (...vals) => { for (const v of vals) { const n = Number(v); if (v != null && v !== "" && Number.isFinite(n)) return n; } return null; };
@@ -286,7 +289,10 @@ function project(raw, opts = {}) {
     now,
     summary: {
       headline: head + tail,
-      watsonparticipantid: w.id ?? null, customerstatus: w.customerstatus ?? null, financialstatus, currency: "INR",
+      watsonparticipantid: w.id ?? null,
+      // where the Watson data came from: via http | firestore | null; status ok | not_found | not_configured | error
+      watson: raw.watson ?? { via: raw.participant ? "unknown" : null, status: raw.participant ? "ok" : null, error: null, ms: null, endpoint: null },
+      customerstatus: w.customerstatus ?? null, financialstatus, currency: "INR",
       financialBranch, // regular | locked | payment_completed | not_covered (defaulted / late / discontinued / banned …)
       totalPurchaseValue: totalValue, totalPaid, balance, fullyPaid, totalsSource,
       nextEmi,
@@ -360,6 +366,32 @@ async function loadRaw(participant) {
   return { participant: w, purchases, payments, schedule };
 }
 
+/**
+ * Where the Watson data comes from (operator decision 2026-11-23):
+ *   1. the Watson HTTP endpoint (../watsonApi.js, WATSON_FINANCE_URL);
+ *   2. if it is not configured or fails: the direct Watson Firestore read (only when WATSON_SERVICE_ACCOUNT is set);
+ *   3. otherwise participant metadata answers (the pp_* / financedata copy Watson pushes).
+ * A "not found" from the endpoint is an answer (no Watson record) — it does not fall through to step 2.
+ * -> { raw | null, watson: { via, status, error, ms, endpoint }, note }
+ */
+async function loadWatson(participant) {
+  const api = await watsonApi.fetchFinance(participant);
+  const endpoint = { status: api.status, error: api.error ?? null, ms: api.ms ?? null };
+  if (api.status === "ok") return { raw: api.raw, watson: { via: "http", status: "ok", error: null, ms: api.ms, endpoint } };
+  if (api.status === "not_found") return { raw: null, watson: { via: "http", status: "not_found", error: null, ms: api.ms, endpoint }, note: "No Watson finance record for this participant." };
+  if (dbFor(C.W_PARTICIPANTS)) {
+    try {
+      const raw = await loadRaw(participant);
+      return raw ? { raw, watson: { via: "firestore", status: "ok", error: null, ms: null, endpoint } }
+        : { raw: null, watson: { via: "firestore", status: "not_found", error: null, ms: null, endpoint }, note: "No Watson finance record for this participant." };
+    } catch (err) {
+      return { raw: null, watson: { via: "firestore", status: "error", error: String(err?.message || err), ms: null, endpoint }, note: `Watson read failed (${err?.message || err}).` };
+    }
+  }
+  const note = api.status === "not_configured" ? "Finance unavailable: Watson endpoint not configured." : `Watson endpoint failed (${api.error}).`;
+  return { raw: null, watson: { via: null, status: api.status, error: api.error ?? null, ms: api.ms ?? null, endpoint }, note };
+}
+
 async function load(profileid, opts = {}, ctx = {}) {
   const { now } = parseOptions(opts);
   const pmd = await docById(C.PMD, profileid).catch(() => null);
@@ -367,22 +399,20 @@ async function load(profileid, opts = {}, ctx = {}) {
   const pids = pmd ? [...new Set(["consumedproducts", "unconsumedproducts", "activeproduct"].flatMap((k) => (Array.isArray(pmd[k]) ? pmd[k] : []).map((x) => refId(x) ?? String(x))))].filter(Boolean) : [];
   const names = pids.length ? await getAllByRef(pids.slice(0, 200).map((id) => `products/${id}`)).catch(() => new Map()) : new Map();
   const sl = starlabsFinance(pmd, names);
-  const watsonOn = !!dbFor(C.W_PARTICIPANTS);
-  const raw = watsonOn ? await loadRaw(ctx.participant || { profileid, email: null }) : null;
-  if (raw) return project({ ...raw, pmd, names }, opts);
-  const note = watsonOn ? "No Watson finance record for this participant." : "Finance unavailable: Watson service account not configured.";
-  // StarLabs copy still answers "what is their finance status" when Watson cannot be read
-  if (sl) return project({ participant: null, purchases: [], payments: [], schedule: [], pmd, names, watsonNote: note }, opts);
-  return emptyEnvelope(note, now);
+  const w = await loadWatson(ctx.participant || { profileid, email: null });
+  if (w.raw) return project({ ...w.raw, pmd, names, watson: w.watson }, opts);
+  // participant metadata still answers when Watson cannot be read
+  if (sl) return project({ participant: null, purchases: [], payments: [], schedule: [], pmd, names, watsonNote: w.note, watson: w.watson }, opts);
+  return emptyEnvelope(w.note, now, { watson: w.watson });
 }
 
 module.exports = Object.freeze({
   name: "finance",
-  description: "Purchases from Watson (fee + GST = gross, product, purchase status active | upgrade | downgrade | addons | cancelled), payments (receipt with GST split), EMI plan (pp_*), balance, next due, plus participant metadata: financialstatus -> financialBranch (regular | locked | payment_completed | not_covered), totals and balance (value - paid; < 100 = fully paid, the app's rule) used when Watson has no record, the full next-EMI map (financedata incl. paymentstatus missed / extrapaid, lockedemi), consumed / active / available products and the subscription window; team actions (review_emi_pause when issueText asks to stop / pause the EMI, finance_review_status, follow_up_missed_emi) are reported only. NOT for what products are in the package (use purchase).",
+  description: "Purchases from Watson — fetched from the Watson HTTP endpoint (WATSON_FINANCE_URL), else the direct Watson read, else participant metadata; summary.watson says which (via http | firestore, status ok | not_found | not_configured | error) — (fee + GST = gross, product, purchase status active | upgrade | downgrade | addons | cancelled), payments (receipt with GST split), EMI plan (pp_*), balance, next due, plus participant metadata: financialstatus -> financialBranch (regular | locked | payment_completed | not_covered), totals and balance (value - paid; < 100 = fully paid, the app's rule) used when Watson has no record, the full next-EMI map (financedata incl. paymentstatus missed / extrapaid, lockedemi), consumed / active / available products and the subscription window; team actions (review_emi_pause when issueText asks to stop / pause the EMI, finance_review_status, follow_up_missed_emi) are reported only. NOT for what products are in the package (use purchase).",
   input_schema: Object.freeze({ ...PARTICIPANT_INPUT_SCHEMA, properties: { ...PARTICIPANT_INPUT_SCHEMA.properties,
     issueText: { type: "string", description: "The participant's own words. A request to stop / pause the EMI adds team action review_emi_pause (finance team, subject to approval)." } } }),
   sources: [C.PRODUCTS.name, C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name, C.PMD.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
-  load, loadRaw, project, findWatsonParticipant, ledgerOf, starlabsFinance, allocate, financialBranchOf, teamActionsOf, FULLY_PAID_BELOW,
+  load, loadRaw, loadWatson, project, findWatsonParticipant, ledgerOf, starlabsFinance, allocate, financialBranchOf, teamActionsOf, FULLY_PAID_BELOW,
   lastPaymentFromMap, remainingEstimateOf,
 });

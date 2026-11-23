@@ -227,7 +227,7 @@ describe("probe-lib: runOne / runMany against the real registry with fake Firest
       expect(typeof r.response.data.summary.headline).toBe("string");
       expect(r.response.data.counts.returned).toBe(r.response.data.items.length);
     }
-    expect(results.find((r) => r.tool === "finance").response.data.summary.headline).toMatch(/Watson service account not configured/);
+    expect(results.find((r) => r.tool === "finance").response.data.summary.headline).toMatch(/Watson endpoint not configured/);
     expect(lib.exitCodeFor(results)).toBe(0);
     expect(results.find((r) => r.tool === "crashes").response.data.summary).toMatchObject({ exportConfigured: false });
     expect(lib.summaryTable(results)).toMatch(/21\/21 tools ok$/);

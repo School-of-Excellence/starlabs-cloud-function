@@ -131,7 +131,7 @@ describe("tool.load() against the golden seed", () => {
   });
   test("finance + systemBilling: Watson secret absent -> empty envelope, no throw", async () => {
     boot({ secrets: {} });
-    expect((await tool("finance").load(PID, opts, { participant })).data.summary.headline).toMatch(/Watson service account not configured/);
+    expect((await tool("finance").load(PID, opts, { participant })).data.summary.headline).toMatch(/Watson endpoint not configured/);
     const b = await tool("systemBilling").load(PID, opts, { participant });
     expect(b.data.summary).toMatchObject({ headline: expect.stringMatching(/not configured/), variant: "a:participant-ledger" });
   });
@@ -139,7 +139,7 @@ describe("tool.load() against the golden seed", () => {
     boot({ secrets: {} });
     dbs.default._store.set("participant metadata", new Map([[PID, { profileid: PID, financialstatus: "defaulted", paymentplan: "emi", currentemi: "18300", financedata: { date: ts("2026-10-05T00:00:00Z"), status: "schedule", computedamount: 18300 } }]]));
     const d = (await tool("finance").load(PID, opts, { participant })).data;
-    expect(d.summary.headline).toBe("Finance unavailable: Watson service account not configured. · finance status defaulted (participant metadata) · next EMI 2026-10-05 ₹18,300 · branch not_covered · team actions: finance_review_status");
+    expect(d.summary.headline).toBe("Finance unavailable: Watson endpoint not configured. · finance status defaulted (participant metadata) · next EMI 2026-10-05 ₹18,300 · branch not_covered · team actions: finance_review_status");
     expect(d.summary).toMatchObject({ financialstatus: "defaulted", watsonparticipantid: null, starlabs: { financialstatus: "defaulted", currentemi: 18300, nextEmi: { computedamount: 18300, status: "schedule" } } });
     expect(d.items).toEqual([]);
   });
