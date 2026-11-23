@@ -97,3 +97,11 @@ describe("load reads product names for the metadata lists", () => {
     expect(d.summary.teamActions.map((a) => a.action)).toContain("review_emi_pause");
   });
 });
+
+describe("re-check #11942: no Watson -> nothing reported as 0 that is really unknown", () => {
+  test("last payment date + next due from metadata; instalment counts null (Watson-only), not 0", () => {
+    const s = noWatson(PMD()).summary;
+    expect(s).toMatchObject({ lastPaymentDate: "2026-11-05T00:00:00.000Z", nextDueDate: "2026-12-05T00:00:00.000Z", nextDueAmount: 9650, daysUntilNextDue: 12,
+      currentEmi: 9650, paymentDay: 5, installmentAmount: null, installmentsPaid: null, installmentsDue: null });
+  });
+});

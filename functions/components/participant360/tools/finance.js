@@ -269,10 +269,12 @@ function project(raw, opts = {}) {
       } : null,
       purchaseStatuses: tally(led.purchases.map((p) => ({ s: p.purchasestatus ?? "unknown" })), "s"),
       emiStatus: w.pp_status ?? null, emiFrequency: w.pp_frequency ?? null,
-      installmentAmount: num(w.pp_installmentamount), installmentsPaid: num(w.pp_installmentspaid), installmentsDue: num(w.pp_installmentsdue),
-      currentEmi: num(w.currentemi, sl?.currentemi), paymentDay: w.pp_paymentday ?? null,
-      nextDueDate: next ? next.date : null, nextDueAmount: next ? next.amount : null, daysUntilNextDue: next ? daysUntil(next.date, now) : null,
-      lastPaymentDate: toIso(first(w.lastpaymentdate, w.pp_lastpayment)),
+      // instalment counts exist only in Watson: null = unknown (never 0 just because Watson could not be read)
+      installmentAmount: numOrNull(w.pp_installmentamount), installmentsPaid: numOrNull(w.pp_installmentspaid), installmentsDue: numOrNull(w.pp_installmentsdue),
+      currentEmi: numOrNull(w.currentemi, sl?.currentemi), paymentDay: w.pp_paymentday ?? sl?.nextEmi?.paymentday ?? null,
+      // next due: Watson schedule, else participant metadata financedata (summary.nextEmi)
+      nextDueDate: nextEmi ? nextEmi.date : null, nextDueAmount: nextEmi ? nextEmi.amount : null, daysUntilNextDue: nextEmi?.date ? daysUntil(nextEmi.date, now) : null,
+      lastPaymentDate: toIso(first(w.lastpaymentdate, w.pp_lastpayment, sl?.lastpaymentdate)),
       nachReceived: w.nachrecieved === true, paymentCommitment: w.paymentcommitment ?? null, paymentCommitmentUpdatedAt: toIso(w.paymentcommitmentupdateddate),
       firstpurchasedate: toIso(w.firstpurchasedate), recentpurchasedate: toIso(w.recentpurchasedate),
       billingname: w.billingname ?? null, billingemail: w.billingemail ?? null, billingnumber: w.billingnumber ?? null,
