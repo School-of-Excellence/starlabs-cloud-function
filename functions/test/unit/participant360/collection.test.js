@@ -33,7 +33,7 @@ describe("participant360/collection.js", () => {
     expect(await docsOf(C.W_SCHEDULE)).toEqual([]);
     expect(await docById(C.W_PARTICIPANTS, "x")).toBeNull();
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0][0]).toMatch(/WATSON_SERVICE_ACCOUNT secret not set/);
+    expect(warn.mock.calls[0][0]).toMatch(/Watson not configured \(no WATSON_SERVICE_ACCOUNT secret, no WATSON_PROJECT_ID\)/);
   });
 
   test("watson: invalid secret JSON -> null handle and an error log, no throw", () => {

@@ -22,7 +22,7 @@
  * paymentplan, lastpaymentdate, pp_totalpaid, pp_totalpurchasevalue, currentemi, financedata (next EMI) —
  * a copy Watson pushes through dashboardPaymentplanWatsonRequest.
  */
-const { C, docsOf, docById, dbFor, getAllByRef } = require("../collection");
+const { C, docsOf, docById, dbFor, getAllByRef, watsonConnection } = require("../collection");
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
   toIso, toDay, daysUntil, refId, normalizeStatus, newestFirst, sinceFilter, tally,
@@ -380,12 +380,15 @@ async function loadWatson(participant) {
   if (api.status === "ok") return { raw: api.raw, watson: { via: "http", status: "ok", error: null, ms: api.ms, endpoint } };
   if (api.status === "not_found") return { raw: null, watson: { via: "http", status: "not_found", error: null, ms: api.ms, endpoint }, note: "No Watson finance record for this participant." };
   if (dbFor(C.W_PARTICIPANTS)) {
+    // auth: "service account key" | "function identity" (keyless, WATSON_PROJECT_ID)
+    const auth = watsonConnection().auth;
     try {
       const raw = await loadRaw(participant);
-      return raw ? { raw, watson: { via: "firestore", status: "ok", error: null, ms: null, endpoint } }
-        : { raw: null, watson: { via: "firestore", status: "not_found", error: null, ms: null, endpoint }, note: "No Watson finance record for this participant." };
+      return raw ? { raw, watson: { via: "firestore", auth, status: "ok", error: null, ms: null, endpoint } }
+        : { raw: null, watson: { via: "firestore", auth, status: "not_found", error: null, ms: null, endpoint }, note: "No Watson finance record for this participant." };
     } catch (err) {
-      return { raw: null, watson: { via: "firestore", status: "error", error: String(err?.message || err), ms: null, endpoint }, note: `Watson read failed (${err?.message || err}).` };
+      // e.g. PERMISSION_DENIED when the function identity has no datastore.viewer on the Watson project
+      return { raw: null, watson: { via: "firestore", auth, status: "error", error: String(err?.message || err), ms: null, endpoint }, note: `Watson read failed (${err?.message || err}).` };
     }
   }
   const note = api.status === "not_configured" ? "Finance unavailable: Watson endpoint not configured." : `Watson endpoint failed (${api.error}).`;
