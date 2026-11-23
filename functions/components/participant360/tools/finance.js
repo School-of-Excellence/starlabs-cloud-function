@@ -179,7 +179,27 @@ function starlabsFinance(pmd, names = new Map()) {
   };
 }
 
-const EMI_PAUSE = /\b(stop|pause|hold|halt|defer|postpone|suspend|freeze|skip)\b[^.]{0,40}\b(emi|instal+ments?|payments?)\b|\b(emi|instal+ments?)\b[^.]{0,40}\b(stop|pause|hold|halt|defer|postpone|suspend|freeze|skip)/i;
+/**
+ * Amount of the last payment from financedata.paymentmap ({"YYYY-MM-DD": amount} — the current period only, as the
+ * expense planner reads it). The key day is tried in IST and UTC. null when the last payment is outside the period.
+ */
+function lastPaymentFromMap(lastIso, paymentmap) {
+  if (!lastIso || !paymentmap) return null;
+  const t = new Date(lastIso).getTime();
+  if (!Number.isFinite(t)) return null;
+  for (const key of [new Date(t + 330 * 60000).toISOString().slice(0, 10), new Date(t).toISOString().slice(0, 10)]) {
+    if (paymentmap[key] != null) return { amount: paymentmap[key], date: key, source: "participant metadata paymentmap" };
+  }
+  return null;
+}
+
+/** EMIs left ≈ balance / current EMI, rounded up (an estimate: an uneven last instalment or extra payments shift it). */
+function remainingEstimateOf(balance, emi) {
+  if (balance == null || !(emi > 0)) return null;
+  return balance < FULLY_PAID_BELOW ? 0 : Math.ceil(balance / emi);
+}
+
+const EMI_PAUSE =/\b(stop|pause|hold|halt|defer|postpone|suspend|freeze|skip)\b[^.]{0,40}\b(emi|instal+ments?|payments?)\b|\b(emi|instal+ments?)\b[^.]{0,40}\b(stop|pause|hold|halt|defer|postpone|suspend|freeze|skip)/i;
 
 /** Team actions — REPORTED only (the finance team acts in Watson). */
 function teamActionsOf({ issueText, branch, status, nextEmi, balance }) {
@@ -235,6 +255,15 @@ function project(raw, opts = {}) {
   const nextEmi = next ? { date: next.date, amount: next.amount, source: "watson schedule" }
     : sl?.nextEmi?.date ? { date: sl.nextEmi.date, amount: sl.nextEmi.computedamount ?? sl.nextEmi.scheduleamount ?? null, paymentstatus: sl.nextEmi.paymentstatus, source: "participant metadata" } : null;
   const teamActions = teamActionsOf({ issueText: opts.issueText, branch: financialBranch, status: financialstatus, nextEmi: { ...(sl?.nextEmi || {}), date: nextEmi?.date ?? null }, balance });
+  const currentEmi = numOrNull(w.currentemi, sl?.currentemi);
+  const lastPaymentDate = toIso(first(w.lastpaymentdate, w.pp_lastpayment, sl?.lastpaymentdate));
+  // last single payment: newest paid Watson row, else the paymentmap entry for lastpaymentdate, else unknown
+  const lastRow = newestFirst(paidRows, "paymentdate")[0] || null;
+  const lastPayment = lastRow ? { amount: lastRow.amount, date: lastRow.paymentdate, source: "watson payments" }
+    : lastPaymentFromMap(lastPaymentDate, sl?.nextEmi?.paymentmap);
+  const installmentsDue = numOrNull(w.pp_installmentsdue);
+  // only when a balance is actually known (no totals -> balance is a placeholder 0, not "nothing left")
+  const installmentsRemainingEstimate = totalsSource ? remainingEstimateOf(balance, numOrNull(w.pp_installmentamount, currentEmi)) : null;
   const prodList = (xs) => (xs || []).map((p) => p.productname || p.productid).join(", ");
 
   const head = raw.participant
@@ -245,7 +274,9 @@ function project(raw, opts = {}) {
       (financialstatus ? ` · finance status ${financialstatus}` : "")
     : `${raw.watsonNote || "No Watson finance record for this participant."}${financialstatus ? ` · finance status ${financialstatus} (participant metadata)` : ""}` +
       (totalsSource ? ` · from participant metadata: value ${inr(totalValue)}, paid ${inr(totalPaid)}, balance ${inr(balance)}${fullyPaid ? " (fully paid)" : ""}` : "") +
-      (nextEmi ? ` · next EMI ${toDay(nextEmi.date)}${nextEmi.amount != null ? ` ${inr(nextEmi.amount)}` : ""}${nextEmi.paymentstatus ? ` (${nextEmi.paymentstatus})` : ""}` : "");
+      (nextEmi ? ` · next EMI ${toDay(nextEmi.date)}${nextEmi.amount != null ? ` ${inr(nextEmi.amount)}` : ""}${nextEmi.paymentstatus ? ` (${nextEmi.paymentstatus})` : ""}` : "") +
+      (installmentsRemainingEstimate != null ? ` · about ${installmentsRemainingEstimate} EMIs left (estimate)` : "") +
+      (lastPaymentDate ? ` · last payment ${toDay(lastPaymentDate)}${lastPayment ? ` ${inr(lastPayment.amount)}` : ""}` : "");
   const tail = (financialBranch ? ` · branch ${financialBranch}` : "") +
     (sl?.subscriptionend ? ` · subscription until ${toDay(sl.subscriptionend)}` : "") +
     (sl?.products.consumed.length || sl?.products.available.length ? ` · consumed: ${prodList(sl.products.consumed) || "none"}; available: ${prodList(sl.products.available) || "none"}` : "") +
@@ -270,11 +301,16 @@ function project(raw, opts = {}) {
       purchaseStatuses: tally(led.purchases.map((p) => ({ s: p.purchasestatus ?? "unknown" })), "s"),
       emiStatus: w.pp_status ?? null, emiFrequency: w.pp_frequency ?? null,
       // instalment counts exist only in Watson: null = unknown (never 0 just because Watson could not be read)
-      installmentAmount: numOrNull(w.pp_installmentamount), installmentsPaid: numOrNull(w.pp_installmentspaid), installmentsDue: numOrNull(w.pp_installmentsdue),
-      currentEmi: numOrNull(w.currentemi, sl?.currentemi), paymentDay: w.pp_paymentday ?? sl?.nextEmi?.paymentday ?? null,
+      installmentAmount: numOrNull(w.pp_installmentamount), installmentsPaid: numOrNull(w.pp_installmentspaid), installmentsDue,
+      // balance / EMI rounded up — for the reply when Watson's count is unknown; installmentsDue (Watson) wins when present
+      installmentsRemainingEstimate,
+      installmentsRemaining: installmentsDue != null ? { value: installmentsDue, source: "watson" } : installmentsRemainingEstimate != null ? { value: installmentsRemainingEstimate, source: "estimate" } : null,
+      currentEmi, paymentDay: w.pp_paymentday ?? sl?.nextEmi?.paymentday ?? null,
       // next due: Watson schedule, else participant metadata financedata (summary.nextEmi)
       nextDueDate: nextEmi ? nextEmi.date : null, nextDueAmount: nextEmi ? nextEmi.amount : null, daysUntilNextDue: nextEmi?.date ? daysUntil(nextEmi.date, now) : null,
-      lastPaymentDate: toIso(first(w.lastpaymentdate, w.pp_lastpayment, sl?.lastpaymentdate)),
+      lastPaymentDate,
+      // { amount, date, source: watson payments | participant metadata paymentmap } — null when only Watson knows it
+      lastPayment, lastPaymentAmount: lastPayment ? lastPayment.amount : null,
       nachReceived: w.nachrecieved === true, paymentCommitment: w.paymentcommitment ?? null, paymentCommitmentUpdatedAt: toIso(w.paymentcommitmentupdateddate),
       firstpurchasedate: toIso(w.firstpurchasedate), recentpurchasedate: toIso(w.recentpurchasedate),
       billingname: w.billingname ?? null, billingemail: w.billingemail ?? null, billingnumber: w.billingnumber ?? null,
@@ -348,4 +384,5 @@ module.exports = Object.freeze({
   sources: [C.PRODUCTS.name, C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name, C.PMD.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
   load, loadRaw, project, findWatsonParticipant, ledgerOf, starlabsFinance, allocate, financialBranchOf, teamActionsOf, FULLY_PAID_BELOW,
+  lastPaymentFromMap, remainingEstimateOf,
 });

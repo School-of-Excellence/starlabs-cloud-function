@@ -105,3 +105,35 @@ describe("re-check #11942: no Watson -> nothing reported as 0 that is really unk
       currentEmi: 9650, paymentDay: 5, installmentAmount: null, installmentsPaid: null, installmentsDue: null });
   });
 });
+
+describe("reply line 'N EMIs remaining' + locked 'last payment amount' (#11942)", () => {
+  test("no Watson: remaining = ceil(balance / currentemi) as an estimate; last payment amount from paymentmap", () => {
+    const s = noWatson(PMD()).summary;
+    expect(s).toMatchObject({ installmentsDue: null, installmentsRemainingEstimate: 8, installmentsRemaining: { value: 8, source: "estimate" },
+      lastPaymentAmount: 9650, lastPayment: { amount: 9650, date: "2026-11-05", source: "participant metadata paymentmap" } });
+    expect(s.headline).toMatch(/about 8 EMIs left \(estimate\) · last payment 2026-11-05 ₹9,650/);
+  });
+  test("paymentmap key is the IST day (IST midnight stored as 18:30 UTC the day before)", () => {
+    const s = noWatson(PMD({ lastpaymentdate: ts("2026-11-04T18:30:00Z") })).summary;
+    expect(s.lastPayment).toMatchObject({ amount: 9650, date: "2026-11-05" });
+  });
+  test("last payment outside this period's map -> amount null (Watson-only); fully paid -> 0 left; no EMI -> null", () => {
+    const s = noWatson(PMD({ lastpaymentdate: ts("2026-10-05T00:00:00Z") })).summary;
+    expect(s).toMatchObject({ lastPayment: null, lastPaymentAmount: null });
+    expect(noWatson(PMD({ pp_totalpaid: "284950" })).summary.installmentsRemainingEstimate).toBe(0);
+    expect(noWatson(PMD({ currentemi: null })).summary).toMatchObject({ installmentsRemainingEstimate: null, installmentsRemaining: null });
+  });
+  test("Watson present: its count and newest paid payment win", () => {
+    const d = requireFresh("tools/finance").project({ participant: { id: "W", pp_totalpurchasevalue: 285000, pp_totalpaid: 207998, pp_installmentspaid: 16, pp_installmentsdue: 8, pp_installmentamount: 9650 },
+      purchases: [], schedule: [], pmd: PMD(), names,
+      payments: [{ id: "p1", receipt: 9650, date: "2026-10-05" }, { id: "p2", receipt: 12000, date: "2026-11-05" }] }, { now: NOW }).data;
+    expect(d.summary).toMatchObject({ installmentsPaid: 16, installmentsDue: 8, installmentsRemaining: { value: 8, source: "watson" },
+      lastPayment: { amount: 12000, source: "watson payments" }, lastPaymentAmount: 12000 });
+  });
+});
+
+test("no totals anywhere -> no estimate (an unknown balance is not 'nothing left')", () => {
+  const s = noWatson(PMD({ pp_totalpaid: null, pp_totalpurchasevalue: null })).summary;
+  expect(s).toMatchObject({ totalsSource: null, installmentsRemainingEstimate: null, installmentsRemaining: null });
+  expect(s.headline).not.toMatch(/EMIs left/);
+});
