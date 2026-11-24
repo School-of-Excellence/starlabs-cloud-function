@@ -3,9 +3,11 @@
  * participant-side ledger derived from Watson). Variant (b) — org-side vendor bills — has no data
  * source in either repo; DECISION PENDING with the operator (spec §7).
  *
- * Reads the same Watson collections as finance and reuses its raw loader.
+ * Watson data comes from the Watson HTTP endpoint, exactly as finance gets it (finance.loadWatson — operator,
+ * 2026-11-23). No endpoint / failure -> an empty envelope that says why (participant metadata has no payment rows,
+ * so there is no ledger to fall back to). summary.watson reports the endpoint result.
  */
-const { C, dbFor } = require("../collection");
+const { C } = require("../collection");
 const finance = require("./finance");
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions, toDay, daysUntil, newestFirst, sinceFilter, tally,
@@ -42,6 +44,7 @@ function project(raw, opts = {}) {
       nextDueDate: next?.date ?? null, nextDueAmount: next?.amount ?? null, daysUntilNextDue: next ? daysUntil(next.date, now) : null,
       overdueAmount: overdue, lastPaidAt: lastPaid?.date ?? null, paymentMode: fin.summary.paymentCommitment ?? lastPaid?.mode ?? null,
       variant: "a:participant-ledger",
+      watson: raw.watson ?? null,
     },
     counts: { total, paid: t.paid || 0, upcoming: t.upcoming || 0, overdue: t.overdue || 0, failed: t.failed || 0 },
     items,
@@ -50,15 +53,17 @@ function project(raw, opts = {}) {
 
 async function load(profileid, opts = {}, ctx = {}) {
   const { now } = parseOptions(opts);
-  if (!dbFor(C.W_PARTICIPANTS)) return emptyEnvelope("Billing unavailable: Watson service account not configured.", now, { variant: "a:participant-ledger" });
-  const raw = await finance.loadRaw(ctx.participant || { profileid, email: null });
-  if (!raw) return emptyEnvelope("No billing ledger on record for this participant.", now, { variant: "a:participant-ledger" });
-  return project(raw, opts);
+  const w = await finance.loadWatson(ctx.participant || { profileid, email: null });
+  if (w.raw) return project({ ...w.raw, watson: w.watson }, opts);
+  const why = w.watson.status === "not_found" ? "No billing ledger on record for this participant."
+    : w.watson.status === "not_configured" ? "Billing unavailable: Watson endpoint not configured."
+      : `Billing unavailable: Watson endpoint failed (${w.watson.error}).`;
+  return emptyEnvelope(why, now, { variant: "a:participant-ledger", watson: w.watson });
 }
 
 module.exports = Object.freeze({
   name: "systemBilling",
-  description: "Billing ledger for the participant: past payments (paid | failed) and upcoming / overdue instalments in one list, with balance and next due. Variant (a) participant ledger — org-side vendor billing (b) is not implemented (no data source).",
+  description: "Billing ledger for the participant: past payments (paid | failed) and upcoming / overdue instalments in one list, with balance and next due. Variant (a) participant ledger, from the Watson HTTP endpoint (same as finance; summary.watson says whether it answered) — org-side vendor billing (b) is not implemented (cloud-billing.js export not deployed).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),

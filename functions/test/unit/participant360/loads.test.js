@@ -158,7 +158,8 @@ describe("tool.load() against the golden seed", () => {
     expect(d.summary).toMatchObject({ financialstatus: "defaulted", watsonparticipantid: null, starlabs: { financialstatus: "defaulted", currentemi: 18300, nextEmi: { computedamount: 18300, status: "schedule" } } });
     expect(d.items).toEqual([]);
   });
-  test("systemBilling: ledger from the same Watson raw", async () => {
+  test("systemBilling: ledger from the same Watson raw (Watson endpoint, like finance)", async () => {
+    serveWatson();
     const d = okData(await tool("systemBilling").load(PID, opts, { participant }));
     expect(d.items.map((i) => i.status)).toEqual(["upcoming", "paid"]);
     expect(d.summary.nextDueAmount).toBe(12500);

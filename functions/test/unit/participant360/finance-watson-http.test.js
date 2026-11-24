@@ -121,3 +121,21 @@ test("revive: serialised Timestamps deep in arrays / objects", () => {
   const { revive } = requireFresh("watsonApi");
   expect(revive({ a: [{ t: { _seconds: 5, _nanoseconds: 1 } }], b: "x" })).toEqual({ a: [{ t: { seconds: 5, nanoseconds: 1 } }], b: "x" });
 });
+
+describe("systemBilling uses the same Watson endpoint", () => {
+  const bill = async () => (await requireFresh("tools/systemBilling").load("P1", { now: NOW }, { participant })).data;
+  test("endpoint answers -> ledger, summary.watson via http", async () => {
+    boot();
+    const d = await bill();
+    expect(d.summary).toMatchObject({ totalPaid: 207998, balance: 77002, nextDueAmount: 9650, variant: "a:participant-ledger", watson: { via: "http", status: "ok" } });
+    expect(d.items.map((i) => i.status)).toEqual(["upcoming", "paid"]);
+  });
+  test("failed / not found / not configured -> empty envelope that says why", async () => {
+    boot({ reply: async () => ({ status: 500, data: "" }) });
+    expect((await bill()).summary).toMatchObject({ headline: "Billing unavailable: Watson endpoint failed (HTTP 500).", watson: { status: "error" } });
+    boot({ reply: async () => ({ status: 404, data: "" }) });
+    expect((await bill()).summary.headline).toBe("No billing ledger on record for this participant.");
+    boot({ secrets: {} });
+    expect((await bill()).summary).toMatchObject({ headline: "Billing unavailable: Watson endpoint not configured.", watson: { status: "not_configured" } });
+  });
+});
