@@ -139,3 +139,40 @@ describe("systemBilling uses the same Watson endpoint", () => {
     expect((await bill()).summary).toMatchObject({ headline: "Billing unavailable: Watson endpoint not configured.", watson: { status: "not_configured" } });
   });
 });
+
+describe("contract with watson-cloud-functions getParticipantFinance (real Watson field shapes)", () => {
+  // exactly what participant-finance.js returns: ISO dates, schedule status / installmentno computed by Watson,
+  // a cancelled (reversed) payment, a cancelled schedule row, an emi pause
+  const WATSON_REPLY = {
+    participant: { id: "W1", email: "asha@example.com", pp_totalpurchasevalue: 285000, pp_totalpaid: 207998, pp_balance: 77002,
+      pp_installmentamount: 9650, pp_installmentspaid: 16, pp_installmentsdue: 8, pp_paymentday: 5, pp_lastpayment: "2026-11-05T00:00:00.000Z" },
+    purchases: [{ id: "PU1", participantid: "W1", product: "LYL 2026", fee: 241525, gst: 43475, gross: 285000, purchasestatus: "active", purchasedate: "2025-07-10" }],
+    payments: [
+      { id: "PAY2", participantid: "W1", receipt: 9650, date: "2026-10-05" },
+      { id: "PAY3", participantid: "W1", receipt: 5000, date: "2026-11-05" },
+      { id: "PAYC", participantid: "W1", receipt: 50000, date: "2026-11-06", cancelled: true },
+    ],
+    schedule: [
+      { id: "SC", date: "2026-08-04T18:30:00.000Z", amount: 9650, cancelled: true, status: "cancelled", installmentno: null },
+      { id: "S2", date: "2026-10-04T18:30:00.000Z", amount: 9650, status: "paid", installmentno: 1 },
+      { id: "S3", date: "2026-11-04T18:30:00.000Z", amount: 9650, status: "overdue", installmentno: 2 },
+      { id: "S4", date: "2026-12-04T18:30:00.000Z", amount: 9650, status: "upcoming", installmentno: 3 },
+    ],
+    emipause: [{ id: "EP1", participantid: "W1", date: "2026-11-30T18:30:00.000Z", reason: "financial crunch" }],
+  };
+  test("finance: cancelled payment not counted; Watson statuses + instalment numbers used; emi pauses listed", async () => {
+    boot({ reply: async () => ({ status: 200, data: WATSON_REPLY }) });
+    const d = await load();
+    expect(d.counts).toMatchObject({ payments: 3, paymentsSuccess: 2, schedulePaid: 1, scheduleOverdue: 1, scheduleUpcoming: 1 });
+    expect(d.summary).toMatchObject({ installmentsPaid: 16, installmentsDue: 8, nextDueDate: "2026-12-04T18:30:00.000Z", nextDueAmount: 9650,
+      lastPayment: { amount: 5000, source: "watson payments" },
+      emiPauses: [{ id: "EP1", date: "2026-11-30T18:30:00.000Z", reason: "financial crunch" }] });
+    expect(d.items[0].schedule.map((s) => s.installmentNo)).toEqual([null, 1, 2, 3]);
+  });
+  test("systemBilling: no cancelled rows in the ledger", async () => {
+    boot({ reply: async () => ({ status: 200, data: WATSON_REPLY }) });
+    const d = (await requireFresh("tools/systemBilling").load("P1", { now: NOW }, { participant })).data;
+    expect(d.items.map((i) => `${i.id}:${i.status}`).sort()).toEqual(["PAY2:paid", "PAY3:paid", "sch_PU1_2:overdue", "sch_PU1_3:upcoming"]);
+    expect(d.summary.overdueAmount).toBe(9650);
+  });
+});

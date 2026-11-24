@@ -12,7 +12,9 @@
  *                            pp_lastpayment, currentemi, nachrecieved, paymentcommitment, billing…, … },
  *           "purchases": [ ParticipantPurchases docs, each with "id" ],
  *           "payments":  [ ParticipantPayments docs, each with "id" ],
- *           "schedule":  [ Payment Schedule rows ] }
+ *           "schedule":  [ Payment Schedule rows + status (paid | overdue | upcoming | cancelled) + installmentno ],
+ *           "emipause":  [ emi pause docs ] }
+ *         Built in watson-cloud-functions/functions/participant-finance.js (getParticipantFinance).
  *         Field names = the Watson Firestore field names (tools/finance.js reads them unchanged).
  *         Timestamps may be ISO strings or serialised Firestore Timestamps ({_seconds, _nanoseconds}).
  *   404 or { "participant": null }  -> no Watson record for this participant
@@ -98,7 +100,7 @@ async function fetchFinance({ email, profileid }) {
     if (!d || typeof d !== "object" || Array.isArray(d)) return { status: "error", error: "response is not a JSON object", ms };
     if (d.participant == null) return { status: "not_found", ms };
     if (typeof d.participant !== "object" || Array.isArray(d.participant)) return { status: "error", error: "participant is not an object", ms };
-    return { status: "ok", ms, raw: { participant: revive(d.participant), purchases: rows(d.purchases), payments: rows(d.payments), schedule: rows(d.schedule) } };
+    return { status: "ok", ms, raw: { participant: revive(d.participant), purchases: rows(d.purchases), payments: rows(d.payments), schedule: rows(d.schedule), emipause: rows(d.emipause) } };
   } catch (err) {
     const timedOut = err && (err.code === "ECONNABORTED" || err.code === "ETIMEDOUT" || /timeout/i.test(err.message || ""));
     return { status: "error", error: timedOut ? `timeout after ${TIMEOUT_MS / 1000} s` : `request failed: ${err?.message || err}`, ms: Date.now() - t0 };

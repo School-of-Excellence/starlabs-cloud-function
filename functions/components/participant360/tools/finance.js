@@ -15,8 +15,12 @@
  *     newpaymentamount, scheduleamount, additionalamount, bulkamount } — NO purchaseid: payments are not linked
  *     to a purchase, so they are allocated only when the link is unambiguous (see allocate()).
  *   Participants.pp_* = the EMI plan + totals (pp_totalpurchasevalue, pp_totalpaid, pp_balance, pp_status, …).
- *   Payment Schedule is generated on the Watson side (not in these repos): date / amount / status are still
- *   read defensively — TO CONFIRM against the Watson code.
+ *   Payment Schedule (confirmed in watson-cloud-functions, 2026-11-24): { date (Timestamp), month, year, day, amount,
+ *     emischedule, bulkschedule, actualamountreceived, participantid, docid, cancelled } — NO status / instalment number
+ *     stored; the Watson endpoint getParticipantFinance adds status (paid | overdue | upcoming | cancelled) and
+ *     installmentno with Watson's own cumulative rule (computePaymentsSchedule).
+ *   ParticipantPayments.cancelled = true -> not a payment (Watson excludes it everywhere); date is "YYYY-MM-DD".
+ *   emi pause { participantid, date, … } -> summary.emiPauses.
  * Older guessed names (totalPurchaseValue, purchaselabel, amount, installmentstartdate, …) stay as fallbacks.
  *
  * StarLabs side (always read, also when Watson is not configured): participant metadata.financialstatus,
@@ -45,7 +49,8 @@ function projectPayment(p) {
     amount, fee, gst,
     mode: first(p.paymentmode, p.mode, p.method),
     type: p.type ?? null, ptype: p.p_type ?? null,
-    status: normalizeStatus(first(p.status, p.paymentstatus, "success")),
+    // Watson marks reversed payments cancelled: true (never counted as paid)
+    status: p.cancelled === true ? "cancelled" : normalizeStatus(first(p.status, p.paymentstatus, "success")),
     installmentNo: first(p.installmentno, p.installmentNo, p.emino) ?? null,
     purchaseid: first(p.purchaseid, refId(p.purchaseref)),
     applied: { newpayment: num(p.newpaymentamount), schedule: num(p.scheduleamount), additional: num(p.additionalamount), bulk: num(p.bulkamount) },
@@ -300,6 +305,8 @@ function project(raw, opts = {}) {
       products: sl?.products ?? null, // consumed / active / available (+ gifts / addons / bonus) from participant metadata
       subscriptionstart: sl?.subscriptionstart ?? null, subscriptionend: sl?.subscriptionend ?? null,
       teamActions,
+      // Watson "emi pause" rows (an approved pause of the EMI), newest first
+      emiPauses: newestFirst((raw.emipause || []).map((e) => ({ id: e.id ?? null, date: toIso(e.date), reason: e.reason ?? e.remarks ?? null })), "date"),
       totalFee, totalGst, paidFee, paidGst,
       currentPurchase: current ? {
         id: current.id, product: current.product, purchasestatus: current.purchasestatus, purchasetype: current.purchasetype, purchasedate: current.purchasedate,
