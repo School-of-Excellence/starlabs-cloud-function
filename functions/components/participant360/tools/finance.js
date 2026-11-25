@@ -9,6 +9,12 @@
  * (starlabs-angular create-watson-profile.component.ts ~1745-1965):
  *   ParticipantPurchases { fee (base, without GST), gst (18%), gross (fee + gst), originalfee, product (label),
  *     purchasestatus: active | upgrade | downgrade | addons | cancelled, purchasetype: journey | addons,
+ *       (create-watson-profile: a new journey purchase — also the one an upgrade / downgrade creates — is "active";
+ *        an UPGRADE stamps "upgrade" on the OLD purchase it replaced (not cancelled, still counted in the value, like
+ *        the Watson profile screen); a DOWNGRADE stamps "downgrade" + cancelled on the OLD purchase. So "upgrade" /
+ *        "downgrade" mean "upgraded / downgraded FROM this", never "this is the upgrade".)
+ *     product = the sales lead's free-text purchaselabel — no journey id / atcmodel is stored in Watson, so the
+ *       program (purchases[].program) is matched on that label (purchase.JOURNEY_FAMILIES).
  *     status: "Fully Paid" | "due", cancelled, installmentamount, installmentstartmonth "YYYY-MM", paymentday,
  *     installmentsData[], purchasedate ("YYYY-MM-DD") / purchasedate_ts, salesperson }
  *   ParticipantPayments { receipt (amount received incl. GST), fee, gst, date / paymentdate, type, p_type,
@@ -33,6 +39,23 @@ const {
   toIso, toDay, daysUntil, refId, normalizeStatus, newestFirst, sinceFilter, tally,
 } = require("../envelope");
 const watsonApi = require("../watsonApi");
+const { JOURNEY_FAMILIES } = require("./purchase");
+
+/** Program of a Watson purchase from its label (Watson stores no journey id / atcmodel). */
+function programOfLabel(label) {
+  const hit = label ? JOURNEY_FAMILIES.find((f) => f.re.test(String(label))) : null;
+  return { family: label ? (hit ? hit.family : "other") : null, matchedBy: hit ? "product label" : null };
+}
+
+/** current_journey candidate | upgraded_from | downgraded_from | addon | cancelled — see the header. */
+function roleOf(pu, cancelled) {
+  const ps = String(pu.purchasestatus ?? "").toLowerCase();
+  if (ps === "downgrade") return "downgraded_from";
+  if (ps === "upgrade") return "upgraded_from";
+  if (cancelled) return "cancelled";
+  if (ps === "addons" || String(pu.purchasetype ?? "").toLowerCase() === "addons") return "addon";
+  return "journey";
+}
 
 const num = (...vals) => { for (const v of vals) { const n = Number(v); if (v != null && v !== "" && Number.isFinite(n)) return n; } return 0; };
 const numOrNull = (...vals) => { for (const v of vals) { const n = Number(v); if (v != null && v !== "" && Number.isFinite(n)) return n; } return null; };
@@ -103,6 +126,7 @@ function projectPurchase(pu, pays, sch) {
     purchasedate: toIso(first(pu.purchasedate_ts, pu.purchasedate)),
     product: first(pu.product, pu.purchaselabel), purchaselabel: first(pu.product, pu.purchaselabel),
     purchasestatus, purchasetype: pu.purchasetype ?? null,
+    role: roleOf(pu, cancelled), program: programOfLabel(first(pu.product, pu.purchaselabel)),
     journeytype: pu.journeytype ?? null, journey: pu.journey ?? null,
     status: cancelled ? "cancelled" : normalizeStatus(first(pu.status, "active")), cancelled,
     addons: Array.isArray(pu.addons) ? pu.addons : [],
@@ -241,7 +265,8 @@ function project(raw, opts = {}) {
   let purchases = newestFirst(led.purchases, "purchasedate");
   const total = purchases.length;
   const live = purchases.filter((p) => !p.cancelled);
-  const current = live[0] || null;
+  // current = newest live JOURNEY purchase (not an add-on, not one that was upgraded from); else the newest live one
+  const current = live.find((p) => p.role === "journey") || live[0] || null;
   purchases = sinceFilter(purchases, "purchasedate", since).slice(0, limit);
 
   const upcoming = led.schedule.filter((s) => s.status === "upcoming").sort((a, b) => (a.date || "").localeCompare(b.date || ""));
@@ -279,7 +304,7 @@ function project(raw, opts = {}) {
     ? `Purchase value ${inr(totalValue)}${totalFee != null && totalGst != null ? ` (${inr(totalFee)} + ${inr(totalGst)} GST)` : ""}, paid ${inr(totalPaid)}${paidFee != null && paidGst != null ? ` (${inr(paidFee)} + ${inr(paidGst)} GST)` : ""}, balance ${inr(balance)}` +
       (w.pp_status ? ` · EMI ${w.pp_status} (${w.pp_frequency || "?"}, ${inr(num(w.pp_installmentamount))}, ${num(w.pp_installmentspaid)} paid / ${num(w.pp_installmentsdue)} due)` : " · no EMI plan") +
       (next ? ` · next due ${toDay(next.date)} ${inr(next.amount)}` : "") +
-      (current ? ` · latest purchase ${current.product || current.id} (${current.purchasestatus || current.status})` : "") +
+      (current ? ` · current purchase ${current.product || current.id} (${[current.purchasestatus || current.status, current.program?.family && current.program.family !== "other" ? current.program.family : null].filter(Boolean).join(", ")})` : "") +
       (financialstatus ? ` · finance status ${financialstatus}` : "")
     : `${raw.watsonNote || "No Watson finance record for this participant."}${financialstatus ? ` · finance status ${financialstatus} (participant metadata)` : ""}` +
       (totalsSource ? ` · from participant metadata: value ${inr(totalValue)}, paid ${inr(totalPaid)}, balance ${inr(balance)}${fullyPaid ? " (fully paid)" : ""}` : "") +
@@ -310,6 +335,7 @@ function project(raw, opts = {}) {
       totalFee, totalGst, paidFee, paidGst,
       currentPurchase: current ? {
         id: current.id, product: current.product, purchasestatus: current.purchasestatus, purchasetype: current.purchasetype, purchasedate: current.purchasedate,
+        role: current.role, program: current.program,
         fee: current.fee, gst: current.gst, gross: current.gross, installmentAmount: current.emi?.installmentAmount ?? null, installmentstartmonth: current.emi?.installmentstartmonth ?? null,
       } : null,
       purchaseStatuses: tally(led.purchases.map((p) => ({ s: p.purchasestatus ?? "unknown" })), "s"),
@@ -411,6 +437,6 @@ module.exports = Object.freeze({
     issueText: { type: "string", description: "The participant's own words. A request to stop / pause the EMI adds team action review_emi_pause (finance team, subject to approval)." } } }),
   sources: [C.PRODUCTS.name, C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name, C.PMD.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
-  load, loadRaw, loadWatson, project, findWatsonParticipant, ledgerOf, starlabsFinance, allocate, financialBranchOf, teamActionsOf, FULLY_PAID_BELOW,
+  load, loadRaw, loadWatson, project, findWatsonParticipant, ledgerOf, starlabsFinance, allocate, financialBranchOf, teamActionsOf, FULLY_PAID_BELOW, programOfLabel, roleOf,
   lastPaymentFromMap, remainingEstimateOf,
 });

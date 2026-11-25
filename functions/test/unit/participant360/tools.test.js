@@ -1006,7 +1006,7 @@ describe("evolutionMapping.project", () => {
 
 describe("finance: real Watson field names (as create-watson-profile writes them)", () => {
   const W = { id: "W1", pp_totalpurchasevalue: 560500, pp_totalpaid: 452600, pp_balance: 107900, pp_status: "ongoing", pp_frequency: "monthly", pp_installmentamount: 18300, pp_installmentspaid: 10, pp_installmentsdue: 6 };
-  const UP = { id: "P_up", fee: 475000, gst: 85500, gross: 560500, originalfee: 500000, product: "CPM Continuity", purchasestatus: "upgrade", purchasetype: "journey", status: "due",
+  const UP = { id: "P_up", fee: 475000, gst: 85500, gross: 560500, originalfee: 500000, product: "CPM Continuity", purchasestatus: "active", purchasetype: "journey", status: "due",
     installmentamount: 18300, installmentstartmonth: "2026-06", paymentday: 5, installmentsData: [{}, {}, {}], purchasedate: "2026-05-10", purchasedate_ts: ts("2026-05-10T00:00:00Z"), salesperson: "Ravi" };
   const OLD = { id: "P_old", fee: 365000, gst: 65700, gross: 430700, product: "uP! Journey", cancelled: true, purchasestatus: "cancelled", purchasecancelamount: 365000, purchasedate: "2025-03-01" };
   const ADD = { id: "P_add", fee: 8475, gst: 1525, gross: 10000, product: "uP + CPM extension advance", purchasestatus: "addons", purchasetype: "addons", status: "due", purchasedate: "2026-10-20", purchasedate_ts: ts("2026-10-20T00:00:00Z") };
@@ -1018,25 +1018,27 @@ describe("finance: real Watson field names (as create-watson-profile writes them
   test("purchase: fee + GST = gross, product label, purchasestatus, EMI start month; payment receipt with GST split", () => {
     const d = expectLocked(T("finance").project({ participant: W, purchases: [UP], payments: [R0, R1], schedule: [], pmd: PMD }, { now: NOW }));
     expect(d.items[0]).toMatchObject({
-      id: "P_up", product: "CPM Continuity", purchasestatus: "upgrade", purchasetype: "journey", status: "due", cancelled: false,
+      id: "P_up", product: "CPM Continuity", purchasestatus: "active", purchasetype: "journey", status: "due", cancelled: false,
+      role: "journey", program: { family: "CPM", matchedBy: "product label" },
       fee: 475000, gst: 85500, gross: 560500, gstRatePct: 18, originalfee: 500000, purchaseValue: 560500, salesperson: "Ravi",
       paid: 118300, paidFee: 100254, paidGst: 18046, balance: 442200, purchasedate: "2026-05-10T00:00:00.000Z",
       emi: { installmentAmount: 18300, installmentstartmonth: "2026-06", paymentday: 5, plannedInstallments: 3, installmentsPaid: 2 },
     }); // single live purchase -> the unlinked receipts are allocated to it
     expect(d.items[0].payments[0]).toMatchObject({ id: "R1", amount: 18300, fee: 15508, gst: 2792, type: "emi", ptype: "schedule", applied: { schedule: 18300 } });
     expect(d.summary).toMatchObject({ totalPurchaseValue: 560500, totalPaid: 452600, balance: 107900, totalFee: 475000, totalGst: 85500, paidFee: 100254, paidGst: 18046, installmentAmount: 18300,
-      financialstatus: "regular", currentPurchase: { id: "P_up", product: "CPM Continuity", purchasestatus: "upgrade", fee: 475000, gst: 85500, gross: 560500, installmentstartmonth: "2026-06" } });
+      financialstatus: "regular", currentPurchase: { id: "P_up", product: "CPM Continuity", purchasestatus: "active", role: "journey", program: { family: "CPM" }, fee: 475000, gst: 85500, gross: 560500, installmentstartmonth: "2026-06" } });
     expect(d.summary.headline).toMatch(/^Purchase value ₹5,60,500 \(₹4,75,000 \+ ₹85,500 GST\), paid ₹4,52,600 \(₹1,00,254 \+ ₹18,046 GST\), balance ₹1,07,900 · EMI ongoing/);
-    expect(d.summary.headline).toMatch(/latest purchase CPM Continuity \(upgrade\) · finance status regular · branch regular$/);
+    expect(d.summary.headline).toMatch(/current purchase CPM Continuity \(active, CPM\) · finance status regular · branch regular$/);
   });
   test("several purchases: unlinked payments are NOT copied into each; cancelled / upgrade / addons counted; StarLabs finance block", () => {
     const d = expectLocked(T("finance").project({ participant: W, purchases: [UP, OLD, ADD], payments: [R0, R1], schedule: [], pmd: PMD }, { now: NOW }));
-    expect(d.items.map((p) => [p.id, p.purchasestatus, p.payments.length])).toEqual([["P_add", "addons", 0], ["P_up", "upgrade", 0], ["P_old", "cancelled", 0]]);
+    expect(d.items.map((p) => [p.id, p.purchasestatus, p.payments.length])).toEqual([["P_add", "addons", 0], ["P_up", "active", 0], ["P_old", "cancelled", 0]]);
     expect(d.items.find((p) => p.id === "P_old")).toMatchObject({ status: "cancelled", cancel: { amount: 365000 } });
     expect(d.summary.unallocatedPayments.map((p) => p.id)).toEqual(["R0", "R1"]);
-    expect(d.summary.purchaseStatuses).toEqual({ upgrade: 1, cancelled: 1, addons: 1 });
-    expect(d.summary).toMatchObject({ totalFee: 483475, totalGst: 87025, currentPurchase: { id: "P_add", purchasestatus: "addons" } }); // cancelled purchase left out of the totals
-    expect(d.counts).toMatchObject({ total: 3, purchasesCancelled: 1, upgrades: 1, addonPurchases: 1, payments: 2, paymentsSuccess: 2, unallocatedPayments: 2 });
+    expect(d.summary.purchaseStatuses).toEqual({ active: 1, cancelled: 1, addons: 1 });
+    // cancelled purchase left out of the totals; a NEWER add-on is not the current purchase (the journey is)
+    expect(d.summary).toMatchObject({ totalFee: 483475, totalGst: 87025, currentPurchase: { id: "P_up", purchasestatus: "active", role: "journey" } });
+    expect(d.counts).toMatchObject({ total: 3, purchasesCancelled: 1, upgrades: 0, addonPurchases: 1, payments: 2, paymentsSuccess: 2, unallocatedPayments: 2 });
     expect(d.summary.starlabs).toMatchObject({ // block grew (balance, products, subscription, full financedata) — see finance-metadata.test.js
       source: "participant metadata", financialstatus: "regular", paymentplan: "emi", lastpaymentdate: "2026-10-05T00:00:00.000Z", totalpaid: 452600, totalpurchasevalue: 560500,
       currentemi: 18300, minimumpayment: null,
@@ -1083,5 +1085,38 @@ describe("profileAuthentication.project", () => {
     expect(d.items.find((i) => i.field === "participantmode")).toMatchObject({ from: "up_mode_1", to: "up_mode_2" });
     expect(d.counts).toMatchObject({ total: 4, history: 2, otp: 1, otpVerified: 1, devices: 1, devicesActive: 1, providers: 2 });
     expect(JSON.stringify(d)).not.toMatch(/dead/);
+  });
+});
+
+describe("finance: upgrade / downgrade as create-watson-profile writes them (#11988 CPM vs B!G)", () => {
+  // upgrade: the NEW purchase is "active"; the OLD one is stamped purchasestatus "upgrade" (not cancelled)
+  // downgrade: the OLD one is stamped purchasestatus "downgrade" + cancelled + purchasecancelamount
+  const W = { id: "W1" };
+  const BIG = { id: "P_big", fee: 500000, gst: 90000, gross: 590000, product: "B!G Accelerator 2025", purchasestatus: "upgrade", purchasetype: "journey", status: "due", purchasedate: "2025-04-01" };
+  const CPM = { id: "P_cpm", fee: 300000, gst: 54000, gross: 354000, product: "CPM 2026", purchasestatus: "active", purchasetype: "journey", status: "due", carryover: 100000, purchasedate: "2026-02-01" };
+  const ADD = { id: "P_add", fee: 10000, gst: 1800, gross: 11800, product: "Extra session", purchasestatus: "addons", purchasetype: "addons", purchasedate: "2026-09-01" };
+  const DOWN = { id: "P_down", fee: 400000, gst: 72000, gross: 472000, product: "BiG 2024", purchasestatus: "downgrade", cancelled: true, purchasecancelamount: 50000, purchasedate: "2024-01-01" };
+
+  test("current purchase = newest live journey purchase; roles and program from the label", () => {
+    const d = expectLocked(T("finance").project({ participant: W, purchases: [BIG, CPM, ADD, DOWN], payments: [], schedule: [] }, { now: NOW }));
+    const by = Object.fromEntries(d.items.map((p) => [p.id, [p.role, p.program.family, p.status]]));
+    expect(by).toEqual({
+      P_add: ["addon", "other", "active"],
+      P_cpm: ["journey", "CPM", "due"],
+      P_big: ["upgraded_from", "BiG", "due"],
+      P_down: ["downgraded_from", "BiG", "cancelled"],
+    });
+    expect(d.summary.currentPurchase).toMatchObject({ id: "P_cpm", product: "CPM 2026", role: "journey", program: { family: "CPM", matchedBy: "product label" } });
+    expect(d.summary.headline).toContain("current purchase CPM 2026 (active, CPM)");
+    expect(d.counts).toMatchObject({ upgrades: 1, downgrades: 1, purchasesCancelled: 1 });
+  });
+
+  test("helpers: label without a known program -> other; no label -> null; role order", () => {
+    const F = T("finance");
+    expect(F.programOfLabel("Advanced CPM with AI")).toEqual({ family: "CPM", matchedBy: "product label" });
+    expect(F.programOfLabel("Winning Hearts")).toEqual({ family: "other", matchedBy: null });
+    expect(F.programOfLabel(null)).toEqual({ family: null, matchedBy: null });
+    expect([[{ purchasestatus: "downgrade" }, true], [{ purchasestatus: "upgrade" }, false], [{ purchasestatus: "active" }, true], [{ purchasetype: "addons" }, false], [{}, false]]
+      .map(([p, c]) => F.roleOf(p, c))).toEqual(["downgraded_from", "upgraded_from", "cancelled", "addon", "journey"]);
   });
 });
