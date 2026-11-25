@@ -183,23 +183,35 @@ function eligibleProductsOf(pmd, activeJourneyId, catalog, psps) {
 }
 
 /**
- * Journey family for reply wording (LYL vs BiG, Query 3 #11710). The journey doc's own `type` is DFU | NDFU |
- * "Eco system" (Product Designer > Add Journey), so the family is matched on the journey NAME; `type` is returned
- * as-is. First match wins; anything else is "other" (the reply then uses the generic wording).
+ * Journey family / program for reply wording (LYL vs BiG, Query 3 #11710; CPM vs B!G, #11988).
+ * 1. journey.atcmodel — the program the app itself uses: "B!G" | "LYL" | "uP!" | "CPM" | other models (CI,
+ *    Expanding Horizon, SLD, A&H ATC). The B!G screens pick participants with journey where atcmodel == "B!G"
+ *    (big-cohorts.component.ts:108); the coach health dashboard tiers on it (health-score.engine normalizeTier).
+ * 2. Else the journey NAME (the journey doc's `type` is DFU | NDFU | "Eco system", not the program).
+ * First match wins; anything else is "other" (the reply then uses the generic wording). `type` / `atcmodel` returned as-is.
  */
+const ATCMODEL_FAMILY = Object.freeze({ "b!g": "BiG", big: "BiG", lyl: "LYL", "up!": "uP", up: "uP", cpm: "CPM", ftm: "FTM" });
 const JOURNEY_FAMILIES = Object.freeze([
   { family: "BiG", re: /(^|[^a-z])b[i!]g([^a-z]|$)/i },
   { family: "LYL", re: /(^|[^a-z])lyl([^a-z]|$)|launch\s*your\s*legacy/i },
+  { family: "CPM", re: /(^|[^a-z])cpm([^a-z]|$)/i },
   { family: "FTM", re: /(^|[^a-z])ftm([^a-z]|$)/i },
   { family: "uP", re: /(^|\s)uP!?(\s|$)/ },
 ]);
 
-function journeyFamilyOf(journeyid, catalog, names) {
-  if (!journeyid) return { family: null, journeyid: null, journeyname: null, journeytype: null, matchedBy: null };
-  const doc = (catalog?.journeys || []).find((j) => j.id === journeyid) || names?.get?.(`journey/${journeyid}`) || null;
+function familyOfDoc(doc) {
+  const atcmodel = typeof doc?.atcmodel === "string" && doc.atcmodel.trim() ? doc.atcmodel.trim() : null;
+  if (atcmodel) return { family: ATCMODEL_FAMILY[atcmodel.toLowerCase()] || "other", atcmodel, matchedBy: "journey.atcmodel" };
   const name = docName(doc);
   const hit = name ? JOURNEY_FAMILIES.find((f) => f.re.test(name)) : null;
-  return { family: hit ? hit.family : "other", journeyid, journeyname: name, journeytype: doc?.type ?? null, matchedBy: hit ? "journey name" : null };
+  return { family: hit ? hit.family : "other", atcmodel: null, matchedBy: hit ? "journey name" : null };
+}
+
+function journeyFamilyOf(journeyid, catalog, names) {
+  if (!journeyid) return { family: null, journeyid: null, journeyname: null, journeytype: null, atcmodel: null, matchedBy: null };
+  const doc = (catalog?.journeys || []).find((j) => j.id === journeyid) || names?.get?.(`journey/${journeyid}`) || null;
+  const f = familyOfDoc(doc);
+  return { family: f.family, journeyid, journeyname: docName(doc), journeytype: doc?.type ?? null, atcmodel: f.atcmodel, matchedBy: f.matchedBy };
 }
 
 /** Pure projection. raw = { pmd, pjps[], psps[], names: Map(path -> doc), catalog?: { journeys[], products[] } } */
@@ -284,5 +296,5 @@ module.exports = Object.freeze({
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name, C.SALES_LEADS.name, C.EVENT_COLLECTION.name, C.QUEUE_GENERATION.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, JOURNEY_FAMILIES,
+  load, project, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, familyOfDoc, JOURNEY_FAMILIES, ATCMODEL_FAMILY,
 });

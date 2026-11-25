@@ -585,11 +585,23 @@ describe("purchase: journey family (LYL vs BiG reply wording)", () => {
     expect([
       "BiG Accelerator", "B!G 2026", "LYL 2026", "Launch Your Legacy", "FTM", "uP! Journey 2026", "Bigger Picture", "Startup Mix",
     ].map((n) => jf("j", cat(n)).family)).toEqual(["BiG", "BiG", "LYL", "LYL", "FTM", "uP", "other", "other"]);
-    expect(jf("j", cat("BiG", "Eco system"))).toEqual({ family: "BiG", journeyid: "j", journeyname: "BiG", journeytype: "Eco system", matchedBy: "journey name" });
-    expect(jf(null, cat("BiG"))).toEqual({ family: null, journeyid: null, journeyname: null, journeytype: null, matchedBy: null });
+    expect(jf("j", cat("BiG", "Eco system"))).toEqual({ family: "BiG", journeyid: "j", journeyname: "BiG", journeytype: "Eco system", atcmodel: null, matchedBy: "journey name" });
+    expect(jf(null, cat("BiG"))).toEqual({ family: null, journeyid: null, journeyname: null, journeytype: null, atcmodel: null, matchedBy: null });
     expect(jf("missing", cat("BiG"))).toMatchObject({ family: "other", journeyname: null, matchedBy: null });
     const d = T("purchase").project({ pmd: { activejourney: "j" }, psps: [], catalog: cat("LYL Legacy", "NDFU") }, { now: NOW }).data;
     expect(d.summary.journeyFamily).toMatchObject({ family: "LYL", journeytype: "NDFU" });
+  });
+
+  test("#11988: journey.atcmodel wins over the name; CPM is a family (atcmodel or name)", () => {
+    const jf = T("purchase").journeyFamilyOf;
+    const cat = (name, atcmodel) => ({ journeys: [{ id: "j", journey: name, type: "DFU", ...(atcmodel !== undefined ? { atcmodel } : {}) }] });
+    expect(jf("j", cat("Communication Path Mastery", "CPM"))).toEqual({ family: "CPM", journeyid: "j", journeyname: "Communication Path Mastery", journeytype: "DFU", atcmodel: "CPM", matchedBy: "journey.atcmodel" });
+    // a journey NAMED like B!G but configured as CPM is CPM (the app's B!G screens filter on atcmodel)
+    expect(jf("j", cat("BiG Bridge 2026", "CPM")).family).toBe("CPM");
+    expect([["x", "B!G"], ["x", "LYL"], ["x", "uP!"], ["x", " cpm "], ["x", "CI"], ["x", ""], ["x", null]].map(([n, m]) => jf("j", cat(n, m)).family))
+      .toEqual(["BiG", "LYL", "uP", "CPM", "other", "other", "other"]);
+    expect(jf("j", cat("CI", "CI"))).toMatchObject({ family: "other", atcmodel: "CI", matchedBy: "journey.atcmodel" });
+    expect(["CPM 2026", "Advanced CPM", "CPMX"].map((n) => jf("j", cat(n)).family)).toEqual(["CPM", "CPM", "other"]);
   });
 });
 
