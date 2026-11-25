@@ -7,7 +7,7 @@ const path = require("path");
 const idx = require("../../../components/participant360");
 const { envelope } = require("../../../components/participant360/envelope");
 
-const EXPECTED = ["purchase", "finance", "activeProduct", "journeyPlanning", "forms", "appointment", "queue", "events", "calendar", "communication", "recommendation", "eiflixAccess", "contentLookup", "content", "mode", "roles", "videoAsk", "evolutionMapping", "systemBilling", "profileAuthentication", "crashes"];
+const EXPECTED = ["purchase", "finance", "activeProduct", "journeyPlanning", "forms", "appointment", "queue", "events", "calendar", "communication", "recommendation", "eiflixAccess", "contentLookup", "content", "mode", "roles", "videoAsk", "evolutionMapping", "systemBilling", "profileAuthentication", "crashes", "programCheck"];
 
 describe("participant360 registry", () => {
   test("never loads a real Firebase package: every firebase require resolves to the in-memory mock", () => {
@@ -33,7 +33,7 @@ describe("participant360 registry", () => {
 
   test("toolDefinitions() is Messages-API shaped and includes resolve", () => {
     const defs = idx.toolDefinitions();
-    expect(defs.length).toBe(22); // resolve + 21 tools
+    expect(defs.length).toBe(23); // resolve + 22 tools
     expect(defs[0].name).toBe("resolve");
     for (const d of defs) expect(Object.keys(d).sort()).toEqual(["description", "input_schema", "name"]);
   });
