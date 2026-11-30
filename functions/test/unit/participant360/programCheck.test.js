@@ -118,3 +118,70 @@ describe("programCheck.load (fake Firestore)", () => {
     expect(r.data.items).toEqual([]);
   });
 });
+
+describe("programCheck: sales record (salesleads, allow-listed)", () => {
+  const LEAD_CPM = {
+    id: "L_cpm", journey: "J_CPM", journeytype: "new", purchaselabel: "CPM 2026", status: "Approved", purchasedate: "2026-01-10T00:00:00Z", salespersonname: "Ravi",
+    totalpurchasevalue: 354000, phonenumber: "9999999999", email: "sangita@example.com", billingaddress: "x", notes: "secret", gstno: "G1",
+  };
+
+  test("sales sold CPM, system journey is B!G -> mismatch; next step says correct the journey", () => {
+    const d = PC.project({
+      pmd: { activejourney: "J_BIG" },
+      pjps: [{ id: "pj_big", journeyref: ref("journey/J_BIG"), journeystatus: "ongoing", salesleadsref: ref("salesleads/L_cpm") }],
+      journeys: JOURNEYS, leads: [LEAD_CPM],
+    }, { now: NOW }).data;
+    expect(d.summary.soldProgram).toMatchObject({ leadid: "L_cpm", journeyid: "J_CPM", family: "CPM", journeytype: "new", status: "approved", applied: true });
+    expect(d.summary.salesVsSystem).toBe("mismatch");
+    expect(d.summary.verdict).toBe("big_journey_assigned");
+    expect(d.summary.nextStep).toMatch(/sales sold CPM 2026 \(CPM, new\) — the journey mapping is wrong/);
+    expect(d.summary.headline).toContain("sales: CPM 2026 (CPM, new, approved) ≠ system");
+    expect(d.counts).toMatchObject({ salesLeads: 1, pendingDowngrades: 0 });
+  });
+
+  test("only allow-listed lead fields come out (no amounts, phone, email, billing, notes)", () => {
+    const d = PC.project({ pmd: { activejourney: "J_CPM" }, pjps: [], journeys: JOURNEYS, leads: [LEAD_CPM] }, { now: NOW }).data;
+    const out = JSON.stringify(d);
+    for (const s of ["354000", "9999999999", "sangita@example.com", "secret", "billingaddress", "gstno"]) expect(out).not.toContain(s);
+    expect(PC.pickLead(LEAD_CPM)).toEqual({ id: "L_cpm", journey: "J_CPM", journeytype: "new", purchaselabel: "CPM 2026", status: "Approved", purchasedate: "2026-01-10T00:00:00Z", salespersonname: "Ravi" });
+    expect(d.summary.salesVsSystem).toBe("match");
+  });
+
+  test("downgrade request not applied -> pending; rejected leads never count as sold", () => {
+    const leads = [
+      LEAD_CPM,
+      { id: "L_down", journey: "J_CPM", journeytype: "downgrade", status: null, purchasedate: "2026-11-01T00:00:00Z", downgradefromparticipantjourneyproductid: "pj_big", downgradetoparticipantjourneyproductid: "pj_new" },
+      { id: "L_rej", journey: "J_BIG", journeytype: "upgrade", status: "Rejected", purchasedate: "2026-11-20T00:00:00Z" },
+    ];
+    const d = PC.project({ pmd: { activejourney: "J_BIG" }, pjps: [{ id: "pj_big", journeyref: ref("journey/J_BIG"), journeystatus: "ongoing" }], journeys: JOURNEYS, leads }, { now: NOW }).data;
+    expect(d.summary.soldProgram).toMatchObject({ leadid: "L_down", journeytype: "downgrade", status: "pending", applied: false, family: "CPM" });
+    expect(d.summary.downgradeRequests).toEqual([expect.objectContaining({ leadid: "L_down", pending: true, status: "pending" })]);
+    expect(d.counts.pendingDowngrades).toBe(1);
+    expect(d.summary.headline).toContain("1 downgrade request pending");
+    expect(d.summary.nextStep).toMatch(/A downgrade request is registered and not applied yet \(lead L_down, pending\)/);
+    expect(d.summary.salesLeads.map((l) => l.leadid)).toEqual(["L_rej", "L_down", "L_cpm"]); // newest first
+  });
+
+  test("downgrade applied once its target journey purchase exists; no leads -> escalate to sales", () => {
+    const lead = { id: "L_down", journey: "J_CPM", journeytype: "downgrade", status: "Approved", purchasedate: "2026-11-01T00:00:00Z", downgradetoparticipantjourneyproductid: "pj_new" };
+    const d = PC.project({ pmd: { activejourney: "J_CPM" }, pjps: [{ id: "pj_new", journeyref: ref("journey/J_CPM"), journeystatus: "ongoing" }], journeys: JOURNEYS, leads: [lead] }, { now: NOW }).data;
+    expect(d.summary.downgradeRequests[0]).toMatchObject({ applied: true, pending: false });
+    const n = PC.project({ pmd: { activejourney: "J_CPM" }, pjps: [], journeys: JOURNEYS, leads: [] }, { now: NOW }).data;
+    expect(n.summary.headline).toContain("no sales lead");
+    expect(n.summary.nextStep).toMatch(/No sales lead on record — escalate to sales/);
+    expect(n.summary.salesVsSystem).toBe("unknown");
+  });
+
+  test("load reads salesleads by profileid and keeps only the allow-list", async () => {
+    const db = makeFirestore({
+      "participant metadata": { P1: { activejourney: "J_BIG" } },
+      journey: Object.fromEntries(JOURNEYS.map((j) => [j.id, j])),
+      salesleads: { L_cpm: { ...LEAD_CPM, profileid: "P1" }, L_other: { journey: "J_BIG", journeytype: "new", profileid: "P9" } },
+    });
+    installFirebaseMocks({ dbs: { default: db } });
+    const r = await require(TOOL).handler({ profileid: "P1" }, { now: NOW, participant: { profileid: "P1" } });
+    expect(r.data.summary.salesLeads.map((l) => l.leadid)).toEqual(["L_cpm"]);
+    expect(r.data.summary.salesVsSystem).toBe("mismatch");
+    expect(JSON.stringify(r.data)).not.toMatch(/9999999999|sangita@example\.com|354000/);
+  });
+});

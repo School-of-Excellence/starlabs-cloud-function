@@ -149,7 +149,7 @@ const C = Object.freeze({
   SERIES: { db: "default", name: "series" },
   BIG_AGGREGATE_LEVEL: { db: "default", name: "big aggregate level" },
   BIG_LEVEL: { db: "default", name: "biglevel" },
-  SALES_LEADS: { db: "default", name: "salesleads" }, // purchase reads ONLY initialpaymentapproved
+  SALES_LEADS: { db: "default", name: "salesleads" }, // purchase reads ONLY initialpaymentapproved; programCheck only LEAD_FIELDS (journey, type, label, status, dates, links — no amounts / contact / billing / notes)
   BUFFERMIX: { db: "default", name: "buffermix archive" }, // master curated playlists
   SOLAR_VOICE_PLAYLIST: { db: "default", name: "solar voice playlist" },
   CONTENT_URLS: { db: "default", name: "content_urls" },

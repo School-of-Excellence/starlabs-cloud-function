@@ -29,6 +29,7 @@
 const { C, docsOf, docById, stripHidden } = require("../collection");
 const { envelope, emptyEnvelope, parseOptions, PARTICIPANT_INPUT_SCHEMA, toIso, refId, normalizeStatus, plural } = require("../envelope");
 const { familyOfDoc } = require("./purchase");
+const { programOfLabel } = require("./finance");
 
 const BIG_TEXT = /(^|[^a-z])b[i!]g([^a-z]|$)/i;
 const LIVE_JOURNEY = new Set(["initiated", "ongoing"]);
@@ -51,7 +52,47 @@ function programOf(pmd, pjps, journeys) {
   return info ? { ...info, source } : null;
 }
 
-const EMPTY = "No participant metadata or journey purchase on record for this profile.";
+/**
+ * Sales record = salesleads where profileid (written by the Sales CRM sync, service.js updateSalesLead). Only LEAD_FIELDS
+ * leave (no amounts, phone, email, billing or notes).
+ *   status: null = pending, "Approved" / "Rejected" (saleslead screen).
+ *   applied: a participantjourneyproduct has salesleadsref -> this lead, or is the lead's participantjourneyproductid /
+ *     upgradeto… / downgradeto… — i.e. onboarding (create-watson-profile) has processed it.
+ *   soldProgram: newest lead not rejected, with a journey, journeytype new | upgrade | downgrade.
+ *   downgradeRequests: every downgrade lead; pending = not rejected and not applied yet.
+ */
+const LEAD_FIELDS = Object.freeze(["journey", "journeytype", "purchaselabel", "status", "statusupdateddate", "purchasedate", "date",
+  "salespersonname", "addons", "participantjourneyproductid", "upgradefromparticipantjourneyproductid", "upgradetoparticipantjourneyproductid",
+  "downgradefromparticipantjourneyproductid", "downgradetoparticipantjourneyproductid", "downgradetonewpurchase"]);
+const pickLead = (l) => Object.fromEntries([["id", l.id], ...LEAD_FIELDS.filter((k) => l[k] !== undefined).map((k) => [k, l[k]])]);
+const SOLD_TYPES = new Set(["new", "upgrade", "downgrade"]);
+const lower = (v) => (v == null || v === "" ? null : String(v).trim().toLowerCase());
+
+/** Allow-listed view of the participant's sales leads, newest first. Pure. */
+function salesLeadsOf(leads, pjps, journeys) {
+  const appliedIds = new Set(pjps.map((j) => refId(j.salesleadsref)).filter(Boolean));
+  const pjpIds = new Set(pjps.map((j) => j.id));
+  return (leads || []).map(pickLead).map((l) => {
+    const links = {
+      participantjourneyproductid: l.participantjourneyproductid ?? null,
+      upgradefromparticipantjourneyproductid: l.upgradefromparticipantjourneyproductid ?? null,
+      upgradetoparticipantjourneyproductid: l.upgradetoparticipantjourneyproductid ?? null,
+      downgradefromparticipantjourneyproductid: l.downgradefromparticipantjourneyproductid ?? null,
+      downgradetoparticipantjourneyproductid: l.downgradetoparticipantjourneyproductid ?? null,
+      downgradetonewpurchase: l.downgradetonewpurchase ?? null,
+    };
+    const toIds = [links.participantjourneyproductid, links.upgradetoparticipantjourneyproductid, links.downgradetoparticipantjourneyproductid].filter(Boolean);
+    return {
+      leadid: l.id, date: toIso(first(l.purchasedate, l.date)), journeytype: lower(l.journeytype),
+      status: lower(l.status) || "pending", statusupdateddate: toIso(l.statusupdateddate),
+      journey: journeyInfo(refId(l.journey), journeys), purchaselabel: l.purchaselabel ?? null, labelProgram: programOfLabel(l.purchaselabel),
+      salesperson: l.salespersonname ?? null, addons: Array.isArray(l.addons) ? l.addons.length : 0,
+      applied: appliedIds.has(l.id) || toIds.some((id) => pjpIds.has(id)), links,
+    };
+  }).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+}
+
+const EMPTY = "No participant metadata, journey purchase or sales lead on record for this profile.";
 const check = (marker, present, detail, effect) => ({ marker, present: !!present, detail: detail ?? null, effect });
 
 /** Pure projection. raw = { pmd, pjps[], journeys[], cohorts[], invitations[], arenas[], emails[], pushes[] } */
@@ -60,8 +101,16 @@ function project(raw, opts = {}) {
   const pmd = stripHidden(raw.pmd) || null;
   const journeys = new Map((raw.journeys || []).map((j) => [j.id, j]));
   const pjps = raw.pjps || [];
-  if (!pmd && !pjps.length) return emptyEnvelope(EMPTY, now, { verdict: "unknown_program" });
+  if (!pmd && !pjps.length && !(raw.leads || []).length) return emptyEnvelope(EMPTY, now, { verdict: "unknown_program" });
   const program = programOf(pmd, pjps, journeys);
+
+  const leads = salesLeadsOf(raw.leads, pjps, journeys);
+  const sold = leads.find((l) => l.status !== "rejected" && SOLD_TYPES.has(l.journeytype) && l.journey) || null;
+  const soldProgram = sold ? { leadid: sold.leadid, journeytype: sold.journeytype, status: sold.status, applied: sold.applied, date: sold.date, purchaselabel: sold.purchaselabel, ...sold.journey } : null;
+  const salesVsSystem = soldProgram?.family && program?.family ? (soldProgram.family === program.family ? "match" : "mismatch") : "unknown";
+  const downgradeRequests = leads.filter((l) => l.journeytype === "downgrade").map((l) => ({ ...l, pending: l.status !== "rejected" && !l.applied }));
+  const pendingDowngrades = downgradeRequests.filter((l) => l.pending);
+  const soldName = soldProgram ? soldProgram.journeyname || soldProgram.purchaselabel || soldProgram.journeyid : null;
 
   const active = journeyInfo(refId(pmd?.activejourney), journeys);
   const last = journeyInfo(refId(pmd?.lastcompletedjourney), journeys);
@@ -97,13 +146,24 @@ function project(raw, opts = {}) {
 
   let verdict, next;
   if (!program) { verdict = "unknown_program"; next = "No active or last journey on record — escalate to confirm the program bought (purchase / finance / sales)."; }
-  else if (program.family === "BiG") { verdict = "big_journey_assigned"; next = "The system journey itself is B!G. If they bought another program, the journey mapping is wrong: compare with finance (Watson purchase) and the sales record, then correct the journey."; }
+  else if (program.family === "BiG") {
+    verdict = "big_journey_assigned";
+    next = salesVsSystem === "mismatch"
+      ? `The system journey is B!G but sales sold ${soldName} (${soldProgram.atcmodel || soldProgram.family}, ${soldProgram.journeytype}) — the journey mapping is wrong: correct the journey to the one sold.`
+      : "The system journey itself is B!G. If they bought another program, the journey mapping is wrong: compare with finance (Watson purchase) and the sales record, then correct the journey.";
+  }
   else if (present.length) { verdict = "non_big_with_big_markers"; next = `Program is ${program.atcmodel || program.family}; the B!G markers below are why they look / hear B!G — the concerned team removes or corrects them.`; }
   else { verdict = "no_big_markers"; next = "No B!G marker in StarLabs — check WhatsApp (communication) and the Watson purchase (finance)."; }
+  if (pendingDowngrades.length) next += ` A downgrade request is registered and not applied yet (lead ${pendingDowngrades.map((l) => l.leadid).join(", ")}, ${pendingDowngrades[0].status}).`;
+  if (!leads.length) next += " No sales lead on record — escalate to sales to confirm the program sold.";
 
+  const salesText = soldProgram
+    ? ` · sales: ${soldName} (${soldProgram.atcmodel || soldProgram.family}, ${soldProgram.journeytype}, ${soldProgram.status})${salesVsSystem === "mismatch" ? " ≠ system" : ""}`
+    : " · no sales lead";
   const progText = program ? `${program.journeyname || program.journeyid} (${program.atcmodel || program.family}; from ${program.source})` : "none";
   const headline = `Program: ${progText} · ${present.length ? `B!G markers: ${present.map((i) => i.marker).join(", ")}` : "no B!G markers"}` +
-    (metadataVsPurchase ? " · activejourney ≠ live purchase" : "") + ` · ${verdict}`;
+    (metadataVsPurchase ? " · activejourney ≠ live purchase" : "") + salesText +
+    (pendingDowngrades.length ? ` · ${plural(pendingDowngrades.length, "downgrade request")} pending` : "") + ` · ${verdict}`;
 
   return envelope({
     now,
@@ -113,10 +173,12 @@ function project(raw, opts = {}) {
       programRule: "program = journey.atcmodel of participant metadata.activejourney, else the live purchase, else lastcompletedjourney (journey name when atcmodel is empty)",
       activejourney: active, lastcompletedjourney: last, metadataVsPurchase,
       purchasedPrograms: purchased,
+      soldProgram, salesVsSystem, downgradeRequests, salesLeads: leads,
       customerstatus: pmd?.customerstatus ?? null,
     },
     counts: {
       total: items.length, bigMarkers: present.length, purchases: purchased.length, bigPurchases: bigPurchases.length,
+      salesLeads: leads.length, pendingDowngrades: pendingDowngrades.length,
       bigCohorts: cohorts.length, bigInvitations: invitations.length, arenaParticipations: arenas.length, bigMessages: messages.length,
     },
     items,
@@ -125,10 +187,11 @@ function project(raw, opts = {}) {
 
 async function load(profileid, opts = {}, ctx = {}) {
   const uid = ctx.participant?.uid || null;
-  const [pmd, pjps, journeys, byPid, byUid, invitations, arenas, emails, pushes] = await Promise.all([
+  const [pmd, pjps, journeys, leads, byPid, byUid, invitations, arenas, emails, pushes] = await Promise.all([
     docById(C.PMD, profileid),
     docsOf(C.PJP, (c) => c.where("profileid", "==", profileid)),
     docsOf(C.JOURNEY).catch(() => []),
+    docsOf(C.SALES_LEADS, (c) => c.where("profileid", "==", profileid)).then((ls) => ls.map(pickLead)).catch(() => []),
     docsOf(C.BIG_COHORTS, (c) => c.where("participantidlist", "array-contains", profileid)).catch(() => []),
     uid ? docsOf(C.BIG_COHORTS, (c) => c.where("members", "array-contains", uid)).catch(() => []) : [],
     docsOf(C.BIG_INVITATION, (c) => c.where("profileid", "==", profileid)).catch(() => []),
@@ -136,17 +199,17 @@ async function load(profileid, opts = {}, ctx = {}) {
     docsOf(C.EMAIL_ARCHIVE, (c) => c.where("profileid", "==", profileid)).catch(() => []),
     docsOf(C.NOTIFICATION_RECORD, (c) => c.where("profileid", "array-contains", profileid)).catch(() => []),
   ]);
-  if (!pmd && !pjps.length) return emptyEnvelope(EMPTY, parseOptions(opts).now, { verdict: "unknown_program" });
+  if (!pmd && !pjps.length && !leads.length) return emptyEnvelope(EMPTY, parseOptions(opts).now, { verdict: "unknown_program" });
   const seen = new Set();
   const cohorts = [...byPid, ...byUid].filter((c) => (seen.has(c.id) ? false : seen.add(c.id)));
-  return project({ pmd, pjps, journeys, cohorts, invitations, arenas, emails, pushes }, opts);
+  return project({ pmd, pjps, journeys, leads, cohorts, invitations, arenas, emails, pushes }, opts);
 }
 
 module.exports = Object.freeze({
   name: "programCheck",
-  description: "Which program the system puts the participant in (journey.atcmodel: B!G | LYL | uP! | CPM | …, from activejourney, else the live purchase, else lastcompletedjourney) and every B!G marker on their record with what it does: B!G active / last journey (B!G participant lists), B!G purchase, B!G cohort membership, B!G invitations, arena participation, B!G-titled emails / push. verdict big_journey_assigned | non_big_with_big_markers | no_big_markers | unknown_program, with the next step. Use for 'I am X, not B!G, but I get B!G messages / my journey shows B!G'. Watson purchase: use finance; WhatsApp: use communication.",
+  description: "Which program the system puts the participant in (journey.atcmodel: B!G | LYL | uP! | CPM | …, from activejourney, else the live purchase, else lastcompletedjourney) and every B!G marker on their record with what it does: B!G active / last journey (B!G participant lists), B!G purchase, B!G cohort membership, B!G invitations, arena participation, B!G-titled emails / push. Plus the sales record (salesleads, allow-listed fields only): soldProgram (journey sold, new / upgrade / downgrade, approved / pending / rejected, applied by onboarding or not), salesVsSystem match | mismatch | unknown, and downgradeRequests (pending = not rejected, not applied). verdict big_journey_assigned | non_big_with_big_markers | no_big_markers | unknown_program, with the next step. Use for 'I am X, not B!G, but I get B!G messages / my journey shows B!G'. Watson purchase: use finance; WhatsApp: use communication.",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.PMD.name, C.PJP.name, C.JOURNEY.name, C.BIG_COHORTS.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.EMAIL_ARCHIVE.name, C.NOTIFICATION_RECORD.name],
+  sources: [C.PMD.name, C.PJP.name, C.JOURNEY.name, C.SALES_LEADS.name, C.BIG_COHORTS.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.EMAIL_ARCHIVE.name, C.NOTIFICATION_RECORD.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
-  load, project, programOf,
+  load, project, programOf, salesLeadsOf, pickLead, LEAD_FIELDS,
 });
