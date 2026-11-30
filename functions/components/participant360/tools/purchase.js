@@ -16,6 +16,8 @@ const {
 } = require("../envelope");
 const { datesOf } = require("../delivery");
 const { statusOf } = require("./eiflixAccess");
+const { ATCMODEL_FAMILY, JOURNEY_FAMILIES, familyOfDoc } = require("../program");
+const { bigCheckOf, loadBigRaw } = require("../bigCheck");
 
 const ACTIVE_JOURNEY_STATUS = new Set(["initiated", "ongoing"]);
 /** Product statuses with their own count; everything else (a typo, a new value) lands in `other`. */
@@ -153,7 +155,7 @@ const STATUS_RANK = { ongoing: 0, initiated: 1, completed: 2 };
  */
 function eligibleProductsOf(pmd, activeJourneyId, catalog, psps) {
   const journeys = catalog?.journeys || [], products = catalog?.products || [];
-  const basisId = pmd?.activejourney || activeJourneyId || pmd?.lastcompletedjourney || null;
+  const basisId = refId(pmd?.activejourney) || activeJourneyId || refId(pmd?.lastcompletedjourney) || null;
   const basis = basisId ? journeys.find((j) => j.id === basisId) || null : null;
   const addonNames = Array.isArray(basis?.addonproducts) ? basis.addonproducts.map((s) => String(s).trim()).filter(Boolean) : [];
   const upgradeNames = Array.isArray(basis?.journeyupgrades) ? basis.journeyupgrades.map((s) => String(s).trim()).filter(Boolean) : [];
@@ -184,29 +186,8 @@ function eligibleProductsOf(pmd, activeJourneyId, catalog, psps) {
 
 /**
  * Journey family / program for reply wording (LYL vs BiG, Query 3 #11710; CPM vs B!G, #11988).
- * 1. journey.atcmodel — the program the app itself uses: "B!G" | "LYL" | "uP!" | "CPM" | other models (CI,
- *    Expanding Horizon, SLD, A&H ATC). The B!G screens pick participants with journey where atcmodel == "B!G"
- *    (big-cohorts.component.ts:108); the coach health dashboard tiers on it (health-score.engine normalizeTier).
- * 2. Else the journey NAME (the journey doc's `type` is DFU | NDFU | "Eco system", not the program).
- * First match wins; anything else is "other" (the reply then uses the generic wording). `type` / `atcmodel` returned as-is.
+ * The rule (journey.atcmodel first, else the journey name) lives in ../program.js, shared with finance and bigCheck.
  */
-const ATCMODEL_FAMILY = Object.freeze({ "b!g": "BiG", big: "BiG", lyl: "LYL", "up!": "uP", up: "uP", cpm: "CPM", ftm: "FTM" });
-const JOURNEY_FAMILIES = Object.freeze([
-  { family: "BiG", re: /(^|[^a-z])b[i!]g([^a-z]|$)/i },
-  { family: "LYL", re: /(^|[^a-z])lyl([^a-z]|$)|launch\s*your\s*legacy/i },
-  { family: "CPM", re: /(^|[^a-z])cpm([^a-z]|$)/i },
-  { family: "FTM", re: /(^|[^a-z])ftm([^a-z]|$)/i },
-  { family: "uP", re: /(^|\s)uP!?(\s|$)/ },
-]);
-
-function familyOfDoc(doc) {
-  const atcmodel = typeof doc?.atcmodel === "string" && doc.atcmodel.trim() ? doc.atcmodel.trim() : null;
-  if (atcmodel) return { family: ATCMODEL_FAMILY[atcmodel.toLowerCase()] || "other", atcmodel, matchedBy: "journey.atcmodel" };
-  const name = docName(doc);
-  const hit = name ? JOURNEY_FAMILIES.find((f) => f.re.test(name)) : null;
-  return { family: hit ? hit.family : "other", atcmodel: null, matchedBy: hit ? "journey name" : null };
-}
-
 function journeyFamilyOf(journeyid, catalog, names) {
   if (!journeyid) return { family: null, journeyid: null, journeyname: null, journeytype: null, atcmodel: null, matchedBy: null };
   const doc = (catalog?.journeys || []).find((j) => j.id === journeyid) || names?.get?.(`journey/${journeyid}`) || null;
@@ -214,7 +195,16 @@ function journeyFamilyOf(journeyid, catalog, names) {
   return { family: f.family, journeyid, journeyname: docName(doc), journeytype: doc?.type ?? null, atcmodel: f.atcmodel, matchedBy: f.matchedBy };
 }
 
-/** Pure projection. raw = { pmd, pjps[], psps[], names: Map(path -> doc), catalog?: { journeys[], products[] } } */
+/** journeyFamily + where it came from -> bigCheck (markers, sales record, verdict). pmd must be stripHidden already. */
+function programCheckOf(pmd, raw, family, eligible) {
+  const program = family?.journeyid ? { ...family, source: eligible?.basisJourney?.source ?? null } : null;
+  return bigCheckOf({ pmd, pjps: raw.pjps || [], journeys: raw.catalog?.journeys || [], ...(raw.big || {}) }, program);
+}
+
+/**
+ * Pure projection. raw = { pmd, pjps[], psps[], names: Map(path -> doc), catalog?: { journeys[], products[] },
+ * big?: { leads[], cohorts[], invitations[], arenas[], emails[], pushes[] } (bigCheck.loadBigRaw) }
+ */
 function project(raw, opts = {}) {
   const { limit, since, now } = parseOptions(opts);
   const pmd = stripHidden(raw.pmd);
@@ -236,6 +226,9 @@ function project(raw, opts = {}) {
   let head = headline(active, past, unlinked, total, journeys.length);
   if (status.isActive === false) head += ` · participant ${status.customerstatus} (EiFlix restricted; last journey ${status.lastcompletedjourney ?? "none"})`;
   if (mismatch.length) head += ` · plan ≠ event: ${mismatch.map((p) => `${p.productname || p.participantproductid} planned ${p.planMonth}, event ${p.eventMonth}`).join("; ")}`;
+  // programCheck (#11988, was its own tool): program = journeyFamily above, plus B!G markers and the sales record
+  const pc = programCheckOf(pmd, raw, family, eligible);
+  head += ` · ${pc.headlinePart}`;
   if (eligible.basisJourney) {
     head += !eligible.configured ? ` · no add-ons / upgrades configured for ${eligible.basisJourney.name || eligible.basisJourney.journeyid}`
       : eligible.notYetHeld.length ? ` · can add: ${eligible.notYetHeld.join(", ")}` : " · holds every configured add-on";
@@ -258,6 +251,7 @@ function project(raw, opts = {}) {
       higherorderpurchase: pmd?.higherorderpurchase ?? null,
       eligibleProducts: eligible,
       journeyFamily: family,
+      programCheck: pc.block,
     },
     counts: {
       total, initiated: tj.initiated || 0, ongoing: tj.ongoing || 0, completed: tj.completed || 0, upgraded: tj.upgraded || 0, cancelled: tj.cancelled || 0,
@@ -266,18 +260,32 @@ function project(raw, opts = {}) {
       productsInitiated: tp.initiated || 0, productsNotStarted: tp.not_started || 0, productsCancelled: tp.cancelled || 0, productsOther: otherCount(tp),
       addons: allProducts.filter((p) => p.kind === "addon").length,
       unlinkedProducts: unlinked, missingEnrollments: tp.missing_enrollment || 0, planEventMismatch: mismatch.length,
+      ...pc.counts,
     },
     items: journeys,
   });
 }
 
-async function load(profileid, opts = {}) {
-  const [pmd, pjps, psps] = await Promise.all([
+const EMPTY = "No journey purchase on record for this profile.";
+
+async function load(profileid, opts = {}, ctx = {}) {
+  const [pmd, pjps, psps, big] = await Promise.all([
     docById(C.PMD, profileid),
     docsOf(C.PJP, (c) => c.where("profileid", "==", profileid)),
     docsOf(C.PSP, (c) => c.where("profileid", "==", profileid)),
+    loadBigRaw(profileid, ctx.participant?.uid || null),
   ]);
-  if (!pjps.length && !psps.length) return emptyEnvelope("No journey purchase on record for this profile.", parseOptions(opts).now);
+  if (!pjps.length && !psps.length) {
+    // no purchase, but participant metadata / sales leads / B!G markers can still say which program and why B!G
+    if (!pmd && !big.leads.length) return emptyEnvelope(EMPTY, parseOptions(opts).now);
+    const journeys = await docsOf(C.JOURNEY).catch(() => []);
+    const clean = stripHidden(pmd);
+    const basisId = refId(clean?.activejourney) || refId(clean?.lastcompletedjourney) || null;
+    const family = journeyFamilyOf(basisId, { journeys }, null);
+    const source = refId(clean?.activejourney) ? "activejourney" : basisId ? "lastcompletedjourney" : null;
+    const pc = programCheckOf(clean, { pjps: [], catalog: { journeys }, big }, family, { basisJourney: basisId ? { source } : null });
+    return emptyEnvelope(`${EMPTY} · ${pc.headlinePart}`, parseOptions(opts).now, { journeyFamily: family, programCheck: pc.block }, pc.counts);
+  }
   const refs = [];
   for (const j of pjps) { refs.push(j.journeyref, j.salesleadsref); for (const pp of j.participantproducts || []) refs.push(pp.productref); }
   for (const e of psps) refs.push(e.productref, e.packageref, e.eventref); // eventref -> event / queue dates
@@ -287,14 +295,15 @@ async function load(profileid, opts = {}) {
     docsOf(C.JOURNEY).catch(() => []),
     docsOf(C.PRODUCTS).catch(() => []),
   ]);
-  return project({ pmd, pjps, psps, names, catalog: { journeys, products } }, opts);
+  return project({ pmd, pjps, psps, names, catalog: { journeys, products }, big }, opts);
 }
 
 module.exports = Object.freeze({
   name: "purchase",
-  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. Each product also carries its dates on the shared rule: planMonth (tentativestart), deliveryDate (eventref), planMatchesEvent and effectiveDelivery (event dates when approved for an event, else the plan month); summary.participant / eiflixRestricted (customerstatus !== active). NOT for amounts paid or EMI (use finance) or the delivery steps of the running product (use activeProduct).",
+  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. Each product also carries its dates on the shared rule: planMonth (tentativestart), deliveryDate (eventref), planMatchesEvent and effectiveDelivery (event dates when approved for an event, else the plan month); summary.participant / eiflixRestricted (customerstatus !== active). summary.journeyFamily = the program (journey.atcmodel: B!G | LYL | uP! | CPM | … of activejourney, else the active purchase, else lastcompletedjourney). summary.programCheck = why they look / hear B!G: every B!G marker (B!G active / last journey, B!G purchase, B!G cohort, B!G invitations, arena participation, B!G-titled emails / push) with what it does, the sales record (salesleads, allow-listed fields only): soldProgram (new / upgrade / downgrade, approved / pending / rejected, applied or not), salesVsSystem match | mismatch | unknown, downgradeRequests (pending = not rejected, not applied), and verdict big_journey_assigned | non_big_with_big_markers | no_big_markers | unknown_program with nextStep — use for 'I am X, not B!G, but I get B!G messages / my journey shows B!G'. NOT for amounts paid or EMI (use finance), WhatsApp (use communication) or the delivery steps of the running product (use activeProduct).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name, C.SALES_LEADS.name, C.EVENT_COLLECTION.name, C.QUEUE_GENERATION.name],
-  handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
+  sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name, C.SALES_LEADS.name, C.EVENT_COLLECTION.name, C.QUEUE_GENERATION.name,
+    C.BIG_COHORTS.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.EMAIL_ARCHIVE.name, C.NOTIFICATION_RECORD.name],
+  handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
   load, project, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, familyOfDoc, JOURNEY_FAMILIES, ATCMODEL_FAMILY,
 });

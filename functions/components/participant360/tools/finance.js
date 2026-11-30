@@ -14,7 +14,7 @@
  *        the Watson profile screen); a DOWNGRADE stamps "downgrade" + cancelled on the OLD purchase. So "upgrade" /
  *        "downgrade" mean "upgraded / downgraded FROM this", never "this is the upgrade".)
  *     product = the sales lead's free-text purchaselabel — no journey id / atcmodel is stored in Watson, so the
- *       program (purchases[].program) is matched on that label (purchase.JOURNEY_FAMILIES).
+ *       program (purchases[].program) is matched on that label (../program.js JOURNEY_FAMILIES).
  *     status: "Fully Paid" | "due", cancelled, installmentamount, installmentstartmonth "YYYY-MM", paymentday,
  *     installmentsData[], purchasedate ("YYYY-MM-DD") / purchasedate_ts, salesperson }
  *   ParticipantPayments { receipt (amount received incl. GST), fee, gst, date / paymentdate, type, p_type,
@@ -39,13 +39,8 @@ const {
   toIso, toDay, daysUntil, refId, normalizeStatus, newestFirst, sinceFilter, tally,
 } = require("../envelope");
 const watsonApi = require("../watsonApi");
-const { JOURNEY_FAMILIES } = require("./purchase");
-
-/** Program of a Watson purchase from its label (Watson stores no journey id / atcmodel). */
-function programOfLabel(label) {
-  const hit = label ? JOURNEY_FAMILIES.find((f) => f.re.test(String(label))) : null;
-  return { family: label ? (hit ? hit.family : "other") : null, matchedBy: hit ? "product label" : null };
-}
+// Program of a Watson purchase from its label (Watson stores no journey id / atcmodel) — shared rule, ../program.js
+const { programOfLabel } = require("../program");
 
 /** current_journey candidate | upgraded_from | downgraded_from | addon | cancelled — see the header. */
 function roleOf(pu, cancelled) {

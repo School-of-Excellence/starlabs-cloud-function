@@ -39,7 +39,6 @@ const TOOLS = Object.freeze([
   require("./tools/systemBilling"),
   require("./tools/profileAuthentication"),
   require("./tools/crashes"),
-  require("./tools/programCheck"),
 ]);
 const BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 const ALLOWED_ROLES = Object.freeze(["admin", "ah", "developer"]);
