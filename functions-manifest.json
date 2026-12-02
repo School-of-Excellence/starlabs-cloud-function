@@ -333,6 +333,22 @@
       "codebase": "default"
     },
     {
+      "name": "eiflixAffiliatePaymentToCrm",
+      "type": "onDocumentCreated",
+      "file": "components/eiflix-affiliate-crm.js",
+      "triggerPath": "workshoppaymentlog/{paymentid}",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
+      "name": "eiflixAffiliateSignupToCrm",
+      "type": "onDocumentCreated",
+      "file": "components/eiflix-affiliate-crm.js",
+      "triggerPath": "new_user_data/{docid}",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
       "name": "eiflixtouchpointslack",
       "type": "onDocumentCreated",
       "file": "components/workshop.js",

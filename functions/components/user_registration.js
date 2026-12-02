@@ -9,6 +9,7 @@ const https = require('https'); // HTTP Request/Response
 var IncomingWebhook = require('@slack/client').IncomingWebhook;
 const axios = require('axios');
 const { defineSecret } = require("firebase-functions/params");
+const eiflixAffiliateCrm = require('./eiflix-affiliate-crm');
 
 // Shared secret the Sales CRM personProfileWebhook checks on every request.
 // Lives in Cloud Secret Manager: firebase functions:secrets:set SALESCRM_WEBHOOK_SECRET
@@ -298,6 +299,21 @@ exports.verifyEmailOTPNewUsers = onCall(
         // at 2048 characters
         if (typeof completeurl === 'string' && completeurl.trim() !== '') {
           userData.completeurl = completeurl.trim().slice(0, 2048);
+        }
+        // A&H affiliate link (2026-12-02) — optional: affiliatecode, affiliateentryurl, affiliateworkshopid,
+        // affiliatecapturedat, utm_* / fbclid. Only a code in the affiliate format is kept (else ignored), as
+        // `affiliatecode` + an `affiliate` map; eiflixAffiliateSignupToCrm then sends the sign-up to SalesCRM.
+        // An AH- code that arrived as `refferedprofile` (a web build older than this) is the affiliate's, never a
+        // friend's profile id. Never fails the sign-up.
+        try {
+          const aff = eiflixAffiliateCrm.readAffiliateSignup(request.data);
+          if (aff) {
+            userData.affiliatecode = aff.affiliatecode;
+            userData.affiliate = aff.affiliate;
+            if (aff.dropreferredprofile) userData.refferedprofile = null;
+          }
+        } catch (affError) {
+          console.error('verifyEmailOTPNewUsers: affiliate fields ignored:', affError.message);
         }
         await admin.firestore().collection('new_user_data').doc(profileid).set(userData);
         await otpDocRef.update({

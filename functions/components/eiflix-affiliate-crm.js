@@ -1,0 +1,559 @@
+/**
+ * EiFlix affiliate sign-ups and payments → SalesCRM `funnelpurchases` (2026-12-02).
+ *
+ * Someone opens an EiFlix link that carries an A&H affiliate code (…/web/workshop/<id>?ref=AH-NANDAK-QMS) and
+ * creates an account: they become a CRM lead locked to that affiliate at once. When they later pay for the
+ * workshop, the same order turns paid and the affiliate earns. Only sign-ups that carry an affiliate code are sent.
+ *
+ *   verifyEmailOTPNewUsers        stores the code on new_user_data: `affiliatecode` + `affiliate`
+ *                                 { code, how, from, entryurl, workshopid, capturedat, utm?, fbclid? }.
+ *   eiflixAffiliateSignupToCrm    c - new_user_data/{docid}: POST {BASE}/v1/purchases, status "pending",
+ *                                 metadata.event "signup". No abandonafterminutes, so the CRM makes the person and
+ *                                 the lead at once.
+ *   eiflixAffiliatePaymentToCrm   c - workshoppaymentlog/{paymentid} (settleWorkshopPayment writes it once per
+ *                                 payment): the same orderid, status "paid".
+ *
+ * orderid  "eiflix-<uid>-<workshopid or 'signup'>". The CRM keeps one order per orderid, so a resend is safe.
+ * BASE     fir-sample-aae4a → salesleadcrm, starlabs-test → salescrm-test-19. Any other project sends nothing.
+ * Key      Secret Manager SALESCRM_EIFLIX_KEY: a CRM per-system key, system "eiflix", scope purchases:write.
+ * Switch   classify/eiflixcrm { enabled: boolean, pipelineid: string }. Missing, not enabled, or no pipeline: nothing
+ *          is sent and the user doc says `off`.
+ * Outcome  new_user_data.affiliate.crm (the sign-up) and affiliate.crmpayments.<paymentid> (each payment):
+ *          { status: sent | failed | retrying | off | skipped, orderid, purchaseid, result, personid, leadid,
+ *            httpstatus, requestid, error, attempts, phonedropped, at }.
+ * Retries  A network error, 5xx, 408, 409 (the CRM's "two requests raced, send it again") or 429 is tried 3 times
+ *          here; then the function throws and Cloud Functions retries the event (retry: true) until the event is
+ *          MAX_RETRY_AGE_MS old, when it is recorded `failed`. Any other 4xx is final. A 400 that names the phone is
+ *          sent once more without the phone, so a number the CRM can't read never loses the lead.
+ *
+ * EiFlix's own friend referrals use ?ref= too (a profile id, kept as `refferedprofile`). A profile id never has a
+ * dash, so an `AH-` value there is an affiliate code from a web build older than this change: it is moved to
+ * `affiliatecode` and never kept as a referrer.
+ *
+ * The CRM side (salescrm-cloudfunction, affiliates-engine) captures a pending "eiflix" order whose metadata.event
+ * is "signup" as a form capture with no commission; a paid order earns as any paid funnel purchase.
+ */
+const process = require("process");
+const admin = require("firebase-admin");
+const axios = require("axios");
+const { FieldValue } = require("firebase-admin/firestore");
+const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { defineSecret } = require("firebase-functions/params");
+
+const CRM_KEY = defineSecret("SALESCRM_EIFLIX_KEY");
+
+/** The CRM's affiliate code format (its CODE_RE), applied after trim + upper-case. */
+const CODE_RE = /^AH-[A-Z0-9][A-Z0-9-]{1,30}$/;
+const CRM_BASES = {
+  "fir-sample-aae4a": "https://us-central1-salesleadcrm.cloudfunctions.net/crmApi",
+  "starlabs-test": "https://us-central1-salescrm-test-19.cloudfunctions.net/crmApi",
+};
+const CONFIG_DOC = "classify/eiflixcrm";
+const NEW_USERS = "new_user_data";
+const WORKSHOPS = "workshopconfiguration";
+const SIGNUP_PRODUCT = "EiFlix sign-up";
+const SIGNUP_FORM = "EiFlix sign-up";
+const DEFAULT_PLATFORM = "eiflixweb";
+// The CRM keeps the first 30 metadata pairs, each up to 500 characters (crm-api-common flatMap).
+const METADATA_MAX_KEYS = 30;
+const METADATA_MAX_LEN = 500;
+// Metadata names the CRM reads with a meaning of its own: never filled from a user doc field.
+const METADATA_RESERVED = new Set(["ref", "test", "page"]);
+const ATTEMPT_DELAYS_MS = [0, 2000, 6000];
+const REQUEST_TIMEOUT_MS = 15000;
+const MAX_RETRY_AGE_MS = 6 * 60 * 60 * 1000;
+const RETRY_STATUSES = new Set([408, 409, 429]);
+const DOC_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const UTM_KEY_RE = /^utm_[a-z0-9_]{1,40}$/;
+
+const crmBaseFor = (projectId) => CRM_BASES[projectId] || null;
+const isPlain = (v) => !!v && typeof v === "object" && !Array.isArray(v) && typeof v.toDate !== "function";
+
+/** A trimmed, capped string from a string, number or boolean; null for anything else or blank. */
+function text(v, max = METADATA_MAX_LEN) {
+  if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") return null;
+  const s = String(v).trim();
+  return s ? s.slice(0, max) : null;
+}
+
+/** A document id usable in an orderid and a doc path, or null. */
+const docId = (v) => (typeof v === "string" && DOC_ID_RE.test(v.trim()) ? v.trim() : null);
+
+/** An A&H affiliate code, trimmed and upper-cased, or null when it isn't one. */
+function normaliseAffiliateCode(raw) {
+  if (typeof raw !== "string") return null;
+  const code = raw.trim().toUpperCase();
+  return CODE_RE.test(code) ? code : null;
+}
+
+/** The workshop id in an EiFlix workshop link (…/workshop/<id>…), or null. */
+function workshopIdFromUrl(url) {
+  if (typeof url !== "string") return null;
+  const m = /\/workshop\/([A-Za-z0-9_-]{6,128})(?:[/?#]|$)/.exec(url);
+  return m ? m[1] : null;
+}
+
+/** An ISO time from an ISO string, epoch seconds or ms, a Date or a Firestore Timestamp; null otherwise. */
+function isoOf(v) {
+  if (v === undefined || v === null || v === "") return null;
+  let d = null;
+  if (v instanceof Date) d = v;
+  else if (typeof v === "object" && typeof v.toDate === "function") d = v.toDate();
+  else if (typeof v === "number") d = new Date(v < 1e12 ? v * 1000 : v);
+  else if (typeof v === "string") d = /^\d{9,13}$/.test(v.trim()) ? new Date(Number(v.trim()) < 1e12 ? Number(v.trim()) * 1000 : Number(v.trim())) : new Date(v);
+  return d && Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+/**
+ * The affiliate part of a verifyEmailOTPNewUsers request, or null when it carries no valid code.
+ * Request fields: affiliatecode, affiliateentryurl, affiliateworkshopid, affiliatecapturedat, utm_* (or a `utm`
+ * map), fbclid. Never throws on odd input; an invalid code is ignored.
+ * @returns {{affiliatecode: string, affiliate: object, dropreferredprofile: boolean}|null}
+ */
+function readAffiliateSignup(data) {
+  const d = isPlain(data) ? data : {};
+  let code = normaliseAffiliateCode(d.affiliatecode);
+  let from = code ? "affiliatecode" : null;
+  if (!code && typeof d.refferedprofile === "string" && /^\s*ah-/i.test(d.refferedprofile)) {
+    code = normaliseAffiliateCode(d.refferedprofile);
+    if (code) from = "refferedprofile";
+  }
+  if (!code) return null;
+
+  // The link that carried the code: the one the web sends, else the sign-up's complete URL when it holds the code.
+  const completeurl = text(d.completeurl, 2048);
+  const holdsCode = (url) => !!url && url.toUpperCase().includes(code);
+  const entryurl = text(d.affiliateentryurl, 2048) || (holdsCode(completeurl) ? completeurl : null);
+  const workshopid = docId(d.affiliateworkshopid) || workshopIdFromUrl(entryurl);
+
+  const utm = {};
+  const putUtm = (k, v) => {
+    const key = String(k).trim().toLowerCase();
+    const val = text(v, 300);
+    if (UTM_KEY_RE.test(key) && val && Object.keys(utm).length < 10 && !(key in utm)) utm[key] = val;
+  };
+  if (isPlain(d.utm)) Object.entries(d.utm).forEach(([k, v]) => putUtm(/^utm_/i.test(k) ? k : `utm_${k}`, v));
+  Object.keys(d).forEach((k) => { if (/^utm_/i.test(k)) putUtm(k, d[k]); });
+  const fbclid = text(d.fbclid, 500);
+
+  const affiliate = { code, how: "link", from, entryurl, workshopid, capturedat: isoOf(d.affiliatecapturedat) };
+  if (Object.keys(utm).length) affiliate.utm = utm;
+  if (fbclid) affiliate.fbclid = fbclid;
+  return { affiliatecode: code, affiliate, dropreferredprofile: from === "refferedprofile" };
+}
+
+const signupOrderId = (uid, workshopid) => `eiflix-${uid}-${workshopid || "signup"}`;
+
+/** { id, title, price } from a workshopconfiguration doc. price is in rupees, 0 when the workshop isn't paid. */
+function workshopInfo(id, data) {
+  if (!id || !isPlain(data)) return null;
+  const detail = isPlain(data.detailpage) ? data.detailpage : {};
+  const title = text(detail.title, 200) || text(data.title, 200) || text(data.name, 200);
+  const pm = isPlain(data.paymentmap) ? data.paymentmap : {};
+  const amount = Number(pm.amount);
+  const price = data.payment === true && Number.isFinite(amount) && amount > 0 ? Math.round(amount * 100) / 100 : 0;
+  return { id, title, price };
+}
+
+function splitName(name) {
+  const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+  return {
+    firstname: parts.length ? parts[0].slice(0, 60) : null,
+    lastname: parts.length > 1 ? parts.slice(1).join(" ").slice(0, 60) : null,
+  };
+}
+
+/** "+<country code> <number>" for the CRM, or null. A number written with its own + code keeps it. */
+function phoneWithCode(number, countryCode) {
+  const raw = text(number, 40);
+  if (!raw) return null;
+  if (raw.startsWith("+")) {
+    const own = raw.replace(/[^\d+ ]/g, "").replace(/\s+/g, " ").trim();
+    return own.replace(/\D/g, "").length >= 6 ? own : null;
+  }
+  const cc = String(countryCode ?? "").replace(/\D/g, "") || "91";
+  let digits = raw.replace(/\D/g, "").replace(/^0+/, "");
+  // An Indian number typed with its 91 in front of the 10 digits.
+  if (cc === "91" && digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+  return digits.length >= 6 ? `+${cc} ${digits}` : null;
+}
+
+/** The CRM contact fields of a new_user_data doc. */
+function contactOf(user) {
+  const out = {};
+  const email = text(user.email, 254);
+  if (email) out.email = email.toLowerCase();
+  const { firstname, lastname } = splitName(user.name);
+  if (firstname) out.firstname = firstname;
+  if (lastname) out.lastname = lastname;
+  const phone = phoneWithCode(user.phonenumber, user.countryCode);
+  if (phone) out.phone = phone;
+  const profileid = docId(user.profileid);
+  if (profileid) out.profileid = profileid;
+  return out;
+}
+
+/**
+ * A flat string map of at most METADATA_MAX_KEYS pairs, in the order given (the contract's names come first, so
+ * they are never the ones cut). Arrays become "a, b", times become ISO, maps and blanks are left out.
+ */
+function flatMetadata(pairs) {
+  const out = {};
+  for (const [k, v] of pairs) {
+    if (Object.keys(out).length >= METADATA_MAX_KEYS) break;
+    const key = text(k, 100);
+    if (!key || key in out) continue;
+    let s = null;
+    if (Array.isArray(v)) s = v.map((x) => text(x, 100)).filter(Boolean).join(", ") || null;
+    else if (v && typeof v === "object" && typeof v.toDate === "function") s = isoOf(v);
+    else s = text(v, METADATA_MAX_LEN);
+    if (s) out[key] = s.slice(0, METADATA_MAX_LEN);
+  }
+  return out;
+}
+
+const platformOf = (user) => (text(user.platform_name, 60) || DEFAULT_PLATFORM).toLowerCase();
+
+/** The rest of the sign-up doc as metadata pairs: lower-case names, sorted, nothing already sent or reserved. */
+function otherSignupFields(user) {
+  const skip = new Set(["affiliate", "affiliatecode", "uid", "created", "completeurl", "platform_name"]);
+  return Object.keys(user)
+    .filter((k) => !skip.has(k))
+    .map((k) => [k.toLowerCase(), user[k]])
+    .filter(([k, v]) => !METADATA_RESERVED.has(k) && !isPlain(v))
+    .sort(([a], [b]) => a.localeCompare(b));
+}
+
+/** POST /v1/purchases body for a new affiliate sign-up (status "pending", metadata.event "signup"). */
+function buildSignupBody({ user, uid, workshop, pipelineid, signedupat }) {
+  const a = isPlain(user.affiliate) ? user.affiliate : {};
+  const code = normaliseAffiliateCode(user.affiliatecode);
+  const amount = workshop ? workshop.price : 0;
+  const utm = isPlain(a.utm) ? a.utm : {};
+  const metadata = flatMetadata([
+    ["event", "signup"],
+    ["formname", SIGNUP_FORM],
+    ["affiliatecode", code],
+    ["affiliatehow", a.how || "link"],
+    ["eiflixuid", uid],
+    ["workshopid", workshop ? workshop.id : null],
+    ["entryurl", a.entryurl],
+    ["completeurl", user.completeurl],
+    ["platform", platformOf(user)],
+    ["signedupat", signedupat],
+    ...Object.entries(utm),
+    ["fbclid", a.fbclid],
+    ["affiliatecapturedat", a.capturedat],
+    ["affiliateworkshopid", a.workshopid !== (workshop ? workshop.id : null) ? a.workshopid : null],
+    ...otherSignupFields(user),
+  ]);
+  const body = {
+    orderid: signupOrderId(uid, workshop ? workshop.id : null),
+    status: "pending",
+    purchasedat: signedupat,
+    items: [{ product: (workshop && workshop.title) || SIGNUP_PRODUCT, productid: workshop ? workshop.id : null, quantity: 1, amount }],
+    amount,
+    currency: "INR",
+    ...contactOf(user),
+    pipelineid,
+    autocall: false,
+    metadata,
+  };
+  if (Object.keys(utm).length) body.utm = { ...utm };
+  return body;
+}
+
+/** The payment fields of a workshoppaymentlog doc: amount in rupees, the payment time as ISO. */
+function paymentInfo(log, paymentid, fallbackTime) {
+  const rupees = Number.isFinite(Number(log.amountRupees)) && log.amountRupees !== null && log.amountRupees !== ""
+    ? Number(log.amountRupees)
+    : Number(log.amount) / 100;
+  const p = isPlain(log.payment) ? log.payment : {};
+  return {
+    paymentid,
+    amount: Number.isFinite(rupees) ? Math.round(rupees * 100) / 100 : null,
+    currency: text(log.currency, 3) ? String(log.currency).trim().toUpperCase() : "INR",
+    paidat: isoOf(p.created_at) || isoOf(log.createdatiso) || isoOf(log.datetime) || isoOf(fallbackTime),
+    razorpayorderid: text(log.orderid, 200),
+    method: text(log.method, 60),
+    settledsource: text(log.settledsource, 60),
+  };
+}
+
+/** POST /v1/purchases body for a payment: the sign-up's orderid for that workshop, status "paid". */
+function buildPaymentBody({ user, uid, workshop, payment, pipelineid }) {
+  const a = isPlain(user.affiliate) ? user.affiliate : {};
+  const metadata = flatMetadata([
+    ["event", "payment"],
+    ["affiliatecode", normaliseAffiliateCode(user.affiliatecode)],
+    ["affiliatehow", a.how || "link"],
+    ["eiflixuid", uid],
+    ["workshopid", workshop.id],
+    ["platform", platformOf(user)],
+    ["paidat", payment.paidat],
+    ["razorpayorderid", payment.razorpayorderid],
+    ["paymentmethod", payment.method],
+    ["settledsource", payment.settledsource],
+  ]);
+  const amount = payment.amount === null ? workshop.price : payment.amount;
+  return {
+    orderid: signupOrderId(uid, workshop.id),
+    status: "paid",
+    paymentid: payment.paymentid,
+    paymentgateway: "razorpay",
+    purchasedat: payment.paidat,
+    items: [{ product: workshop.title || SIGNUP_PRODUCT, productid: workshop.id, quantity: 1, amount }],
+    amount,
+    currency: payment.currency,
+    // Contact + pipeline only matter when the sign-up never reached the CRM (an update keeps the first contact).
+    ...contactOf(user),
+    pipelineid,
+    autocall: false,
+    metadata,
+  };
+}
+
+/** What a CRM answer means: sent, retry, or final failure. */
+function outcomeOf(status, data) {
+  const d = isPlain(data) ? data : {};
+  if (status >= 200 && status < 300) return { ok: true, retryable: false, httpstatus: status, data: d, error: null, fields: null, requestid: d.requestid || null };
+  const err = isPlain(d.error) ? d.error : {};
+  const fields = isPlain(err.fields) ? err.fields : null;
+  const error = [text(err.code, 60) || `http ${status}`, text(err.message, 300), fields ? JSON.stringify(fields) : null]
+    .filter(Boolean).join(": ").slice(0, 1000);
+  return { ok: false, retryable: status >= 500 || RETRY_STATUSES.has(status), httpstatus: status, data: d, error, fields, requestid: d.requestid || null };
+}
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function postOnce(post, base, key, body) {
+  try {
+    const res = await post(`${base}/v1/purchases`, body, {
+      headers: { "Authorization": `Bearer ${key}`, "Content-Type": "application/json" },
+      timeout: REQUEST_TIMEOUT_MS,
+      validateStatus: () => true,
+    });
+    return outcomeOf(res.status, res.data);
+  } catch (e) {
+    return { ok: false, retryable: true, httpstatus: null, data: null, error: `network: ${[e.code, e.message].filter(Boolean).join(" ")}`.slice(0, 1000), fields: null, requestid: null };
+  }
+}
+
+/** Up to 3 tries on a retryable answer; a 400 that names the phone is sent once more without it. */
+async function sendToCrm(base, key, body, { post = axios.post, sleep = defaultSleep, delays = ATTEMPT_DELAYS_MS } = {}) {
+  let r = null;
+  let attempts = 0;
+  for (const wait of delays) {
+    if (wait) await sleep(wait);
+    attempts++;
+    r = await postOnce(post, base, key, body);
+    if (!r.retryable) break;
+  }
+  const phoneRejected = r.httpstatus === 400 && r.fields && Object.keys(r.fields).some((f) => /^(phone|mobile|phones)/.test(f));
+  if (phoneRejected && body.phone) {
+    const { phone, ...rest } = body;
+    attempts++;
+    r = await postOnce(post, base, key, rest);
+    return { ...r, attempts, phonedropped: true };
+  }
+  return { ...r, attempts, phonedropped: false };
+}
+
+/** The outcome kept on the user doc. */
+function crmRecord(orderid, r, { final = false } = {}) {
+  const d = r.data || {};
+  return {
+    status: r.ok ? "sent" : (r.retryable && !final ? "retrying" : "failed"),
+    orderid,
+    purchaseid: d.purchaseid || null,
+    result: d.result || null,
+    personid: d.personid || null,
+    leadid: d.leadid || null,
+    httpstatus: r.httpstatus,
+    requestid: r.requestid || null,
+    error: r.error || null,
+    attempts: r.attempts || 0,
+    phonedropped: !!r.phonedropped,
+    at: FieldValue.serverTimestamp(),
+  };
+}
+
+const note = (status, orderid, error) => ({ status, orderid: orderid || null, error, at: FieldValue.serverTimestamp() });
+
+const eventAgeMs = (event, now) => {
+  const t = Date.parse(event && event.time);
+  return Number.isFinite(t) ? now.getTime() - t : 0;
+};
+
+async function loadConfig(db) {
+  const snap = await db.doc(CONFIG_DOC).get();
+  const d = snap.exists ? snap.data() || {} : {};
+  return { enabled: d.enabled === true, pipelineid: text(d.pipelineid, 200) };
+}
+
+const configProblem = (config) => (!config.enabled ? `${CONFIG_DOC} is missing or not enabled` : (!config.pipelineid ? `${CONFIG_DOC} has no pipelineid` : null));
+
+async function loadWorkshop(db, id) {
+  if (!id) return null;
+  const snap = await db.collection(WORKSHOPS).doc(id).get();
+  return snap.exists ? workshopInfo(id, snap.data()) : null;
+}
+
+/** Save the CRM outcome; a retryable failure throws afterwards so Cloud Functions retries the event. */
+async function finish(ref, patch, orderid, r, event, now, label) {
+  const final = eventAgeMs(event, now) > MAX_RETRY_AGE_MS;
+  const rec = crmRecord(orderid, r, { final });
+  await ref.set({ affiliate: patch(rec) }, { merge: true });
+  console.log(`${label}: ${orderid} → ${rec.status}`, { httpstatus: rec.httpstatus, purchaseid: rec.purchaseid, requestid: rec.requestid, error: rec.error, attempts: rec.attempts });
+  if (rec.status === "retrying") throw new Error(`${label}: CRM not reached for ${orderid} (${rec.error}); the event will be retried`);
+  return rec;
+}
+
+/**
+ * new_user_data created → the CRM sign-up order. `deps` = { db, base, key, now, post?, sleep?, delays? }.
+ * @returns {Promise<{outcome: string, body?: object}>}
+ */
+async function handleSignup(event, deps) {
+  const { db, base, now } = deps;
+  const label = "eiflixAffiliateSignupToCrm";
+  const snap = event.data;
+  if (!snap) return { outcome: "no_data" };
+  if (!normaliseAffiliateCode((snap.data() || {}).affiliatecode)) return { outcome: "no_code" };
+  if (!base) {
+    console.log(`${label}: project ${process.env.GCLOUD_PROJECT} has no CRM; not sent`, snap.id);
+    return { outcome: "no_crm" };
+  }
+  const ref = snap.ref;
+  const config = await loadConfig(db);
+  const problem = configProblem(config);
+  if (problem) {
+    console.log(`${label}: ${problem}; sign-up ${snap.id} not sent`);
+    await ref.set({ affiliate: { crm: note("off", null, problem) } }, { merge: true });
+    return { outcome: "off" };
+  }
+  // Read again: a retried event must not resend what was sent, nor move an order the payment already made paid
+  // back to pending.
+  const fresh = await ref.get();
+  const user = fresh.exists ? fresh.data() || {} : snap.data() || {};
+  const uid = docId(user.uid);
+  if (!uid) {
+    await ref.set({ affiliate: { crm: note("failed", null, "the user doc has no uid") } }, { merge: true });
+    return { outcome: "no_uid" };
+  }
+  const a = isPlain(user.affiliate) ? user.affiliate : {};
+  const workshop = await loadWorkshop(db, docId(a.workshopid));
+  const orderid = signupOrderId(uid, workshop ? workshop.id : null);
+  if (isPlain(a.crm) && a.crm.status === "sent" && a.crm.orderid === orderid) return { outcome: "already_sent" };
+  const paid = isPlain(a.crmpayments) && Object.values(a.crmpayments).some((p) => isPlain(p) && p.status === "sent" && p.orderid === orderid);
+  if (paid) {
+    await ref.set({ affiliate: { crm: note("skipped", orderid, "the payment for this order was sent first") } }, { merge: true });
+    return { outcome: "paid_first" };
+  }
+  if (!deps.key) {
+    await ref.set({ affiliate: { crm: note("failed", orderid, "SALESCRM_EIFLIX_KEY is empty") } }, { merge: true });
+    return { outcome: "no_key" };
+  }
+  const body = buildSignupBody({ user, uid, workshop, pipelineid: config.pipelineid, signedupat: isoOf(user.created) || isoOf(event.time) || now.toISOString() });
+  const r = await sendToCrm(base, deps.key, body, deps);
+  await finish(ref, (rec) => ({ crm: rec }), orderid, r, event, now, label);
+  return { outcome: r.ok ? "sent" : "failed", body };
+}
+
+/** The affiliate's new_user_data doc for a payment: by profile id, else by uid. null when it has no code. */
+async function findAffiliateUser(db, profileid, uid) {
+  if (profileid) {
+    const snap = await db.collection(NEW_USERS).doc(profileid).get();
+    if (snap.exists) return normaliseAffiliateCode(snap.get("affiliatecode")) ? snap : null;
+  }
+  if (!uid) return null;
+  const q = await db.collection(NEW_USERS).where("uid", "==", uid).limit(1).get();
+  const hit = q.empty ? null : q.docs[0];
+  return hit && normaliseAffiliateCode(hit.get("affiliatecode")) ? hit : null;
+}
+
+/**
+ * workshoppaymentlog created → the same order, paid. `deps` as handleSignup.
+ * @returns {Promise<{outcome: string, body?: object}>}
+ */
+async function handlePayment(event, deps) {
+  const { db, base, now } = deps;
+  const label = "eiflixAffiliatePaymentToCrm";
+  const snap = event.data;
+  if (!snap) return { outcome: "no_data" };
+  const log = snap.data() || {};
+  if (log.status && log.status !== "captured") return { outcome: "not_captured" };
+  const userSnap = await findAffiliateUser(db, docId(log.profileid), docId(log.uid));
+  if (!userSnap) return { outcome: "no_affiliate" };
+  if (!base) {
+    console.log(`${label}: project ${process.env.GCLOUD_PROJECT} has no CRM; not sent`, snap.id);
+    return { outcome: "no_crm" };
+  }
+  const paymentid = text(log.paymentid, 200) || snap.id;
+  const slot = paymentid.replace(/[^A-Za-z0-9_-]/g, "_");
+  const record = (rec) => ({ crmpayments: { [slot]: rec } });
+  const ref = userSnap.ref;
+  const config = await loadConfig(db);
+  const problem = configProblem(config);
+  if (problem) {
+    console.log(`${label}: ${problem}; payment ${paymentid} not sent`);
+    await ref.set({ affiliate: record(note("off", null, problem)) }, { merge: true });
+    return { outcome: "off" };
+  }
+  const user = userSnap.data() || {};
+  const uid = docId(user.uid) || docId(log.uid);
+  const workshopid = log.workshopref && typeof log.workshopref === "object" ? docId(log.workshopref.id) : docId(log.workshopid);
+  const workshop = (await loadWorkshop(db, workshopid)) || (workshopid ? { id: workshopid, title: null, price: 0 } : null);
+  if (!uid || !workshop) {
+    await ref.set({ affiliate: record(note("failed", null, !uid ? "no uid" : "the payment has no workshop")) }, { merge: true });
+    return { outcome: "incomplete" };
+  }
+  const orderid = signupOrderId(uid, workshop.id);
+  const a = isPlain(user.affiliate) ? user.affiliate : {};
+  const prev = isPlain(a.crmpayments) ? a.crmpayments[slot] : null;
+  if (isPlain(prev) && prev.status === "sent") return { outcome: "already_sent" };
+  if (!deps.key) {
+    await ref.set({ affiliate: record(note("failed", orderid, "SALESCRM_EIFLIX_KEY is empty")) }, { merge: true });
+    return { outcome: "no_key" };
+  }
+  const payment = paymentInfo(log, paymentid, event.time);
+  const body = buildPaymentBody({ user, uid, workshop, payment, pipelineid: config.pipelineid });
+  const r = await sendToCrm(base, deps.key, body, deps);
+  await finish(ref, record, orderid, r, event, now, label);
+  return { outcome: r.ok ? "sent" : "failed", body };
+}
+
+/** Cloud Functions' deps: this project's CRM, the key only when there is one. */
+const liveDeps = () => {
+  const base = crmBaseFor(process.env.GCLOUD_PROJECT);
+  return { db: admin.firestore(), base, key: base ? CRM_KEY.value() : null, now: new Date() };
+};
+
+/** Run a handler; any error is retried by Cloud Functions while the event is younger than MAX_RETRY_AGE_MS. */
+async function runWithRetry(label, handler, event) {
+  try {
+    await handler(event, liveDeps());
+  } catch (e) {
+    if (eventAgeMs(event, new Date()) > MAX_RETRY_AGE_MS) {
+      console.error(`${label}: giving up on event ${event.id} after ${MAX_RETRY_AGE_MS / 3600000} h`, e);
+      return;
+    }
+    throw e;
+  }
+}
+
+exports.eiflixAffiliateSignupToCrm = onDocumentCreated(
+  { document: "new_user_data/{docid}", secrets: [CRM_KEY], retry: true, timeoutSeconds: 120, memory: "256MiB", maxInstances: 10 },
+  (event) => runWithRetry("eiflixAffiliateSignupToCrm", handleSignup, event),
+);
+
+exports.eiflixAffiliatePaymentToCrm = onDocumentCreated(
+  { document: "workshoppaymentlog/{paymentid}", secrets: [CRM_KEY], retry: true, timeoutSeconds: 120, memory: "256MiB", maxInstances: 10 },
+  (event) => runWithRetry("eiflixAffiliatePaymentToCrm", handlePayment, event),
+);
+
+exports.readAffiliateSignup = readAffiliateSignup;
+exports._ = {
+  CODE_RE, MAX_RETRY_AGE_MS, normaliseAffiliateCode, workshopIdFromUrl, isoOf, readAffiliateSignup, signupOrderId,
+  workshopInfo, splitName, phoneWithCode, contactOf, flatMetadata, buildSignupBody, paymentInfo, buildPaymentBody,
+  outcomeOf, sendToCrm, crmRecord, crmBaseFor, handleSignup, handlePayment,
+};

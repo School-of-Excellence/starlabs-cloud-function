@@ -20,6 +20,7 @@ const queueSystem = require("./components/queuesystem");
 const salescrmUpdates = require("./components/salescrm-updates")
 const crmParticipantSnapshot = require("./components/crm-participant-snapshot")
 const userRegistration = require("./components/user_registration")
+const eiflixAffiliateCrm = require("./components/eiflix-affiliate-crm")
 const wishlist = require("./components/wishlist")
 const watsonUpdates = require("./components/watson-updates")
 const openViduSystem = require("./components/openVidu")
@@ -223,6 +224,9 @@ exports.sendEmailOTPNewUsers = userRegistration.sendEmailOTPNewUsers
 exports.verifyEmailOTPNewUsers = userRegistration.verifyEmailOTPNewUsers
 exports.resendEmailOTPNewUsers = userRegistration.resendEmailOTPNewUsers
 exports.newuserjoinedslackintegration = userRegistration.newuserjoinedslackintegration
+// A&H affiliate sign-ups + their workshop payments -> SalesCRM funnelpurchases (POST /v1/purchases, key SALESCRM_EIFLIX_KEY, switch classify/eiflixcrm)
+exports.eiflixAffiliateSignupToCrm = eiflixAffiliateCrm.eiflixAffiliateSignupToCrm // c - "new_user_data/{docid}" (only when affiliatecode is set)
+exports.eiflixAffiliatePaymentToCrm = eiflixAffiliateCrm.eiflixAffiliatePaymentToCrm // c - "workshoppaymentlog/{paymentid}" (only an affiliate sign-up's payment)
 exports.createTvLoginRequest = workshop.createTvLoginRequest
 exports.approveTvLogin       = workshop.approveTvLogin
 exports.redeemTvLogin        = workshop.redeemTvLogin
