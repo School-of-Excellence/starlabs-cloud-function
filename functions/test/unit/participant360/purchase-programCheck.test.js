@@ -198,3 +198,64 @@ describe("purchase.load with programCheck (fake Firestore)", () => {
     expect(JSON.stringify(r.data)).not.toMatch(/9999999999|354000/);
   });
 });
+
+describe("purchase.programCheck: Watson (finance) program vs the system journey", () => {
+  // Watson purchases as the endpoint returns them (fetchFinance -> { status, raw: { purchases } })
+  const W = (purchases) => ({ status: "ok", raw: { participant: { id: "W1" }, purchases } });
+  const CPM_W = { id: "wp_cpm", product: "CPM.", purchasestatus: "active", purchasetype: "journey", purchasedate: "2026-01-10" };
+
+  test("Watson CPM, sales CPM, system B!G -> Watson and sales agree, the StarLabs journey is the one to correct", () => {
+    const d = P({ pmd: { activejourney: "J_BIG" }, pjps: [{ id: "pj", journeyref: ref("journey/J_BIG"), journeystatus: "ongoing" }],
+      big: { leads: [{ id: "L1", journey: "J_CPM", journeytype: "new", status: "Approved", purchasedate: "2026-01-09T00:00:00Z" }], watson: W([CPM_W]) } });
+    expect(pcOf(d).watsonProgram).toMatchObject({ status: "ok", current: { purchaseid: "wp_cpm", label: "CPM.", family: "CPM", role: "journey" } });
+    expect(pcOf(d)).toMatchObject({ watsonVsSystem: "mismatch", watsonVsSales: "match", salesVsSystem: "mismatch",
+      programsCompared: { system: "BiG", sales: "CPM", watson: "CPM", allAgree: false } });
+    expect(pcOf(d).nextStep).toMatch(/Watson \(finance\) holds CPM\. \(CPM\), not the system journey's B!G — Watson and sales agree, so the StarLabs journey is the one to correct\./);
+    expect(d.summary.headline).toContain("· Watson: CPM. (CPM) ≠ system");
+  });
+
+  test("an upgraded-from or add-on purchase is not the current program; cancelled ones are ignored", () => {
+    const d = P({ pmd: { activejourney: "J_CPM" }, big: { watson: W([
+      { id: "old", product: "B!G", purchasestatus: "upgrade", purchasedate: "2025-05-01" },
+      { id: "add", product: "WiSH", purchasestatus: "addons", purchasetype: "addons", purchasedate: "2026-03-01" },
+      { id: "x", product: "uP!", cancelled: true, purchasedate: "2026-04-01" },
+      CPM_W,
+    ]) } });
+    expect(pcOf(d).watsonProgram.current.purchaseid).toBe("wp_cpm");
+    expect(pcOf(d).watsonProgram.others.map((o) => o.purchaseid)).toEqual(["add", "old"]);
+    expect(pcOf(d)).toMatchObject({ watsonVsSystem: "match", programsCompared: { system: "CPM", watson: "CPM", allAgree: null } }); // no sales lead -> null
+    expect(d.counts.watsonLivePurchases).toBe(3);
+  });
+
+  test("Watson agrees with the system, only the sales lead differs -> confirm with sales", () => {
+    const d = P({ pmd: { activejourney: "J_CPM" }, big: { leads: [{ id: "L1", journey: "J_BIG", journeytype: "new", status: "Approved", purchasedate: "2026-01-09T00:00:00Z" }], watson: W([CPM_W]) } });
+    expect(pcOf(d).nextStep).toMatch(/Watson \(finance\) agrees with the system \(CPM\. \(CPM\)\); only the sales lead differs — confirm with sales\./);
+  });
+
+  test("a label no rule recognises cannot be compared; Watson not configured / not found is said, never guessed", () => {
+    const other = P({ pmd: { activejourney: "J_CPM" }, big: { watson: W([{ id: "w", product: "CTD", purchasestatus: "active", purchasedate: "2026-02-01" }]) } });
+    expect(pcOf(other)).toMatchObject({ watsonVsSystem: "unknown", programsCompared: { watson: null } });
+    const nc = P({ pmd: { activejourney: "J_CPM" }, big: { watson: { status: "not_configured", error: "WATSON_FINANCE_URL not set" } } });
+    expect(pcOf(nc)).toMatchObject({ watsonVsSystem: "unknown", watsonProgram: { status: "not_configured", current: null } });
+    expect(pcOf(nc).nextStep).toMatch(/Watson not checked \(finance endpoint not configured\) — compare with the Watson purchase by hand\./);
+    expect(nc.summary.headline).toContain("· Watson not checked (not_configured)");
+    expect(pcOf(P({ pmd: { activejourney: "J_CPM" }, big: { watson: { status: "not_found" } } })).nextStep).toMatch(/no Watson record/);
+  });
+
+  test("load calls the Watson endpoint with her email and profileid", async () => {
+    installFirebaseMocks({ dbs: { default: makeFirestore({
+      "participant metadata": { P1: { activejourney: "J_BIG" } },
+      participantjourneyproduct: { pj: { profileid: "P1", journeyref: ref("journey/J_BIG"), journeystatus: "ongoing" } },
+      journey: Object.fromEntries(JOURNEYS.map((j) => [j.id, j])),
+    }) } });
+    const watsonApi = require("../../../components/participant360/watsonApi");
+    const calls = [];
+    watsonApi.setUrl("https://watson.example.test/getParticipantFinance"); watsonApi.setKey("k");
+    watsonApi.setPost(async (url, body) => { calls.push(body); return { status: 200, data: { participant: { id: "W1" }, purchases: [CPM_W] } }; });
+    try {
+      const r = await require(TOOL).handler({ profileid: "P1" }, { now: NOW, participant: { profileid: "P1", email: "p1@example.com" } });
+      expect(calls).toEqual([{ email: "p1@example.com", profileid: "P1" }]);
+      expect(pcOf(r.data)).toMatchObject({ watsonVsSystem: "mismatch", watsonProgram: { current: { family: "CPM" } } });
+    } finally { watsonApi.setUrl(null); watsonApi.setKey(null); watsonApi.setPost(null); }
+  });
+});

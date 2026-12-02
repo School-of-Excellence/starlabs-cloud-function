@@ -32,6 +32,30 @@
 const { C, docsOf } = require("./collection");
 const { toIso, refId, normalizeStatus } = require("./envelope");
 const { familyOfDoc, programOfLabel } = require("./program");
+const { roleOf } = require("./tools/finance");
+const watsonApi = require("./watsonApi");
+
+/**
+ * The program Watson (finance) holds for the participant, from the Watson HTTP endpoint (same call as `finance`).
+ * Watson stores no journey id: the program comes from the purchase's free-text label (programOfLabel). Current =
+ * newest live purchase whose role is "journey" (not an add-on, not one upgraded / downgraded from) — finance's rule.
+ * w = fetchFinance() result { status, raw?, error?, ms? } | null
+ * -> { status: ok | not_found | not_configured | error | not_checked, error, current, others[] }
+ */
+function watsonProgramOf(w) {
+  if (!w) return { status: "not_checked", error: null, current: null, others: [] };
+  if (w.status !== "ok") return { status: w.status, error: w.error ?? null, current: null, others: [] };
+  const rows = (w.raw?.purchases || []).map((pu) => {
+    const cancelled = pu.cancelled === true || pu.purchasestatus === "cancelled";
+    const label = first(pu.product, pu.purchaselabel);
+    const p = programOfLabel(label);
+    return { purchaseid: pu.id ?? pu.docid ?? null, label, purchasestatus: pu.purchasestatus ?? null, purchasedate: toIso(first(pu.purchasedate_ts, pu.purchasedate)),
+      role: roleOf(pu, cancelled), cancelled, family: p.family, matchedBy: p.matchedBy };
+  }).sort((a, b) => (b.purchasedate || "").localeCompare(a.purchasedate || ""));
+  const live = rows.filter((r) => !r.cancelled);
+  const current = live.find((r) => r.role === "journey") || null;
+  return { status: "ok", error: null, current, others: live.filter((r) => r !== current) };
+}
 
 const BIG_TEXT = /(^|[^a-z])b[i!]g([^a-z]|$)/i;
 const LIVE_JOURNEY = new Set(["initiated", "ongoing"]);
@@ -92,6 +116,12 @@ function bigCheckOf(raw, program) {
   const sold = leads.find((l) => l.status !== "rejected" && SOLD_TYPES.has(l.journeytype) && l.journey) || null;
   const soldProgram = sold ? { leadid: sold.leadid, journeytype: sold.journeytype, status: sold.status, applied: sold.applied, date: sold.date, purchaselabel: sold.purchaselabel, ...sold.journey } : null;
   const salesVsSystem = soldProgram?.family && program?.family ? (soldProgram.family === program.family ? "match" : "mismatch") : "unknown";
+  // Watson (finance) program vs the system journey — "other" (a label no rule recognises) cannot be compared
+  const watson = watsonProgramOf(raw.watson);
+  const wf = watson.current?.family;
+  const watsonVsSystem = wf && wf !== "other" && program?.family ? (wf === program.family ? "match" : "mismatch") : "unknown";
+  const watsonVsSales = wf && wf !== "other" && soldProgram?.family ? (wf === soldProgram.family ? "match" : "mismatch") : "unknown";
+  const watsonName = watson.current ? `${watson.current.label || watson.current.purchaseid} (${wf})` : null;
   const downgradeRequests = leads.filter((l) => l.journeytype === "downgrade").map((l) => ({ ...l, pending: l.status !== "rejected" && !l.applied }));
   const pendingDowngrades = downgradeRequests.filter((l) => l.pending);
   const soldName = soldProgram ? soldProgram.journeyname || soldProgram.purchaselabel || soldProgram.journeyid : null;
@@ -136,6 +166,14 @@ function bigCheckOf(raw, program) {
     verdict = "non_big_with_big_markers";
     nextStep = `Program is ${program.atcmodel || program.family}; the B!G markers are why they look / hear B!G — the concerned team removes or corrects them.`;
   } else { verdict = "no_big_markers"; nextStep = "No B!G marker in StarLabs — check WhatsApp (communication) and the Watson purchase (finance)."; }
+  if (watsonVsSystem === "mismatch") {
+    nextStep += ` Watson (finance) holds ${watsonName}, not the system journey's ${program.atcmodel || program.family}` +
+      (salesVsSystem === "mismatch" && watsonVsSales === "match" ? " — Watson and sales agree, so the StarLabs journey is the one to correct." : " — confirm with finance which program was bought.");
+  } else if (watsonVsSystem === "match" && salesVsSystem === "mismatch") {
+    nextStep += ` Watson (finance) agrees with the system (${watsonName}); only the sales lead differs — confirm with sales.`;
+  } else if (watson.status !== "ok" && program?.journeyid) {
+    nextStep += ` Watson not checked (${watson.status === "not_configured" ? "finance endpoint not configured" : watson.status === "not_found" ? "no Watson record" : watson.error || watson.status}) — compare with the Watson purchase by hand.`;
+  }
   if (pendingDowngrades.length) nextStep += ` A downgrade request is registered and not applied yet (lead ${pendingDowngrades.map((l) => l.leadid).join(", ")}, ${pendingDowngrades[0].status}).`;
   if (!leads.length) nextStep += " No sales lead on record — escalate to sales to confirm the program sold.";
 
@@ -143,6 +181,7 @@ function bigCheckOf(raw, program) {
     (present.length ? ` · B!G markers: ${present.map((i) => i.marker).join(", ")}` : " · no B!G markers") +
     (metadataVsPurchase ? " · activejourney ≠ live purchase" : "") +
     (soldProgram ? ` · sales: ${soldName} (${soldProgram.atcmodel || soldProgram.family}, ${soldProgram.journeytype}, ${soldProgram.status})${salesVsSystem === "mismatch" ? " ≠ system" : ""}` : " · no sales lead") +
+    (watson.current ? ` · Watson: ${watsonName}${watsonVsSystem === "mismatch" ? " ≠ system" : ""}` : watson.status === "ok" ? " · Watson: no live journey purchase" : ` · Watson not checked (${watson.status})`) +
     (pendingDowngrades.length ? ` · ${pendingDowngrades.length} downgrade request${pendingDowngrades.length === 1 ? "" : "s"} pending` : "") +
     ` · ${verdict}`;
 
@@ -154,19 +193,29 @@ function bigCheckOf(raw, program) {
       programRule: "program = journey.atcmodel of participant metadata.activejourney, else the active purchase, else lastcompletedjourney (journey name when atcmodel is empty)",
       markers, metadataVsPurchase,
       soldProgram, salesVsSystem, downgradeRequests, salesLeads: leads,
+      // Watson (finance) side: the current live journey purchase and its program (from the label)
+      watsonProgram: watson, watsonVsSystem, watsonVsSales,
+      // the three sources side by side; allAgree null when any side is unknown
+      programsCompared: {
+        system: program?.family ?? null, sales: soldProgram?.family ?? null, watson: wf && wf !== "other" ? wf : null,
+        allAgree: program?.family && soldProgram?.family && wf && wf !== "other" ? program.family === soldProgram.family && soldProgram.family === wf : null,
+      },
       counts: {
         bigMarkers: present.length, bigPurchases: bigPurchases.length, salesLeads: leads.length, pendingDowngrades: pendingDowngrades.length,
         bigCohorts: cohorts.length, bigInvitations: invitations.length, arenaParticipations: arenas.length, bigMessages: messages.length,
       },
     },
-    counts: { bigMarkers: present.length, salesLeads: leads.length, pendingDowngrades: pendingDowngrades.length },
+    counts: { bigMarkers: present.length, salesLeads: leads.length, pendingDowngrades: pendingDowngrades.length, watsonLivePurchases: watson.status === "ok" ? (watson.current ? 1 : 0) + watson.others.length : null },
   };
 }
 
-/** The extra reads for bigCheckOf (purchase.load runs them in parallel with its own). Each failure -> []. */
-async function loadBigRaw(profileid, uid) {
+/**
+ * The extra reads for bigCheckOf (purchase.load runs them in parallel with its own). Each failure -> [].
+ * participant = ctx.participant ({ profileid, email, uid }) — email is how Watson finds the participant first.
+ */
+async function loadBigRaw(profileid, uid, participant = null) {
   const safe = (p) => p.catch(() => []);
-  const [leads, byPid, byUid, invitations, arenas, emails, pushes] = await Promise.all([
+  const [leads, byPid, byUid, invitations, arenas, emails, pushes, watson] = await Promise.all([
     safe(docsOf(C.SALES_LEADS, (c) => c.where("profileid", "==", profileid)).then((ls) => ls.map(pickLead))),
     safe(docsOf(C.BIG_COHORTS, (c) => c.where("participantidlist", "array-contains", profileid))),
     uid ? safe(docsOf(C.BIG_COHORTS, (c) => c.where("members", "array-contains", uid))) : [],
@@ -174,9 +223,11 @@ async function loadBigRaw(profileid, uid) {
     safe(docsOf(C.ARENA_PARTICIPANT, (c) => c.where("profileid", "==", profileid))),
     safe(docsOf(C.EMAIL_ARCHIVE, (c) => c.where("profileid", "==", profileid))),
     safe(docsOf(C.NOTIFICATION_RECORD, (c) => c.where("profileid", "array-contains", profileid))),
+    // Watson purchases through the finance endpoint (never throws; not configured -> status not_configured, no call)
+    watsonApi.fetchFinance({ email: participant?.email ?? null, profileid }).catch((e) => ({ status: "error", error: e.message })),
   ]);
   const cohorts = [...new Map([...byPid, ...byUid].map((c) => [c.id, c])).values()];
-  return { leads, cohorts, invitations, arenas, emails, pushes };
+  return { leads, cohorts, invitations, arenas, emails, pushes, watson };
 }
 
-module.exports = Object.freeze({ bigCheckOf, loadBigRaw, salesLeadsOf, pickLead, LEAD_FIELDS, BIG_TEXT });
+module.exports = Object.freeze({ bigCheckOf, loadBigRaw, salesLeadsOf, pickLead, watsonProgramOf, LEAD_FIELDS, BIG_TEXT });
