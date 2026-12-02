@@ -63,7 +63,7 @@ async function load(profileid, opts = {}, ctx = {}) {
 
 module.exports = Object.freeze({
   name: "systemBilling",
-  description: "Billing ledger for the participant: past payments (paid | failed) and upcoming / overdue instalments in one list, with balance and next due. Variant (a) participant ledger, from the Watson HTTP endpoint (same as finance; summary.watson says whether it answered) — org-side vendor billing (b) is not implemented (cloud-billing.js export not deployed).",
+  description: "Billing ledger for the participant: past payments (paid | failed) and upcoming / overdue instalments in one list, with balance and next due. Variant (a) participant ledger, from the Watson HTTP endpoint (same as finance; summary.watson says whether it answered) — org-side vendor billing (b) is not implemented.",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
