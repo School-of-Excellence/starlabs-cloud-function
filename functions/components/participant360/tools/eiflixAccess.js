@@ -23,7 +23,7 @@
 const { C, col, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
-  toIso, refId, refPath, plural,
+  toIso, refId, refPath, plural, sinceFilter,
 } = require("../envelope");
 const { projectPlaylist } = require("./recommendation");
 const P = require("../progress");
@@ -32,6 +32,14 @@ const P = require("../progress");
 const DEFAULT_TIER_ACTIVE = "2yDtPQVMVqe80S8cB2DR";      // journey, but no product rule met / nothing consumed
 const DEFAULT_TIER_NO_JOURNEY = "2UjrsgbxwY2nitzMSxRN";  // no active or last completed journey
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
+
+/**
+ * Where a wrong tier is fixed. No screen sets ONE participant's tier: Content > Participant Tier Access only displays it
+ * (viewparticipant-tier-access writes nothing). participant metadata.tier[] is written only by eiflix-tier.js, which
+ * participantmetadata.js re-runs on profile / journey / product / B!G-level changes and for everyone on a rule change.
+ */
+const TIER_FIX_WHERE = "Content > Tier Access Config (tier rules) / Content > Series (series tier) — the participant's tier itself is set by the eiflix-tier Cloud Function";
+const TIER_FIX_HOW = "No screen sets one participant's tier. Check the tier rule (Tier Access Config) and the series' tier (Configure series) and correct whichever is wrong — a rule change re-runs the tier for everyone. If the rules are right, the tier update has not run since their journey / products changed: any change to their profile, journey or products re-runs it.";
 
 /**
  * Participant status for EiFlix access, shared with contentLookup. eiflix-tier.js keeps assigning tiers from
@@ -113,7 +121,7 @@ function seriesProgress(s, progress, episodes, completedSeries = new Set()) {
 
 /** Pure projection. raw = { pmd, rules[], tiers: Map(id -> tier doc), bigLevels[], series[], analytics[], episodes: Map, playlists[], names: Map } */
 function project(raw, opts = {}) {
-  const { limit, now } = parseOptions(opts);
+  const { limit, since, now } = parseOptions(opts);
   const pmd = stripHidden(raw.pmd) || {};
   const tiers = raw.tiers || new Map(), names = raw.names || new Map(), episodes = raw.episodes || new Map();
   const tierName = (id) => nameOf(tiers.get(String(id))) ?? null;
@@ -166,7 +174,9 @@ function project(raw, opts = {}) {
     .sort((a, b) => (b.logdate || "").localeCompare(a.logdate || ""));
 
   const fixed = [...tierItems, ...ruleItems, ...seriesItems, ...playlistItems];
-  const items = [...fixed, ...viewRows.slice(0, limit)];
+  // since + limit apply to the view rows only; tiers, rules, series and playlists are always all returned
+  const viewsShown = sinceFilter(viewRows, "logdate", since).slice(0, limit);
+  const items = [...fixed, ...viewsShown];
   const basisName = ev.basis ? nameOf(names.get(`journey/${ev.basis}`)) : null;
   const tn = (ids) => ids.map((t) => tierName(t) || t);
   const inProg = eligible.filter((s) => s.status === "inProgress"), done = eligible.filter((s) => s.status === "completed"), notStarted = eligible.filter((s) => s.status === "notStarted");
@@ -181,12 +191,15 @@ function project(raw, opts = {}) {
   // their tier from lastcompletedjourney. Eligible series stay listed (what they would get back on restart).
   const status = statusOf(pmd);
   const restricted = status.isActive === false;
+  // ONE definition of "active subscriber", the same as the restriction: customerstatus; only when it is missing
+  // does an active journey decide (before: activejourney only, so the headline could say "active" AND "RESTRICTED")
+  const activeSubscriber = status.isActive ?? !!pmd.activejourney;
   // Team actions: REPORTED only — this tool never changes a tier or a playlist. None while restricted.
   const teamActions = [];
   if (mismatch && !restricted) {
     teamActions.push({
-      action: "correct_tier", who: "team", where: "Content > Participant Tier Access",
-      detail: `Tier is ${current.length ? tn(current).join(", ") : "none"}; the rules give ${tn(expectedIds).join(", ")}. Correct it there, or re-trigger the tier update (it re-runs on any profile / journey / product change).`,
+      action: "correct_tier", who: "team", where: TIER_FIX_WHERE,
+      detail: `Tier is ${current.length ? tn(current).join(", ") : "none"}; the rules give ${tn(expectedIds).join(", ")}. ${TIER_FIX_HOW}`,
       current: tn(current), expected: tn(expectedIds),
     });
   }
@@ -199,7 +212,7 @@ function project(raw, opts = {}) {
   }
   const head = [
     `Tier ${current.length ? tn(current).join(", ") : "none"}${mismatch ? ` — MISMATCH: rules give ${tn(expectedIds).join(", ")}` : " (matches the rules)"}`,
-    `${pmd.activejourney ? "active" : "NOT active"} subscriber${basisName || ev.basis ? `, basis journey ${basisName || ev.basis}` : ""}`,
+    `${activeSubscriber ? "active" : "NOT active"} subscriber (customerstatus ${status.customerstatus ?? "unknown"}${pmd.activejourney ? "" : ", no active journey"})${basisName || ev.basis ? `, basis journey ${basisName || ev.basis}` : ""}`,
     `${eligible.length} eligible series: ${inProg.length} in progress, ${done.length} completed, ${notStarted.length} not started` +
       (inProg[0] ? ` (latest: ${inProg[0].name} ${inProg[0].watchedEpisodes}/${inProg[0].totalEpisodes})` : ""),
   ];
@@ -213,7 +226,7 @@ function project(raw, opts = {}) {
     summary: {
       headline: head.join(" · "),
       eiflixRestricted: restricted, participant: status,
-      isActiveSubscriber: !!pmd.activejourney,
+      isActiveSubscriber: activeSubscriber, hasActiveJourney: !!pmd.activejourney,
       basisJourney: ev.basis ? { journeyid: ev.basis, name: basisName, source: pmd.activejourney ? "activejourney" : "lastcompletedjourney" } : null,
       consumedProductCount: ev.consumedCount,
       currentTiers: current.map((t) => ({ tierid: t, name: tierName(t) })),
@@ -227,6 +240,8 @@ function project(raw, opts = {}) {
         series: raw.allTime.ids.map((id) => ({ seriesid: id, name: nameOf(names.get(`series/${id}`)) ?? (raw.series || []).find((s) => s.id === id)?.seriesName ?? null })),
       } : null,
       playlistsActive: playlistItems.filter((p) => !p.isExpired).length, playlistsExpired: expiredPl,
+      // progress uses the latest 1,000 viewing rows (cost cap): true = older viewing may show as notStarted (completedAllTime is unaffected)
+      viewingRowsCapped: (raw.analytics || []).length >= 1000,
       supportGuidance, teamActions,
     },
     counts: {
@@ -234,7 +249,7 @@ function project(raw, opts = {}) {
       tiers: tierItems.length, rules: ruleItems.length, series: seriesItems.length, eligibleSeries: eligible.length,
       seriesInProgress: inProg.length, seriesCompleted: done.length, seriesNotStarted: notStarted.length,
       playlists: playlistItems.length, playlistsExpired: expiredPl, playlistsDeleted: (raw.playlists || []).length - livePlaylists.length,
-      views: viewRows.length, viewsReturned: Math.min(viewRows.length, limit),
+      views: viewRows.length, viewsReturned: viewsShown.length,
     },
     items,
   });
@@ -285,5 +300,5 @@ module.exports = Object.freeze({
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.SERIES.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.EPISODES.name, C.RECOMMENDED_PLAYLIST.name, C.JOURNEY.name, C.PRODUCTS.name, C.BIG_LEVEL.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, evaluateTiers, seriesProgress, statusOf, DEFAULT_TIER_ACTIVE, DEFAULT_TIER_NO_JOURNEY,
+  load, project, evaluateTiers, seriesProgress, statusOf, DEFAULT_TIER_ACTIVE, DEFAULT_TIER_NO_JOURNEY, TIER_FIX_WHERE, TIER_FIX_HOW,
 });

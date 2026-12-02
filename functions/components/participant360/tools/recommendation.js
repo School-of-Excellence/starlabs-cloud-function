@@ -15,7 +15,7 @@
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
-  toIso, toMs, daysUntil, refId, refPath, plural, newestFirst, tally, tallyText,
+  toIso, toMs, daysUntil, refId, refPath, plural, newestFirst, tally, tallyText, sinceFilter,
 } = require("../envelope");
 const P = require("../progress");
 const { istDayOf } = require("../delivery");
@@ -125,7 +125,7 @@ function projectMissing({ master: m, type }, progress, docs, now, completedSerie
 
 /** Pure projection. raw = { pmd, playlists[], masters[], analytics[], episodes: Map(path -> doc), procedureRecs[], procedures: Map, allTime?, profileid? } */
 function project(raw, opts = {}) {
-  const { limit, now } = parseOptions(opts);
+  const { limit, since, now } = parseOptions(opts);
   const progress = P.progressMap(raw.analytics);
   const docs = raw.episodes || new Map();
   const completedSeries = new Set(raw.allTime?.ids || []);
@@ -142,7 +142,7 @@ function project(raw, opts = {}) {
     ...(raw.procedureRecs || []).map((p) => projectProcedure(p, raw.procedures || new Map())),
   ], "date");
   const total = all.length;
-  const items = all.slice(0, limit);
+  const items = sinceFilter(all, "date", since).slice(0, limit); // since: recommended on/after it (summary + counts cover all)
   const videos = all.flatMap((p) => p.videos);
   const sv = P.summarize(videos);
   const tv = tally(videos, "status"), tk = tally(all, "kind");
@@ -182,6 +182,8 @@ function project(raw, opts = {}) {
       overallProgressPct: videos.length ? sv.completedPct : null, overallStartedPct: videos.length ? sv.startedPct : null, overallAverageProgressPct: sv.averageProgressPct,
       lastWatchedVideoid: lastWatched?.videoid ?? null, lastWatchedAt: lastWatched?.lastWatched ?? null, lastWatchedPosition: lastWatched?.lastPosition ?? null,
       allTimeCompletedSeries: raw.allTime ? raw.allTime.ids.length : null,
+      // progress uses the latest 1,000 viewing rows (cost cap): true = older viewing may show as notStarted (allTime rollup is unaffected)
+      viewingRowsCapped: (raw.analytics || []).length >= 1000,
     },
     counts: { total, personal: tk.personal || 0, modeBased: tk.modeBased || 0, procedures: tk.procedure || 0, assignedNotCopied: tk.assignedNotCopied || 0, expired, deleted, videos: videos.length, videosCompleted: sv.completed, videosInProgress: sv.inProgress, videosNotStarted: sv.notStarted },
     items,

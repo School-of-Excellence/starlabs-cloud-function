@@ -3,7 +3,7 @@
  *
  * Reads: queue_token (profile_id) · queue stage log (profile_id; row.docid == token doc id, logdate = move time,
  *   movedby / movedthrough — confirmed on starlabs-test) · queue activity log
- * (participantid) · queue generation / queue variation (names) · live assignment (status, stagename,
+ * (profileid = whose activity; participantid fallback for older rows) · queue generation / queue variation (names) · live assignment (status, stagename,
  * stagetype, pairing ONLY — no ATC fields are projected) · cohorts queue planner.
  *
  * STRUCTURAL FENCE: this file never opens firestore-atc and never follows an atc ref. `atcmodel` on
@@ -18,7 +18,7 @@
 const { C, docsOf, getAllByRef } = require("../collection");
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
-  toIso, toMs, refId, refPath, normalizeStatus, plural, newestFirst, tally, tallyText,
+  toIso, toMs, refId, refPath, normalizeStatus, plural, newestFirst, tally, tallyText, sinceFilter,
 } = require("../envelope");
 
 // Operator vocabulary: requested | going | attended | transferred | cancelled. A completed/delivered token = attended.
@@ -34,14 +34,43 @@ function deriveStatus(t, la) {
   return "attended";
 }
 
-function projectToken(t, names, stageLogs, activities, las, planners, now) {
+const COMPLETED_RAW = new Set(["completed", "complete", "delivered"]);
+const tokenIdOfLog = (l) => l.docid ?? l.logdocid ?? refId(l.tokenref) ?? null;
+const enteredMs = (t) => toMs(t.createdon) ?? toMs(t.created);
+
+/**
+ * Activity rows -> the token they belong to. A row's `sourceref` is the `queue stage log` row it came from, whose
+ * `docid` is the token id — exact. Without it: the only token in that queue, or (several tokens in one queue) the
+ * latest token entered on/before the activity date. Before, every token of a queue got every row of that queue.
+ * -> Map(tokenId -> rows) ; each row gets linkedBy: "stage log" | "only token in queue" | "token entered before" | "earliest token"
+ */
+function assignActivities(tokens, stageLogs, activities) {
+  const tokenOfLog = new Map(stageLogs.map((l) => [l.id, tokenIdOfLog(l)]));
+  const ids = new Set(tokens.map((t) => t.id));
+  const byToken = new Map(tokens.map((t) => [t.id, []]));
+  for (const a of activities) {
+    const viaLog = tokenOfLog.get(refId(a.sourceref));
+    if (viaLog && ids.has(viaLog)) { byToken.get(viaLog).push({ ...a, linkedBy: "stage log" }); continue; }
+    const qId = refId(a.queueid) ?? refId(a.queueref);
+    const same = tokens.filter((t) => refId(t.queueref) === qId);
+    if (!same.length) continue;
+    if (same.length === 1) { byToken.get(same[0].id).push({ ...a, linkedBy: "only token in queue" }); continue; }
+    const at = toMs(a.activitydate);
+    const before = same.filter((t) => enteredMs(t) != null && at != null && enteredMs(t) <= at).sort((x, y) => enteredMs(y) - enteredMs(x))[0];
+    const pick = before || [...same].sort((x, y) => (enteredMs(x) ?? 0) - (enteredMs(y) ?? 0))[0];
+    byToken.get(pick.id).push({ ...a, linkedBy: before ? "token entered before" : "earliest token" });
+  }
+  return byToken;
+}
+
+function projectToken(t, names, stageLogs, tokenActivities, las, planners, now) {
   // real rows: docid == the token document id (logdocid is the log row's own id); logdate = when the move happened
   const history = stageLogs.filter((l) => l.docid === t.id || l.logdocid === t.id || refId(l.tokenref) === t.id)
     .map((l) => ({ createdon: toIso(l.logdate ?? l.createdon), previousstage: l.previousstage ?? null, currentstage: l.currentstage ?? null, manuallymoved: l.manuallymoved === true, movedby: refId(l.movedby) ?? null, movedthrough: l.movedthrough ?? null, stagestatus: l.stagestatus ?? null }))
     .sort((a, b) => (a.createdon || "").localeCompare(b.createdon || ""));
   const qId = refId(t.queueref);
-  const acts = activities.filter((a) => refId(a.queueid) === qId || refId(a.queueref) === qId)
-    .map((a) => ({ activitydate: toIso(a.activitydate), activity: a.activity ?? null, atcmodel: typeof a.atcmodel === "string" ? a.atcmodel : null, sourceref: refPath(a.sourceref) }))
+  const acts = (tokenActivities || [])
+    .map((a) => ({ activitydate: toIso(a.activitydate), activity: a.activity ?? null, atcmodel: typeof a.atcmodel === "string" ? a.atcmodel : null, sourceref: refPath(a.sourceref), linkedBy: a.linkedBy ?? null }))
     .sort((a, b) => (b.activitydate || "").localeCompare(a.activitydate || ""));
   const la = t.liveassignmentid ? las.get(String(t.liveassignmentid)) || null : null;
   const slots = planners.filter((p) => refId(p.queueid) === qId).flatMap((p) => (p.selectedslots || []).map((s) => ({ queueid: qId, slot: typeof s === "string" ? s : toIso(s) })));
@@ -54,7 +83,7 @@ function projectToken(t, names, stageLogs, activities, las, planners, now) {
     productref: refPath(t.productref), participantproductid: refId(t.participantproductid),
     tokenstatus: t.tokenstatus ?? null, stagestatus: t.stagestatus ?? null, tokennumber: t.tokennumber ?? null, queueposition: t.queueposition ?? null,
     productname: t.productname ?? null, currentstage: t.currentstage ?? null, previousstage: t.previousstage ?? null,
-    status, isActive: !TERMINAL[normalizeStatus(t.tokenstatus)],
+    status, isActive: !TERMINAL[normalizeStatus(t.tokenstatus)], isCompleted: COMPLETED_RAW.has(normalizeStatus(t.tokenstatus)),
     enteredAt: toIso(t.createdon) ?? history[0]?.createdon ?? toIso(t.created), lastStageChange: lastChange,
     daysInCurrentStage: !TERMINAL[normalizeStatus(t.tokenstatus)] && lastChange ? Math.floor((now.getTime() - toMs(lastChange)) / 86_400_000) : null,
     liveassignmentid: t.liveassignmentid ?? null, studioid: t.studioid ?? null,
@@ -66,11 +95,13 @@ function projectToken(t, names, stageLogs, activities, las, planners, now) {
 
 /** Pure projection. raw = { tokens[], stageLogs[], activities[], names: Map, liveAssignments: Map, planners[] } */
 function project(raw, opts = {}) {
-  const { limit, now } = parseOptions(opts);
-  let tokens = (raw.tokens || []).map((t) => projectToken(t, raw.names || new Map(), raw.stageLogs || [], raw.activities || [], raw.liveAssignments || new Map(), raw.planners || [], now));
+  const { limit, since, now } = parseOptions(opts);
+  const byToken = assignActivities(raw.tokens || [], raw.stageLogs || [], raw.activities || []);
+  let tokens = (raw.tokens || []).map((t) => projectToken(t, raw.names || new Map(), raw.stageLogs || [], byToken.get(t.id), raw.liveAssignments || new Map(), raw.planners || [], now));
   tokens.sort((a, b) => (a.isActive !== b.isActive ? (a.isActive ? -1 : 1) : (b.lastStageChange || "").localeCompare(a.lastStageChange || "")));
   const total = tokens.length;
-  const items = tokens.slice(0, limit);
+  // since: tokens whose last stage change is on/after it (summary and counts still cover every token)
+  const items = sinceFilter(tokens, "lastStageChange", since).slice(0, limit);
   const t = tally(tokens, "status");
   const active = tokens.find((x) => x.isActive) || null;
   const nextSlot = tokens.flatMap((x) => x.plannerSlots.map((s) => s.slot)).filter((s) => s && s >= now.toISOString().slice(0, 16)).sort()[0] ?? null;
@@ -85,7 +116,9 @@ function project(raw, opts = {}) {
       lastStageChange: active?.lastStageChange ?? null, studioStatus: active?.studio?.status ?? null, nextPlannerSlot: nextSlot,
     },
     counts: {
-      total, requested: t.requested || 0, going: t.going || 0, attended: t.attended || 0, transferred: t.transferred || 0, cancelled: t.cancelled || 0, completed: t.completed || 0,
+      total, requested: t.requested || 0, going: t.going || 0, attended: t.attended || 0, transferred: t.transferred || 0, cancelled: t.cancelled || 0,
+      // completed = raw tokenstatus completed / delivered (a subset of attended; before, always 0)
+      completed: tokens.filter((x) => x.isCompleted).length,
       stageMoves: tokens.reduce((a, x) => a + x.counts.stageMoves, 0), activities: tokens.reduce((a, x) => a + x.counts.activities, 0), plannerSlots: tokens.reduce((a, x) => a + x.counts.plannerSlots, 0),
     },
     items,
@@ -96,7 +129,13 @@ async function load(profileid, opts = {}) {
   const [tokens, stageLogs, activities, planners] = await Promise.all([
     docsOf(C.QUEUE_TOKEN, (c) => c.where("profile_id", "==", profileid)),
     docsOf(C.QUEUE_STAGE_LOG, (c) => c.where("profile_id", "==", profileid)),
-    docsOf(C.QUEUE_ACTIVITY_LOG, (c) => c.where("participantid", "==", profileid)),
+    // profileid = the participant the activity is ABOUT; participantid = the token owner, which for a paired session
+    // can be the partner (queuesystem.js writes one row per participantsactivity key). The B!G profile screen and
+    // big-level-aggregate.js read by profileid too. Rows without profileid (older) fall back to participantid.
+    Promise.all([
+      docsOf(C.QUEUE_ACTIVITY_LOG, (c) => c.where("profileid", "==", profileid)),
+      docsOf(C.QUEUE_ACTIVITY_LOG, (c) => c.where("participantid", "==", profileid)).catch(() => []),
+    ]).then(([about, owned]) => { const s = new Set(); return [...about, ...owned.filter((a) => a.profileid == null)].filter((a) => (s.has(a.id) ? false : s.add(a.id))); }),
     docsOf(C.QUEUE_PLANNER, (c) => c.where("profileid", "==", profileid)),
   ]);
   if (!tokens.length) return emptyEnvelope("No queue tokens on record for this profile.", parseOptions(opts).now);
@@ -114,5 +153,5 @@ module.exports = Object.freeze({
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.QUEUE_TOKEN.name, C.QUEUE_STAGE_LOG.name, C.QUEUE_ACTIVITY_LOG.name, C.QUEUE_GENERATION.name, C.QUEUE_VARIATION.name, C.LIVE_ASSIGNMENT.name, C.QUEUE_PLANNER.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, deriveStatus,
+  load, project, deriveStatus, assignActivities,
 });

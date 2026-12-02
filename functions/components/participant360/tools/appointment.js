@@ -109,9 +109,13 @@ async function load(profileid, opts = {}) {
   if (!appointments.length) return emptyEnvelope("No appointments on record for this profile.", parseOptions(opts).now);
   const refs = [];
   for (const a of appointments) { refs.push(a.appointment, a.productid); for (const h of a.hosts || []) refs.push(typeof h === "string" ? `profile_data/${h}` : h); }
+  // video rooms for EVERY appointment: Firestore `in` takes 30 values, so query in chunks of 30
+  // (before: only the first 30 appointments were looked up, older ones showed video null)
+  const chunks = [];
+  for (let i = 0; i < appointments.length; i += 30) chunks.push(appointments.slice(i, i + 30).map((a) => a.id));
   const [names, roomDocs] = await Promise.all([
     getAllByRef(refs),
-    docsOf(C.OPENVIDU_ROOM, (c) => c.where("appointmentid", "in", appointments.slice(0, 30).map((a) => a.id))).catch(() => []),
+    Promise.all(chunks.map((ids) => docsOf(C.OPENVIDU_ROOM, (c) => c.where("appointmentid", "in", ids)).catch(() => []))).then((r) => r.flat()),
   ]);
   const rooms = new Map(roomDocs.map((r) => [r.appointmentid, r]));
   return project({ appointments, names, rooms }, opts);

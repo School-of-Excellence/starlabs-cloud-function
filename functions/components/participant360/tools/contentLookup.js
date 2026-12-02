@@ -29,7 +29,7 @@ const { validityOf } = require("./recommendation");
 const P = require("../progress");
 // replies use the IST day the admin picked, never the UTC ISO slice (validityOf / istDayOf)
 const { istDayOf } = require("../delivery");
-const { evaluateTiers, statusOf } = require("./eiflixAccess");
+const { evaluateTiers, statusOf, TIER_FIX_WHERE, TIER_FIX_HOW } = require("./eiflixAccess");
 
 const CONTENT_TYPES = Object.freeze({ eiflix: "series", solarvoice: "solar voice playlist", generalcontent: "content_urls" });
 const MAX_MATCHES = 10;
@@ -227,7 +227,7 @@ function project(raw, opts = {}) {
   const teamActions = [];
   // grant: an existing curated playlist cannot take a new participant — buffermixToRecommendedPlaylist copies a playlist
   // only when it is CREATED, and the edit screen changes title / expiry / content only. Granting = a new playlist.
-  const where = { playlist: "App Engagement > Manage Recommended Playlist", grant: "Participants Analytics > map recommended playlist to participant", series: "Content > Series", tier: "Content > Participant Tier Access" };
+  const where = { playlist: "App Engagement > Manage Recommended Playlist", grant: "Participants Analytics > map recommended playlist to participant", series: "Content > Series", tier: TIER_FIX_WHERE };
   if (!restricted && access === "assigned_not_copied") {
     for (const x of notCopied) teamActions.push({ action: "create_missing_copy", where: where.playlist, id: x.id, title: x.title, types: x.missingCopyTypes, detail: `Participant is on "${x.title}" but has no copy (${x.missingCopyTypes.join(" / ")}) — re-share it to them so it appears in the app.` });
   }
@@ -245,7 +245,7 @@ function project(raw, opts = {}) {
     }
   }
   if (!restricted && seriesItems.some((x) => !x.eligibleNow && x.eligibleWithExpectedTier)) {
-    teamActions.push({ action: "correct_tier", where: where.tier, detail: `Participant's tier is wrong: the rules give ${expected.map(tierName).join(", ")}, which unlocks this content.` });
+    teamActions.push({ action: "correct_tier", where: where.tier, detail: `Participant's tier is wrong: the rules give ${expected.map(tierName).join(", ")}, which unlocks this content. ${TIER_FIX_HOW}` });
   }
   for (const x of all) for (const i of x.configIssues) {
     teamActions.push({ action: "fix_content_config", where: x.kind === "series" ? where.series : where.playlist, id: x.id, name: x.name ?? x.title, code: i.code, detail: i.detail });

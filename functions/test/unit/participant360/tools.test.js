@@ -497,7 +497,7 @@ describe("eiflixAccess.project", () => {
       { tierid: "T_BIG", name: "BiG", eligibilitymessage: "BiG participants who completed at least one Accelerator" },
       { tierid: "T_LYL", name: "LYL", eligibilitymessage: null },
     ]);
-    expect(d.summary.headline).toBe("Tier Silver (matches the rules) · active subscriber, basis journey FTM · 3 eligible series: 1 in progress, 1 completed, 1 not started (latest: CPM - Jan'19 3/7) · 2 playlists (1 expired) · locked tiers: Gold, BiG, LYL · team actions: extend_playlist");
+    expect(d.summary.headline).toBe("Tier Silver (matches the rules) · active subscriber (customerstatus unknown), basis journey FTM · 3 eligible series: 1 in progress, 1 completed, 1 not started (latest: CPM - Jan'19 3/7) · 2 playlists (1 expired) · locked tiers: Gold, BiG, LYL · team actions: extend_playlist");
     expect(d.counts).toMatchObject({ tiers: 4, rules: 4, series: 4, eligibleSeries: 3, seriesInProgress: 1, seriesCompleted: 1, seriesNotStarted: 1, playlists: 2, playlistsExpired: 1, playlistsDeleted: 1, views: 5, viewsReturned: 5 });
   });
   test("item kinds: series progress (raw + per series), rules with requirements, views, playlists", () => {
@@ -630,8 +630,8 @@ describe("eiflixAccess: team actions (reported only) and support text from the t
     }, { now: NOW }));
     expect(d.summary.supportGuidance).toEqual([{ tierid: "T_SILVER", tier: "Silver", text: "Open EiFlix and search the series name" }]);
     expect(d.summary.teamActions).toEqual([
-      { action: "correct_tier", who: "team", where: "Content > Participant Tier Access", current: ["Silver"], expected: ["Silver", "Gold"],
-        detail: "Tier is Silver; the rules give Silver, Gold. Correct it there, or re-trigger the tier update (it re-runs on any profile / journey / product change)." },
+      { action: "correct_tier", who: "team", where: T("eiflixAccess").TIER_FIX_WHERE, current: ["Silver"], expected: ["Silver", "Gold"],
+        detail: `Tier is Silver; the rules give Silver, Gold. ${T("eiflixAccess").TIER_FIX_HOW}` },
       { action: "extend_playlist", who: "team", where: "App Engagement > Manage Recommended Playlist", playlistid: "p1", title: "BiG taster", expiredate: "2026-09-10T00:00:00.000Z", expireDayIst: "2026-09-10",
         detail: "Playlist \"BiG taster\" expired on 2026-09-10 (IST) — extend its expiry date if the participant still needs it." },
     ]);
@@ -829,7 +829,8 @@ describe("queue.project", () => {
     expect(d.items[0].plannerSlots).toEqual([{ queueid: "qg_up", slot: "2026-09-28T09:00" }]);
     expect(d.items[1].status).toBe("attended"); // completed token
     expect(JSON.stringify(d)).not.toMatch(/atcdata/);
-    expect(d.counts).toMatchObject({ total: 2, going: 1, attended: 1, completed: 0, stageMoves: 3, activities: 1, plannerSlots: 1 });
+    // completed = raw tokenstatus completed / delivered (qt_0); it was always 0 before
+    expect(d.counts).toMatchObject({ total: 2, going: 1, attended: 1, completed: 1, stageMoves: 3, activities: 1, plannerSlots: 1 });
     expect(d.summary.nextPlannerSlot).toBe("2026-09-28T09:00");
   });
 });

@@ -24,6 +24,7 @@ const { datesOf, eventLinkOf } = require("../delivery");
  */
 const ACTIVE_STATUSES = Object.freeze(["ongoing", "initiated"]);
 const ORDER = { ongoing: 0, initiated: 1, not_started: 2, completed: 3 };
+const KNOWN_PRODUCT_STATUS = new Set(["not_started", "initiated", "ongoing", "completed", "cancelled"]);
 
 /** statusdate is a {status: Timestamp} map on most docs -> every key as ISO; a bare Timestamp -> null here. */
 function projectStatusDates(v) {
@@ -125,7 +126,7 @@ function projectProduct(psp, names, seqDoc, deliverables, pmd, requests, now) {
 
 /** Pure projection. raw = { pmd, psps[], names: Map, sequence, deliverables[], requests[] } */
 function project(raw, opts = {}) {
-  const { limit, now } = parseOptions(opts);
+  const { limit, since, now } = parseOptions(opts);
   const pmd = stripHidden(raw.pmd);
   const requests = new Map((raw.requests || []).map((r) => [r.id ?? r.docid, r]));
   let products = (raw.psps || []).map((p) => projectProduct(p, raw.names || new Map(), raw.sequence, raw.deliverables || [], pmd, requests, now));
@@ -136,7 +137,12 @@ function project(raw, opts = {}) {
   if (current) current.isCurrent = true;
   const total = products.length;
   const statusBreakdown = tally(products.map((p) => ({ s: p.rawStatus == null ? "null" : String(p.rawStatus) })), "s");
-  const items = [...products].sort((a, b) => (a.isCurrent ? -1 : b.isCurrent ? 1 : (ORDER[a.status] ?? 9) - (ORDER[b.status] ?? 9) || (a.sequenceorder ?? 99) - (b.sequenceorder ?? 99))).slice(0, limit);
+  // since: products whose latest status change (else plan date) is on/after it; the current product always stays.
+  // Summary and counts still cover every enrollment.
+  const sinceMs = toMs(since);
+  const changedSince = (p) => sinceMs == null || p.isCurrent || (toMs(p.statusdate ?? p.tentativestart) ?? -Infinity) >= sinceMs;
+  const items = [...products].filter(changedSince)
+    .sort((a, b) => (a.isCurrent ? -1 : b.isCurrent ? 1 : (ORDER[a.status] ?? 9) - (ORDER[b.status] ?? 9) || (a.sequenceorder ?? 99) - (b.sequenceorder ?? 99))).slice(0, limit);
   const t = tally(products, "status");
   const dls = products.flatMap((p) => p.deliverables);
   const nextAction = current ? current.nextAction : null;
@@ -162,7 +168,10 @@ function project(raw, opts = {}) {
         eventname: d.event.eventname, start: d.event.start, end: d.event.end, attendance: d.event.attendance }))),
     },
     counts: {
-      total, completed: t.completed || 0, ongoing: t.ongoing || 0, initiated: t.initiated || 0, ready: t.ready || 0, not_started: t.not_started || 0, cancelled: t.cancelled || 0,
+      // no `ready`: it is a DELIVERABLE status, never a product status (it was always 0). Any value outside the known
+      // product statuses is counted in `other` (statusBreakdown lists the raw values).
+      total, completed: t.completed || 0, ongoing: t.ongoing || 0, initiated: t.initiated || 0, not_started: t.not_started || 0, cancelled: t.cancelled || 0,
+      other: products.filter((p) => !KNOWN_PRODUCT_STATUS.has(p.status)).length,
       unconsumed: products.filter((p) => p.isUnconsumed).length,
       deliverables: dls.length, deliverablesCompleted: dls.filter((d) => d.status === "completed").length,
     },

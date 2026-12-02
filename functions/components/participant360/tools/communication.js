@@ -134,7 +134,8 @@ function project(raw, opts = {}) {
     counts: {
       total, whatsapp: byKind.whatsapp || 0, email: byKind.email || 0, push: byKind.push || 0, inApp: byKind.inApp || 0,
       sent: all.filter((i) => i.status !== "failed").length, delivered: byStatus.delivered || 0, read: byStatus.read || 0, opened: byStatus.opened || 0, clicked: byStatus.clicked || 0,
-      failed: byStatus.failed || 0, unseen: byStatus.unseen || 0,
+      // in-app: seen + unseen (seen was not counted before, so the status counts did not add up)
+      failed: byStatus.failed || 0, seen: byStatus.seen || 0, unseen: byStatus.unseen || 0,
     },
     items,
   });
@@ -168,7 +169,7 @@ async function load(profileid, opts = {}, ctx = {}) {
 
 module.exports = Object.freeze({
   name: "communication",
-  description: "Every WhatsApp (WATI), email, push notification and in-app message sent to the participant with status (sent | delivered | read | opened | clicked | failed | unseen) and registered devices. Filter channel=whatsapp|email|push|inApp.",
+  description: "Every WhatsApp (WATI), email, push notification and in-app message sent to the participant with status (sent | delivered | read | opened | clicked | failed; in-app seen | unseen) and registered devices. Filter channel=whatsapp|email|push|inApp.",
   input_schema: withFilter("channel", { type: "string", enum: ["whatsapp", "email", "push", "inApp"] }),
   sources: [C.WATI_LOGS.name, C.EMAIL_ARCHIVE.name, C.EMAIL_LOGS.name, C.NOTIFICATION_RECORD.name, C.NOTIFICATIONS.name, C.FCM_TOKEN.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
