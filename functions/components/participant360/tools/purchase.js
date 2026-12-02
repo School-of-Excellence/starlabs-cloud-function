@@ -116,6 +116,8 @@ function projectJourney(pjp, enrollments, names, pmd, linked, now) {
     journeyref: refPath(pjp.journeyref), journeyname: nameOf(names, pjp.journeyref),
     journeytype: pjp.journeytype ?? null, journeystatus: status, isActive: ACTIVE_JOURNEY_STATUS.has(status),
     onboarded: pjp.onboarded === true, onboardedtime: toIso(pjp.onboardedtime),
+    // app onboarding (JourneyOnboardingHome): only the in-app button sets "completed" (journeyBoardingHome.dart:380)
+    orientationstatus: pjp.orientationstatus ?? null,
     purchasedate: toIso(pjp.purchasedate), purchaseref: refPath(pjp.purchaseref), salesleadsref: refPath(pjp.salesleadsref),
     approval: approvalOf(pjp, names),
     paymentplan: pjp.paymentplan ?? null, salesperson: pjp.salesperson ?? null,
@@ -124,6 +126,37 @@ function projectJourney(pjp, enrollments, names, pmd, linked, now) {
     package: { packageref: refPath(pkgRef), packagename: nameOf(names, pkgRef) },
     counts: { products: products.length, completed: t.completed || 0, ongoing: t.ongoing || 0, initiated: t.initiated || 0, not_started: t.not_started || 0, cancelled: t.cancelled || 0, missing_enrollment: t.missing_enrollment || 0, other: otherCount(t) },
     products,
+  };
+}
+
+/**
+ * The app's onboarding lock (breakthroughs-flutter home.dart:432-463, #11713). The app replaces everything with the
+ * journey onboarding screens while ALL hold, on her participantjourneyproduct docs (every status):
+ *   1. exactly one doc   2. journeystatus exactly null or "initiated"   3. orientationstatus not "completed" / "cancelled"
+ *   4. a journeyref, and a journeyonboardingdetail doc with that journeyref
+ * Only the in-app button sets orientationstatus "completed" (JourneyOnboardingProcess/journeyBoardingHome.dart:380).
+ * pjps = raw docs; configs = journeyonboardingdetail docs for the single journey, or undefined = not checked.
+ * -> { locked (true | false | null = config not checked), conditions{}, blockers[] (why it is NOT locked), … }
+ */
+function onboardingLockOf(pjps, configs) {
+  const list = pjps || [];
+  const one = list.length === 1 ? list[0] : null;
+  const js = one ? one.journeystatus ?? null : undefined;
+  const os = one ? one.orientationstatus ?? null : null;
+  const conditions = {
+    exactlyOneJourney: list.length === 1,
+    journeyInitiatedOrNull: one ? js === null || js === "initiated" : false,
+    orientationNotDone: one ? os !== "completed" && os !== "cancelled" : false,
+    hasJourneyref: !!one?.journeyref,
+    onboardingConfigured: one?.journeyref ? (configs === undefined ? null : configs.length > 0) : false,
+  };
+  const failed = Object.entries(conditions).filter(([, v]) => v === false).map(([k]) => k);
+  const locked = failed.length ? false : conditions.onboardingConfigured === null ? null : true;
+  return {
+    locked, conditions, failed,
+    journeyCount: list.length, participantjourneyproductid: one?.id ?? null, journeystatus: one ? js : null, orientationstatus: os,
+    nextStep: locked ? "The app shows only the journey onboarding screens until she finishes them: only the in-app button sets orientationstatus \"completed\" — ask her to complete onboarding in the app." : null,
+    rule: "app locked in onboarding when she has exactly one journey purchase, journeystatus null or \"initiated\", orientationstatus not completed / cancelled, and a journeyonboardingdetail doc exists for the journey",
   };
 }
 
@@ -229,6 +262,9 @@ function project(raw, opts = {}) {
   // programCheck (#11988, was its own tool): program = journeyFamily above, plus B!G markers and the sales record
   const pc = programCheckOf(pmd, raw, family, eligible);
   head += ` · ${pc.headlinePart}`;
+  // #11713: the app's onboarding lock, from ALL her journey purchase docs (not the since / limit window)
+  const onboarding = onboardingLockOf(raw.pjps, raw.onboardingConfigs);
+  if (onboarding.locked) head += ` · APP LOCKED in journey onboarding (orientationstatus ${onboarding.orientationstatus ?? "not set"}) — she sees only the onboarding screens until she completes them in the app`;
   if (eligible.basisJourney) {
     head += !eligible.configured ? ` · no add-ons / upgrades configured for ${eligible.basisJourney.name || eligible.basisJourney.journeyid}`
       : eligible.notYetHeld.length ? ` · can add: ${eligible.notYetHeld.join(", ")}` : " · holds every configured add-on";
@@ -244,6 +280,8 @@ function project(raw, opts = {}) {
       subscriptionstart: a ? a.subscriptionstart : null, subscriptionend: a ? a.subscriptionend : null,
       daysRemaining: a ? a.daysRemaining : null, packagename: a ? a.package.packagename : null,
       customerstatus: pmd?.customerstatus ?? null, onboarded: a ? a.onboarded : null,
+      orientationstatus: a ? a.orientationstatus : null,
+      onboardingLocked: onboarding.locked, onboarding,
       // same rule as eiflixAccess / contentLookup: customerstatus !== "active" -> not active, EiFlix restricted
       participant: status, eiflixRestricted: status.isActive === false,
       planEventMismatch: mismatch.map((p) => ({ participantproductid: p.participantproductid, productname: p.productname, status: p.status, planMonth: p.planMonth, eventMonth: p.eventMonth, eventname: p.deliveryDate?.eventname ?? null })),
@@ -290,20 +328,23 @@ async function load(profileid, opts = {}, ctx = {}) {
   for (const j of pjps) { refs.push(j.journeyref, j.salesleadsref); for (const pp of j.participantproducts || []) refs.push(pp.productref); }
   for (const e of psps) refs.push(e.productref, e.packageref, e.eventref); // eventref -> event / queue dates
   // journey + products catalogues (small reference collections) to match add-on / upgrade names
-  const [names, journeys, products] = await Promise.all([
+  // onboarding lock: the config is read only when the other app conditions already hold (one journey with a ref)
+  const single = pjps.length === 1 && pjps[0].journeyref ? pjps[0] : null;
+  const [names, journeys, products, onboardingConfigs] = await Promise.all([
     getAllByRef(refs),
     docsOf(C.JOURNEY).catch(() => []),
     docsOf(C.PRODUCTS).catch(() => []),
+    single ? docsOf(C.JOURNEY_ONBOARDING_DETAIL, (c) => c.where("journeyref", "==", single.journeyref)).catch(() => undefined) : undefined,
   ]);
-  return project({ pmd, pjps, psps, names, catalog: { journeys, products }, big }, opts);
+  return project({ pmd, pjps, psps, names, catalog: { journeys, products }, big, onboardingConfigs }, opts);
 }
 
 module.exports = Object.freeze({
   name: "purchase",
-  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. Each product also carries its dates on the shared rule: planMonth (tentativestart), deliveryDate (eventref), planMatchesEvent and effectiveDelivery (event dates when approved for an event, else the plan month); summary.participant / eiflixRestricted (customerstatus !== active). summary.journeyFamily = the program (journey.atcmodel: B!G | LYL | uP! | CPM | … of activejourney, else the active purchase, else lastcompletedjourney). summary.programCheck = why they look / hear B!G: every B!G marker (B!G active / last journey, B!G purchase, B!G cohort, B!G invitations, arena participation, B!G-titled emails / push) with what it does, the sales record (salesleads, allow-listed fields only): soldProgram (new / upgrade / downgrade, approved / pending / rejected, applied or not), salesVsSystem match | mismatch | unknown, downgradeRequests (pending = not rejected, not applied), the Watson (finance) program: watsonProgram (current live journey purchase from the Watson endpoint, program from its label), watsonVsSystem / watsonVsSales and programsCompared { system, sales, watson, allAgree }, and verdict big_journey_assigned | non_big_with_big_markers | no_big_markers | unknown_program with nextStep — use for 'I am X, not B!G, but I get B!G messages / my journey shows B!G'. NOT for amounts paid or EMI (use finance), WhatsApp (use communication) or the delivery steps of the running product (use activeProduct).",
+  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. Each product also carries its dates on the shared rule: planMonth (tentativestart), deliveryDate (eventref), planMatchesEvent and effectiveDelivery (event dates when approved for an event, else the plan month); summary.participant / eiflixRestricted (customerstatus !== active). summary.onboardingLocked / onboarding = is the APP locked in the journey onboarding screens (app rule: exactly one journey purchase, journeystatus null or initiated, orientationstatus not completed / cancelled, journeyonboardingdetail configured for the journey — conditions and failed listed; only the in-app button completes it); each journey carries orientationstatus. summary.journeyFamily = the program (journey.atcmodel: B!G | LYL | uP! | CPM | … of activejourney, else the active purchase, else lastcompletedjourney). summary.programCheck = why they look / hear B!G: every B!G marker (B!G active / last journey, B!G purchase, B!G cohort, B!G invitations, arena participation, B!G-titled emails / push) with what it does, the sales record (salesleads, allow-listed fields only): soldProgram (new / upgrade / downgrade, approved / pending / rejected, applied or not), salesVsSystem match | mismatch | unknown, downgradeRequests (pending = not rejected, not applied), the Watson (finance) program: watsonProgram (current live journey purchase from the Watson endpoint, program from its label), watsonVsSystem / watsonVsSales and programsCompared { system, sales, watson, allAgree }, and verdict big_journey_assigned | non_big_with_big_markers | no_big_markers | unknown_program with nextStep — use for 'I am X, not B!G, but I get B!G messages / my journey shows B!G'. NOT for amounts paid or EMI (use finance), WhatsApp (use communication) or the delivery steps of the running product (use activeProduct).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name, C.SALES_LEADS.name, C.EVENT_COLLECTION.name, C.QUEUE_GENERATION.name,
-    C.BIG_COHORTS.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.EMAIL_ARCHIVE.name, C.NOTIFICATION_RECORD.name],
+    C.BIG_COHORTS.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.ARENA_EVENTS.name, C.EMAIL_ARCHIVE.name, C.NOTIFICATION_RECORD.name, C.JOURNEY_ONBOARDING_DETAIL.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
-  load, project, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, familyOfDoc, JOURNEY_FAMILIES, ATCMODEL_FAMILY,
+  load, project, onboardingLockOf, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, familyOfDoc, JOURNEY_FAMILIES, ATCMODEL_FAMILY,
 });
