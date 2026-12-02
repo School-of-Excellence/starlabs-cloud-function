@@ -11,8 +11,9 @@
  *     biglevel[{ atcmodel, biglevelid[] }], productaccess{ journeyid: [{ productid, count }] } }.
  *   tier — { id, tier (name), tiereligibilitymessage, tierUpgrademessage, tierdowngrademessage }.
  *   big aggregate level — the participant's B!G levels { atcmodel, level -> biglevel }.
- *   series — { seriesName, tier[] -> tier, sequence[] -> episodes } (only series whose tier[] holds
- *     one of the participant's current or expected tiers).
+ *   series — { seriesName, type, tier[] -> tier, sequence[] -> episodes }: series whose tier[] holds one of the
+ *     participant's current or expected tiers, PLUS every series with type "free" — the app opens free series to
+ *     everyone, active or not (eiflixHome.dart:843-860; T5 #11716 / #11646, 2026-12-02).
  *   content analytics (profileid) · episodes (duration) · recommended mix playlist (profileid) ·
  *   journey / products / biglevel (names).
  *
@@ -37,9 +38,12 @@ const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
  * Where a wrong tier is fixed. No screen sets ONE participant's tier: Content > Participant Tier Access only displays it
  * (viewparticipant-tier-access writes nothing). participant metadata.tier[] is written only by eiflix-tier.js, which
  * participantmetadata.js re-runs on profile / journey / product / B!G-level changes and for everyone on a rule change.
+ * The everyone-run (totalparticipant_tierupdate, on any `tier access config` write, eiflix-tier.js:166) reads the B!G
+ * levels with the LITERAL key 'profileid' (eiflix-tier.js:222), so it finds no levels and drops every B!G-level tier
+ * until each participant's own update runs again — the fix text warns about it.
  */
 const TIER_FIX_WHERE = "Content > Tier Access Config (tier rules) / Content > Series (series tier) — the participant's tier itself is set by the eiflix-tier Cloud Function";
-const TIER_FIX_HOW = "No screen sets one participant's tier. Check the tier rule (Tier Access Config) and the series' tier (Configure series) and correct whichever is wrong — a rule change re-runs the tier for everyone. If the rules are right, the tier update has not run since their journey / products changed: any change to their profile, journey or products re-runs it.";
+const TIER_FIX_HOW = "No screen sets one participant's tier. Check the tier rule (Tier Access Config) and the series' tier (Configure series) and correct whichever is wrong. CAUTION: saving a tier rule re-runs the tier for EVERY participant, and that bulk run ignores B!G levels (eiflix-tier.js:222 looks up the literal key 'profileid'), so B!G-level tiers are dropped for everyone until each participant's own update runs again — check with tech before editing a rule. If the rules are right, the tier update has not run since their journey / products changed: any change to their profile, journey or products re-runs it for that participant (with their B!G levels).";
 
 /**
  * Participant status for EiFlix access, shared with contentLookup. eiflix-tier.js keeps assigning tiers from
@@ -152,9 +156,13 @@ function project(raw, opts = {}) {
   const seriesItems = (raw.series || []).map((s) => {
     const tierIds = (Array.isArray(s.tier) ? s.tier : []).map(refId);
     for (const v of (s.sequence || []).map(refId)) seriesIdsByVideo.set(v, [...(seriesIdsByVideo.get(v) || []), s.id]);
+    const free = String(s.type ?? "").toLowerCase() === "free";
+    const byTier = tierIds.some((t) => current.includes(t));
     return {
-      kind: "series", seriesid: s.id, name: s.seriesName ?? s.name ?? null,
-      eligibleNow: tierIds.some((t) => current.includes(t)), eligibleWithExpectedTier: tierIds.some((t) => expectedIds.includes(t)),
+      kind: "series", seriesid: s.id, name: s.seriesName ?? s.name ?? null, seriesType: s.type ?? null, free,
+      // free = open to everyone in the app, active or not; otherwise a held tier
+      eligibleNow: free || byTier, accessBy: free ? "free" : byTier ? "tier" : null,
+      eligibleWithExpectedTier: free || tierIds.some((t) => expectedIds.includes(t)),
       viaTiers: tierIds.filter((t) => current.includes(t) || expectedIds.includes(t)).map((t) => ({ tierid: t, name: tierName(t) })),
       ...seriesProgress(s, progress, episodes, completedSeries),
     };
@@ -219,7 +227,12 @@ function project(raw, opts = {}) {
   if (playlistItems.length) head.push(`${plural(playlistItems.length, "playlist")}${expiredPl ? ` (${expiredPl} expired)` : ""}`);
   if (locked.length) head.push(`locked tiers: ${locked.map((t) => t.name || t.tierid).join(", ")}`);
   if (teamActions.length) head.push(`team actions: ${teamActions.map((a) => a.action).join(", ")}`);
-  if (restricted) head.unshift(`EiFlix RESTRICTED — participant ${status.customerstatus}, last journey ${basisName || status.lastcompletedjourney || "none"}; restart the journey to regain access`);
+  // what the app still opens for a non-active participant: free series and live (app-visible) recommended playlists
+  const freeSeries = seriesItems.filter((s) => s.free);
+  const visiblePlaylists = playlistItems.filter((p) => p.appVisible);
+  const stillOpen = [freeSeries.length ? `${freeSeries.length} free series` : null, visiblePlaylists.length ? plural(visiblePlaylists.length, "live recommended playlist") : null].filter(Boolean);
+  if (restricted) head.unshift(`EiFlix RESTRICTED — participant ${status.customerstatus}, last journey ${basisName || status.lastcompletedjourney || "none"}; restart the journey to regain access` +
+    (stillOpen.length ? ` (still open in the app: ${stillOpen.join(", ")})` : ""));
 
   return envelope({
     now,
@@ -234,12 +247,17 @@ function project(raw, opts = {}) {
       tierMismatch: mismatch, missingTiers: tn(missing), extraTiers: tn(extra),
       lockedTiers: locked.map((t) => ({ tierid: t.tierid, name: t.name, eligibilitymessage: t.eligibilitymessage })),
       eligibleSeriesNames: eligible.map((s) => s.name),
+      freeSeriesNames: freeSeries.map((s) => s.name), // open to everyone, also while restricted
+      openWhileRestricted: restricted ? { freeSeries: freeSeries.map((s) => s.name), livePlaylists: visiblePlaylists.map((p) => p.title || p.playlistid) } : null,
       seriesInProgress: inProg.map((s) => ({ name: s.name, watched: s.watchedEpisodes, completed: s.completedEpisodes, total: s.totalEpisodes, averageProgressPct: s.averageProgressPct, nextEpisode: s.nextEpisode })),
       allTimeCompletedSeries: raw.allTime ? {
         hasRollup: raw.allTime.hasRollup, count: raw.allTime.ids.length,
         series: raw.allTime.ids.map((id) => ({ seriesid: id, name: nameOf(names.get(`series/${id}`)) ?? (raw.series || []).find((s) => s.id === id)?.seriesName ?? null })),
       } : null,
       playlistsActive: playlistItems.filter((p) => !p.isExpired).length, playlistsExpired: expiredPl,
+      // what the app actually shows (recommendation.appViewOf: dated within 2 months, expiry day not passed)
+      playlistsShownInApp: visiblePlaylists.length,
+      playlistsHiddenByAppDateWindow: playlistItems.filter((p) => !p.isExpired && !p.appVisible).length,
       // progress uses the latest 1,000 viewing rows (cost cap): true = older viewing may show as notStarted (completedAllTime is unaffected)
       viewingRowsCapped: (raw.analytics || []).length >= 1000,
       supportGuidance, teamActions,
@@ -274,7 +292,11 @@ async function load(profileid, opts = {}) {
   const tierIds = [...new Set([...(Array.isArray(pmd.tier) ? pmd.tier : []).map(refId), ...ev.expected.map((e) => e.tierid)].filter(Boolean))];
   const chunks = [];
   for (let i = 0; i < tierIds.length; i += 30) chunks.push(tierIds.slice(i, i + 30).map((id) => col(C.TIER).doc(id)));
-  const seriesLists = await Promise.all(chunks.map((refs) => docsOf(C.SERIES, (c) => c.where("tier", "array-contains-any", refs)).catch(() => [])));
+  const seriesLists = await Promise.all([
+    ...chunks.map((refs) => docsOf(C.SERIES, (c) => c.where("tier", "array-contains-any", refs)).catch(() => [])),
+    // free series: open to everyone in the app whatever the tier (T5)
+    docsOf(C.SERIES, (c) => c.where("type", "==", "free")).catch(() => []),
+  ]);
   const seen = new Set();
   const series = seriesLists.flat().filter((s) => (seen.has(s.id) ? false : seen.add(s.id)));
   const watchedIds = new Set(analytics.map((r) => refId(r.videoid)).filter(Boolean));
@@ -296,7 +318,7 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "eiflixAccess",
-  description: "What EiFlix content the participant can watch and why: current tier vs the tier the rules give (mismatch flag), every tier rule evaluated for them (big level / consumed products), locked tiers with their eligibility message, every eligible series with episodes watched / completed / not started, raw viewing rows, and recommended playlists with expiry (isExpired, daysLeft). Read-only — never changes the tier.",
+  description: "What EiFlix content the participant can watch and why: current tier vs the tier the rules give (mismatch flag), every tier rule evaluated for them (big level / consumed products), locked tiers with their eligibility message, every eligible series with episodes watched / completed / not started (accessBy tier, or free = series.type free, open to everyone in the app also while restricted — summary.freeSeriesNames / openWhileRestricted), raw viewing rows, and recommended playlists with expiry (isExpired, daysLeft by IST day) and whether the app shows them (playlistsShownInApp / playlistsHiddenByAppDateWindow). A correct_tier action warns that saving a tier rule re-runs everyone without B!G levels. Read-only — never changes the tier.",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.SERIES.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.EPISODES.name, C.RECOMMENDED_PLAYLIST.name, C.JOURNEY.name, C.PRODUCTS.name, C.BIG_LEVEL.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
