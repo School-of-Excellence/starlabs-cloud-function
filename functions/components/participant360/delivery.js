@@ -27,6 +27,15 @@ function monthKeyOf(v) {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
+/**
+ * "YYYY-MM-DD" of a Timestamp / Date / ISO in IST, or null. Admin date pickers save midnight IST, so "5 Dec" is
+ * stored as 2026-12-04T18:30Z — slicing the UTC ISO gives the day before; this gives the day the admin picked.
+ */
+function istDayOf(v) {
+  const ms = typeof v === "number" ? (Number.isFinite(v) ? v : null) : toMs(v); // toMs ignores plain numbers
+  return ms == null ? null : new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
 /** ISO of the first instant of an IST month "YYYY-MM". */
 function monthStartIso(key) {
   const [y, m] = key.split("-").map(Number);
@@ -102,4 +111,4 @@ function eventLinkOf(deliverable, requests, names, now = new Date()) {
   };
 }
 
-module.exports = { IST_OFFSET_MS, monthKeyOf, monthStartIso, deliveryDateOf, datesOf, requestIdOf, eventLinkOf };
+module.exports = { IST_OFFSET_MS, istDayOf, monthKeyOf, monthStartIso, deliveryDateOf, datesOf, requestIdOf, eventLinkOf };

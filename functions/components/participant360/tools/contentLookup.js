@@ -27,6 +27,8 @@ const {
 // statusOf (participant status + the inactive restriction rule) is shared with eiflixAccess
 const { validityOf } = require("./recommendation");
 const P = require("../progress");
+// replies use the IST day the admin picked, never the UTC ISO slice (validityOf / istDayOf)
+const { istDayOf } = require("../delivery");
 const { evaluateTiers, statusOf } = require("./eiflixAccess");
 
 const CONTENT_TYPES = Object.freeze({ eiflix: "series", solarvoice: "solar voice playlist", generalcontent: "content_urls" });
@@ -97,7 +99,7 @@ function masterIssues(m, copies, assigned, now, docs) {
   const issues = [];
   const v = validityOf(m, now);
   if (m.delete === true) issues.push({ code: "playlist_deleted", detail: "Master playlist is deleted." });
-  if (v.isExpired) issues.push({ code: "playlist_expired", detail: `Master playlist expired on ${v.expiredate.slice(0, 10)}.` });
+  if (v.isExpired) issues.push({ code: "playlist_expired", detail: `Master playlist expired on ${v.expireDayIst} (IST).` });
   const refs = Object.keys(CONTENT_TYPES).flatMap((t) => (Array.isArray(m[t]) ? m[t] : []).map((r) => ({ t, path: pathOf(r, CONTENT_TYPES[t]) })));
   if (!refs.length) issues.push({ code: "playlist_empty", detail: "Master playlist has no content." });
   for (const { path } of refs) if (docs.get(path) === null) issues.push({ code: "playlist_content_missing", detail: `Playlist points to ${path}, which does not exist.` });
@@ -223,7 +225,9 @@ function project(raw, opts = {}) {
 
   // team actions — REPORTED only. Restricted: no access actions (the reply is "restart your journey"); setup fixes still listed.
   const teamActions = [];
-  const where = { playlist: "App Engagement > Manage Recommended Playlist", series: "Content > Series", tier: "Content > Participant Tier Access" };
+  // grant: an existing curated playlist cannot take a new participant — buffermixToRecommendedPlaylist copies a playlist
+  // only when it is CREATED, and the edit screen changes title / expiry / content only. Granting = a new playlist.
+  const where = { playlist: "App Engagement > Manage Recommended Playlist", grant: "Participants Analytics > map recommended playlist to participant", series: "Content > Series", tier: "Content > Participant Tier Access" };
   if (!restricted && access === "assigned_not_copied") {
     for (const x of notCopied) teamActions.push({ action: "create_missing_copy", where: where.playlist, id: x.id, title: x.title, types: x.missingCopyTypes, detail: `Participant is on "${x.title}" but has no copy (${x.missingCopyTypes.join(" / ")}) — re-share it to them so it appears in the app.` });
   }
@@ -232,12 +236,12 @@ function project(raw, opts = {}) {
     if (access === "via_playlist_expired") {
       for (const x of expiredVia) {
         const exp = x.copyExpiredate ?? x.expiredate;
-        teamActions.push({ action: "extend_playlist", where: where.playlist, id: x.id, title: x.title, expiredate: exp, detail: `Extend "${x.title}"${exp ? ` (expired ${exp.slice(0, 10)})` : ""} if access should continue.` });
+        teamActions.push({ action: "extend_playlist", where: where.playlist, id: x.id, title: x.title, expiredate: exp, expireDayIst: istDayOf(exp), detail: `Extend "${x.title}"${exp ? ` (expired ${istDayOf(exp)} IST)` : ""} if access should continue.` });
       }
     } else if (target) {
-      teamActions.push({ action: "grant_playlist", where: where.playlist, id: target.id, title: target.title, detail: `Add the participant to master playlist "${target.title}" with an expiry date.` });
+      teamActions.push({ action: "grant_playlist", where: where.grant, id: target.id, title: target.title, detail: `Create a new curated playlist for this participant with the content of "${target.title}" and an expiry date (${where.grant}). Adding them to the existing playlist does not work: a participant's copy is made only when a playlist is created.` });
     } else if (seriesItems.length) {
-      teamActions.push({ action: "grant_playlist", where: where.playlist, id: null, title: null, detail: `No curated playlist holds "${seriesItems[0].name}" — create one with it and an expiry date, or explain how to reach the tier.` });
+      teamActions.push({ action: "grant_playlist", where: where.grant, id: null, title: null, detail: `No curated playlist holds "${seriesItems[0].name}" — create a new curated playlist for this participant with it and an expiry date (${where.grant}), or explain how to reach the tier.` });
     }
   }
   if (!restricted && seriesItems.some((x) => !x.eligibleNow && x.eligibleWithExpectedTier)) {
@@ -251,7 +255,7 @@ function project(raw, opts = {}) {
   const headline = !query ? "No content name given (contentName)."
     : !all.length ? `No series or playlist matches "${query}".`
       : `"${query}": ${all.length} ${all.length === 1 ? "match" : "matches"} — best ${best.kind} "${best.name ?? best.title}" · access ${access}` +
-        (soonest ? ` until ${soonest.accessUntil.slice(0, 10)}` : "") +
+        (soonest ? ` until ${istDayOf(soonest.accessUntil)} IST (last day ${istDayOf(new Date(new Date(soonest.accessUntil).getTime() - 1))})` : "") +
         (restricted ? ` (would be ${accessIfActive} if active) · participant ${status.customerstatus ?? "not active"}, last journey ${status.lastcompletedjourney ?? "none"} — restart the journey to regain access` : "") +
         (access === "locked" && seriesItems[0] ? ` · unlocked by ${seriesItems[0].unlockedBy.map((u) => u.name).join(", ") || "no tier"}` : "") +
         (teamActions.length ? ` · team actions: ${[...new Set(teamActions.map((a) => a.action))].join(", ")}` : "");
@@ -262,7 +266,11 @@ function project(raw, opts = {}) {
     summary: {
       headline, query, access, accessIfActive, restricted, participant: status,
       bestMatch: best ? { kind: best.kind, id: best.id, name: best.name ?? best.title } : null,
-      expiresOn: soonest ? soonest.accessUntil : null, daysLeft: soonest ? daysUntil(new Date(soonest.accessUntil), now) : null,
+      // expiresOn = stored instant (UTC); expiresOnIst = the day the admin picked; lastDayIst = last day access works
+      expiresOn: soonest ? soonest.accessUntil : null,
+      expiresOnIst: soonest ? istDayOf(soonest.accessUntil) : null,
+      lastDayIst: soonest ? istDayOf(new Date(soonest.accessUntil).getTime() - 1) : null,
+      daysLeft: soonest ? daysUntil(new Date(soonest.accessUntil), now) : null,
       currentTiers: current.map((t) => ({ tierid: t, name: tierName(t) })),
       unlockTiers: [...new Map(seriesItems.flatMap((x) => x.unlockedBy).map((u) => [u.tierid, u])).values()],
       configIssues: all.reduce((a, x) => a + x.configIssues.length, 0),

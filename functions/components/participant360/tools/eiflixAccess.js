@@ -193,8 +193,8 @@ function project(raw, opts = {}) {
   for (const p of restricted ? [] : playlistItems.filter((x) => x.isExpired)) {
     teamActions.push({
       action: "extend_playlist", who: "team", where: "App Engagement > Manage Recommended Playlist",
-      detail: `Playlist "${p.title || p.playlistid}" expired on ${p.expiredate ? p.expiredate.slice(0, 10) : "?"} — extend its expiry date if the participant still needs it.`,
-      playlistid: p.playlistid, title: p.title, expiredate: p.expiredate,
+      detail: `Playlist "${p.title || p.playlistid}" expired on ${p.expireDayIst ? `${p.expireDayIst} (IST)` : "?"} — extend its expiry date if the participant still needs it.`,
+      playlistid: p.playlistid, title: p.title, expiredate: p.expiredate, expireDayIst: p.expireDayIst ?? null,
     });
   }
   const head = [

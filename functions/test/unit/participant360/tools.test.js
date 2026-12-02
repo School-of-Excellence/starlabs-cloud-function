@@ -387,7 +387,21 @@ describe("recommendation: playlist validity", () => {
     expect(d.counts).toMatchObject({ total: 3, expired: 1, deleted: 1 });
     expect(d.summary).toMatchObject({ latestPlaylistId: "p_live", latestPlaylistIsExpired: false, latestPlaylistExpiredate: "2026-09-27T10:00:00.000Z",
       nextExpiringPlaylist: { playlistid: "p_live", title: "Mode list", daysLeft: 10 } });
-    expect(d.summary.headline).toMatch(/latest "Mode list" 0% done, 0% started, 10 days left · 1 expired · access: 2 accessible now$/);
+    expect(d.summary.headline).toMatch(/latest "Mode list" 0% done, 0% started, 10 days left \(expires 2026-09-27 IST, last day 2026-09-27\) · 1 expired · access: 2 accessible now$/);
+  });
+
+  test("#11646: date picked as 5 Dec (midnight IST, stored 4 Dec 18:30Z) -> expireDayIst 5 Dec, last day 4 Dec", () => {
+    const rec = T("recommendation");
+    const v = rec.validityOf({ expiredate: ts("2026-12-04T18:30:00Z") }, new Date("2026-11-30T06:00:00Z"));
+    expect(v).toEqual({ expiredate: "2026-12-04T18:30:00.000Z", expireDayIst: "2026-12-05", lastDayIst: "2026-12-04", isExpired: false, daysLeft: 5 });
+    // a time inside the day: that same IST day is both the expiry day and the last day access works
+    expect(rec.validityOf({ expiredate: ts("2026-12-05T10:00:00Z") }, NOW)).toMatchObject({ expireDayIst: "2026-12-05", lastDayIst: "2026-12-05" });
+    expect(rec.validityOf({}, NOW)).toEqual({ expiredate: null, expireDayIst: null, lastDayIst: null, isExpired: false, daysLeft: null });
+    const d = rec.project({ playlists: [{ id: "p", title: "Mega Consultation Masterclass", date: ts("2026-11-01T00:00:00Z"), expiredate: ts("2026-12-04T18:30:00Z"), list: [] }] },
+      { now: new Date("2026-11-30T06:00:00Z") }).data;
+    expect(d.summary.headline).toContain("(expires 2026-12-05 IST, last day 2026-12-04)");
+    expect(d.summary.headline).not.toContain("2026-12-04T");
+    expect(d.summary.nextExpiringPlaylist).toMatchObject({ expireDayIst: "2026-12-05", lastDayIst: "2026-12-04" });
   });
 });
 
@@ -618,8 +632,8 @@ describe("eiflixAccess: team actions (reported only) and support text from the t
     expect(d.summary.teamActions).toEqual([
       { action: "correct_tier", who: "team", where: "Content > Participant Tier Access", current: ["Silver"], expected: ["Silver", "Gold"],
         detail: "Tier is Silver; the rules give Silver, Gold. Correct it there, or re-trigger the tier update (it re-runs on any profile / journey / product change)." },
-      { action: "extend_playlist", who: "team", where: "App Engagement > Manage Recommended Playlist", playlistid: "p1", title: "BiG taster", expiredate: "2026-09-10T00:00:00.000Z",
-        detail: "Playlist \"BiG taster\" expired on 2026-09-10 — extend its expiry date if the participant still needs it." },
+      { action: "extend_playlist", who: "team", where: "App Engagement > Manage Recommended Playlist", playlistid: "p1", title: "BiG taster", expiredate: "2026-09-10T00:00:00.000Z", expireDayIst: "2026-09-10",
+        detail: "Playlist \"BiG taster\" expired on 2026-09-10 (IST) — extend its expiry date if the participant still needs it." },
     ]);
     expect(d.summary.headline).toMatch(/team actions: correct_tier, extend_playlist$/);
     expect(d.items.find((i) => i.kind === "tier" && i.tierid === "T_GOLD").customersupport).toEqual(["Gold only"]);
@@ -657,6 +671,19 @@ describe("contentLookup.project", () => {
     expect(d.items[0]).toMatchObject({ assigned: false, participantCopies: 0, assignedCount: 2, contents: { eiflix: [{ path: "series/s_mega", name: MEGA.seriesName, exists: true }] }, configIssues: [] });
     expect(d.summary.teamActions.map((a) => [a.action, a.id ?? null, a.code ?? null])).toEqual([["grant_playlist", "m1", null], ["fix_content_config", "s_mega", "episode_no_video"], ["fix_content_config", "s_mega", "episode_missing"]]);
     expect(d.summary.headline).toBe(`"${Q}": 2 matches — best masterPlaylist "July 2026 - Mega Consultation Masterclass" · access locked · unlocked by BiG · team actions: grant_playlist, fix_content_config`);
+    // #11646: an existing curated playlist cannot take a new participant (copies are made only on create) -> new playlist
+    const grant = d.summary.teamActions.find((a) => a.action === "grant_playlist");
+    expect(grant.where).toBe("Participants Analytics > map recommended playlist to participant");
+    expect(grant.detail).toMatch(/^Create a new curated playlist for this participant with the content of "July 2026 - Mega Consultation Masterclass" and an expiry date/);
+    expect(grant.detail).toMatch(/Adding them to the existing playlist does not work/);
+    expect(grant.detail).not.toMatch(/Add the participant to master playlist/);
+  });
+  test("#11646: expiry picked as 5 Dec (stored 4 Dec 18:30Z) -> expiresOnIst 5 Dec, last day 4 Dec, never the UTC day", () => {
+    const m = { ...M1, profileid: ["P"] };
+    const copy = { id: "c1", profileid: "P", bufferdocref: ref("buffermix archive/m1"), type: "eiflix", title: M1.title, expiredate: ts("2026-12-04T18:30:00Z"), list: [ref("series/s_mega")] };
+    const d = CL().project(base({ masters: [{ ...m, expiredate: ts("2026-12-04T18:30:00Z") }], myPlaylists: [copy] }), { now: NOW, contentName: Q }).data;
+    expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-04T18:30:00.000Z", expiresOnIst: "2026-12-05", lastDayIst: "2026-12-04" });
+    expect(d.summary.headline).toMatch(/access via_playlist_active until 2026-12-05 IST \(last day 2026-12-04\)/);
   });
   test("granted: on the master + own copy, active -> via_playlist_active with expiry (the #11646 reply)", () => {
     const m = { ...M1, profileid: ["P"] };
@@ -674,7 +701,10 @@ describe("contentLookup.project", () => {
     const d = CL().project(base({ masters: [m], myPlaylists: [copy] }), { now: NOW, contentName: Q }).data;
     expect(d.summary.access).toBe("via_playlist_expired");
     expect(d.items.find((i) => i.id === "m1").configIssues.map((i) => i.code)).toEqual(["playlist_expired", "expiry_out_of_sync"]);
-    expect(d.summary.teamActions[0]).toMatchObject({ action: "extend_playlist", id: "m1" });
+    // the participant's own copy decides (it expired 1 Sep, before the master's 10 Sep)
+    expect(d.summary.teamActions[0]).toMatchObject({ action: "extend_playlist", id: "m1", expireDayIst: "2026-09-01" });
+    expect(d.summary.teamActions[0].detail).toMatch(/\(expired 2026-09-01 IST\)/);
+    expect(d.items.find((i) => i.id === "m1").configIssues[0].detail).toBe("Master playlist expired on 2026-09-10 (IST).");
     const notCopied = CL().project(base({ masters: [{ ...M1, profileid: ["P"] }] }), { now: NOW, contentName: Q }).data;
     expect(notCopied.items.find((i) => i.id === "m1").configIssues.map((i) => i.code)).toEqual(["assignment_not_fanned_out"]);
   });

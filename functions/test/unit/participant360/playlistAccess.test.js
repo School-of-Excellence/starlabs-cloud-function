@@ -54,7 +54,7 @@ describe("recommendation access: participant doc x playlist doc", () => {
     expect(s).toMatchObject({ assignedInPlaylistDoc: 3, assignedLive: 2, copiesInParticipantDoc: 4, disabledCopies: 0 });
     expect(s.accessibleNow.map((x) => x.playlistid).sort()).toEqual(["c1", "c3", "c4"]);
     expect(s.expired.map((x) => x.playlistid)).toEqual(["c2"]);
-    expect(s.assignedNotCopied).toEqual([{ masterid: "m1", title: "Nov focus", type: "solarvoice", expiredate: "2026-12-31T00:00:00.000Z" }]);
+    expect(s.assignedNotCopied).toEqual([{ masterid: "m1", title: "Nov focus", type: "solarvoice", expiredate: "2026-12-31T00:00:00.000Z", expireDayIst: "2026-12-31" }]);
     expect(s.copiesNotAssigned.map((x) => x.playlistid)).toEqual(["c3"]);
     expect(s.outOfSync.map((x) => x.playlistid).sort()).toEqual(["c2", "c3"]);
     expect(d.summary.latestPlaylistId).toBe("c1");

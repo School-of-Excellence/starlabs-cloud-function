@@ -18,13 +18,24 @@ const {
   toIso, toMs, daysUntil, refId, refPath, plural, newestFirst, tally, tallyText,
 } = require("../envelope");
 const P = require("../progress");
+const { istDayOf } = require("../delivery");
 
-/** expiredate -> { expiredate, isExpired, daysLeft }; no expiredate = open-ended (isExpired false, daysLeft null). */
+/**
+ * expiredate -> { expiredate (UTC ISO, as stored), expireDayIst, lastDayIst, isExpired, daysLeft }; no expiredate =
+ * open-ended (isExpired false, the rest null).
+ * The Manage Recommended Playlist date picker saves midnight IST: "5 Dec" is stored as 2026-12-04T18:30Z.
+ *   expireDayIst = the day the admin picked ("2026-12-05") — use THIS in replies, never expiredate.slice(0, 10).
+ *   lastDayIst   = the last IST day access still works: the day of the instant just before expiry ("2026-12-04"),
+ *                  because access ends at that instant (00:00 IST on 5 Dec).
+ */
 function validityOf(pl, now) {
   const exp = toMs(pl?.expiredate);
-  if (exp == null) return { expiredate: null, isExpired: false, daysLeft: null };
+  if (exp == null) return { expiredate: null, expireDayIst: null, lastDayIst: null, isExpired: false, daysLeft: null };
   const isExpired = exp < now.getTime();
-  return { expiredate: toIso(pl.expiredate), isExpired, daysLeft: isExpired ? 0 : daysUntil(new Date(exp), now) };
+  return {
+    expiredate: toIso(pl.expiredate), expireDayIst: istDayOf(exp), lastDayIst: istDayOf(exp - 1),
+    isExpired, daysLeft: isExpired ? 0 : daysUntil(new Date(exp), now),
+  };
 }
 
 /** Playlist -> contents[] (one per list entry, with items inside) + totals. completedSeries: all-time rollup ids. */
@@ -53,7 +64,7 @@ function projectProcedure(pr, procedures) {
   return {
     kind: "procedure", playlistid: null, procedureid: refId(pr.procedureref) ?? pr.procedureid ?? pr.id,
     title: d?.name ?? d?.title ?? pr.name ?? null, type: "procedure", mode: pr.mode ?? null, date: toIso(pr.date ?? pr.created ?? pr.recommendedAt),
-    expiredate: null, isExpired: false, daysLeft: null, bufferdocref: null, personalised: false,
+    expiredate: null, expireDayIst: null, lastDayIst: null, isExpired: false, daysLeft: null, bufferdocref: null, personalised: false,
     progressPct: pr.completed === true ? 100 : 0, startedPct: pr.completed === true ? 100 : 0, averageProgressPct: null, lastWatched: null,
     counts: { videos: 0, completed: 0, inProgress: 0, notStarted: 0 }, contentNames: [], contents: [], videos: [],
   };
@@ -139,14 +150,14 @@ function project(raw, opts = {}) {
   const latest = pls[0] || null;
   const lastWatched = videos.filter((v) => v.lastWatched).sort((a, b) => b.lastWatched.localeCompare(a.lastWatched))[0] || null;
   const copyRows = playlistRows.filter((p) => p.kind !== "assignedNotCopied");
-  const brief = (p) => ({ playlistid: p.playlistid, masterid: p.access?.masterid ?? null, title: p.title, type: p.type, expiredate: p.expiredate, reason: p.access?.reason ?? null, issues: p.access?.issues ?? [] });
+  const brief = (p) => ({ playlistid: p.playlistid, masterid: p.access?.masterid ?? null, title: p.title, type: p.type, expiredate: p.expiredate, expireDayIst: p.expireDayIst ?? null, lastDayIst: p.lastDayIst ?? null, reason: p.access?.reason ?? null, issues: p.access?.issues ?? [] });
   const access = {
     assignedInPlaylistDoc: masters.length,
     assignedLive: masters.filter((m) => m.delete !== true).length,
     copiesInParticipantDoc: (raw.playlists || []).length,
     accessibleNow: copyRows.filter((p) => p.access?.accessibleNow).map(brief),
     expired: copyRows.filter((p) => p.access && !p.access.accessibleNow).map(brief),
-    assignedNotCopied: rec.missing.map(({ master: m, type }) => ({ masterid: m.id, title: m.title ?? null, type, expiredate: toIso(m.expiredate) })),
+    assignedNotCopied: rec.missing.map(({ master: m, type }) => ({ masterid: m.id, title: m.title ?? null, type, expiredate: toIso(m.expiredate), expireDayIst: istDayOf(m.expiredate) })),
     copiesNotAssigned: copyRows.filter((p) => p.access?.fromCuratedPlaylist && p.access.assignedInPlaylistDoc === false).map(brief),
     outOfSync: copyRows.filter((p) => p.access?.issues.length).map(brief),
     disabledCopies: deleted,
@@ -158,7 +169,7 @@ function project(raw, opts = {}) {
     summary: {
       headline: total
         ? `${plural(total, "recommendation")} (${tallyText(tk)}); ${plural(videos.length, "video")}: ${tallyText(tv)}` +
-          (latest ? ` · latest "${latest.title || latest.playlistid}" ${latest.progressPct}% done, ${latest.startedPct}% started${latest.averageProgressPct != null ? `, avg ${latest.averageProgressPct}% through` : ""}${latest.isExpired ? ", expired " + latest.expiredate.slice(0, 10) : latest.daysLeft != null ? `, ${latest.daysLeft} days left` : ""}` : "") +
+          (latest ? ` · latest "${latest.title || latest.playlistid}" ${latest.progressPct}% done, ${latest.startedPct}% started${latest.averageProgressPct != null ? `, avg ${latest.averageProgressPct}% through` : ""}${latest.isExpired ? ", expired " + latest.expireDayIst + " IST" : latest.daysLeft != null ? `, ${latest.daysLeft} days left (expires ${latest.expireDayIst} IST, last day ${latest.lastDayIst})` : ""}` : "") +
           (expired ? ` · ${expired} expired` : "") +
           ` · access: ${access.accessibleNow.length} accessible now` +
           (access.assignedNotCopied.length ? `, ${access.assignedNotCopied.length} assigned but not copied` : "") +
@@ -167,7 +178,7 @@ function project(raw, opts = {}) {
       access,
       latestPlaylistId: latest?.playlistid ?? null, latestPlaylistTitle: latest?.title ?? null, latestPlaylistDate: latest?.date ?? null,
       latestPlaylistExpiredate: latest?.expiredate ?? null, latestPlaylistIsExpired: latest ? latest.isExpired : null,
-      nextExpiringPlaylist: expiring ? { playlistid: expiring.playlistid, title: expiring.title, expiredate: expiring.expiredate, daysLeft: expiring.daysLeft } : null,
+      nextExpiringPlaylist: expiring ? { playlistid: expiring.playlistid, title: expiring.title, expiredate: expiring.expiredate, expireDayIst: expiring.expireDayIst, lastDayIst: expiring.lastDayIst, daysLeft: expiring.daysLeft } : null,
       overallProgressPct: videos.length ? sv.completedPct : null, overallStartedPct: videos.length ? sv.startedPct : null, overallAverageProgressPct: sv.averageProgressPct,
       lastWatchedVideoid: lastWatched?.videoid ?? null, lastWatchedAt: lastWatched?.lastWatched ?? null, lastWatchedPosition: lastWatched?.lastPosition ?? null,
       allTimeCompletedSeries: raw.allTime ? raw.allTime.ids.length : null,
