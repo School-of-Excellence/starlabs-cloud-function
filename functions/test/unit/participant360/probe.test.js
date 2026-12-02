@@ -6,6 +6,9 @@
  */
 const path = require("path");
 const { makeFirestore, installFirebaseMocks, requireFresh, ts } = require("./helpers/fake-firestore");
+// Appointment 7 days from the real clock: runOne uses the real `now`, so a fixed date (it was 2026-09-22)
+// turns from "upcoming" into "missed" once that day passes.
+const IN_7_DAYS = new Date(Date.now() + 7 * 86400000).toISOString();
 
 const LIB = path.join(__dirname, "../../../scripts/participant360/probe-lib.js");
 const lib = require(LIB);
@@ -167,7 +170,7 @@ describe("probe-lib: runOne / runMany against the real registry with fake Firest
   beforeEach(() => {
     const db = makeFirestore({
       profile_data: { [PID]: { profileid: PID, email: "asha@example.com", name: "Asha" } },
-      appointments: { ap1: { bookedby: PID, starttime: ts("2026-09-22T09:00:00Z"), endtime: ts("2026-09-22T09:45:00Z"), attended: false, cancelled: false, hosts: [] } },
+      appointments: { ap1: { bookedby: PID, starttime: ts(IN_7_DAYS), endtime: ts(new Date(Date.parse(IN_7_DAYS) + 45 * 60000).toISOString()), attended: false, cancelled: false, hosts: [] } },
       queue_token: { qt1: { profile_id: PID, tokenstatus: "active", currentstage: "Requested" } },
     });
     installFirebaseMocks({ dbs: { default: db } });

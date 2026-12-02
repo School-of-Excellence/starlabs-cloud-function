@@ -5,6 +5,9 @@
  * The registry-shape tests live in index.test.js.
  */
 const { makeFirestore, installFirebaseMocks, requireFresh, fakeReq, fakeRes, ts } = require("./helpers/fake-firestore");
+// Appointment 7 days from the real clock: the router does not pass a fixed `now`, so a fixed date (it was
+// 2026-09-22) turns from "upcoming" into "missed" once that day passes.
+const IN_7_DAYS = new Date(Date.now() + 7 * 86400000).toISOString();
 
 const ADMIN_UID = "uidAdmin";
 function baseSeed() {
@@ -17,7 +20,7 @@ function baseSeed() {
       PAH: { profileid: "PAH", email: "ah@x.com", name: "AH", role_ref: { path: "users_roles/urAh", id: "urAh" } }, // no user_ref -> email fallback
       PNR: { profileid: "PNR", email: "noroles@x.com", name: "NoRoles" },
     },
-    appointments: { ap1: { bookedby: "P1", starttime: ts("2026-09-22T09:00:00Z"), endtime: ts("2026-09-22T09:45:00Z"), attended: false, cancelled: false, hosts: [] } },
+    appointments: { ap1: { bookedby: "P1", starttime: ts(IN_7_DAYS), endtime: ts(new Date(Date.parse(IN_7_DAYS) + 45 * 60000).toISOString()), attended: false, cancelled: false, hosts: [] } },
   };
 }
 
