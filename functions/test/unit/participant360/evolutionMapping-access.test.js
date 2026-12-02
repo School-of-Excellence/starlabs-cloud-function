@@ -16,7 +16,8 @@ const VIDEOS = [
   { id: "v2", title: "Part 2", videourl: "https://cdn.example/v2.mp4", created: ts("2026-11-28T00:00:00Z"), urllive: true },
   { id: "v3", title: "Extra", videourl: "https://cdn.example/v3.mp4", created: ts("2026-11-29T00:00:00Z") },
 ];
-const EM_TOKEN = { id: "t1", queueref: ref("queue generation/qEM"), tokenstatus: "Active", currentstage: "In Evolution Mapping Activity" };
+// stagestatus "Approved" + tokenstatus "Active": what the participant page requires (T11 page check)
+const EM_TOKEN = { id: "t1", queueref: ref("queue generation/qEM"), tokenstatus: "Active", stagestatus: "Approved", currentstage: "In Evolution Mapping Activity" };
 const LOGS = [
   { docid: "t1", logdate: ts("2026-11-25T05:00:00Z"), previousstage: "Session 1", currentstage: "Scope Enhancement" },
   { docid: "t1", logdate: ts("2026-11-27T06:00:00Z"), previousstage: "Scope Enhancement", currentstage: "Evolution Prep Orientation" },

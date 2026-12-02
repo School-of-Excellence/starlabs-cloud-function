@@ -4,23 +4,33 @@
  * plus the accelerated-evolution (AEL) ladder and her evolution wishlist.
  *
  * How access works (read from the code, #12009):
- *   1. Her queue token reaches stage "In Evolution Mapping Activity" -> queuesystem.js:766 sends WATI
- *      `em_now_available_48hrs` and stamps liveevolutionmapping/{profileid}.lastupdated (it does NOT set live).
- *   2. The team makes the videos live: Angular Evolution Mapping > Live Evolution Mapping > make live
- *      (live-evolution-mapping.component.ts:309) sets videolist (video URLs), title, live, lastupdated = now and
- *      marks each evolutionmappingvideo urllive: true. Who did it is not stored.
+ *   1. Her queue token's stage CHANGES to "In Evolution Mapping Activity", that stage is not excluded
+ *      (excludequeuestage) and its actiontype in the queue's stageproperty is "link" -> queuesystem.js:766-805 sends
+ *      WATI `em_now_available_48hrs` and stamps liveevolutionmapping/{profileid}.lastupdated with merge. It does NOT
+ *      set live, and it does NOT write profileid on the doc.
+ *   2. The team makes the videos live in Angular Evolution Mapping > Live Evolution Mapping. That screen saves
+ *      videolist (video URLs), title, lastupdated = now and live = its Live toggle, and marks each evolutionmappingvideo
+ *      urllive: true (live-evolution-mapping.component.ts:297-330). The toggle is HIDDEN in "Make" mode (.html:21) and
+ *      starts from `live || null` (:136), so making a CF-stamped doc live in Make mode saves live: null — the videos
+ *      are listed but not live. live: true is written only by that toggle. Who did it is not stored.
  *   3. appointment.js:1501 (scheduled): 24 h after lastupdated -> WATI `em_activity_24hrs_left`; 48 h -> WATI
  *      `em_activity_expired` + live: false — only while her token is Active in that stage in a live queue. The
- *      Angular participant screen also sets live: false when opened more than 48 h after lastupdated.
+ *      participant page also sets live: false when opened more than 48 h after lastupdated (or with no lastupdated).
+ *   4. The videos are shown on the Angular participant web page (participant-evolution-mapping), NOT in the Flutter
+ *      app. The page needs a queue_token with currentstage = the page's stage, stagestatus "Approved" and tokenstatus
+ *      "Active" (participant-evolution-mapping.component.ts:136-141) -> summary.page.wouldShow.
  *   So the 48 hours is the VIEWING WINDOW from lastupdated; re-enabling = make live again (restarts it). No rule
  *   gates it by cohort or segment.
  *
  * access.state:
  *   available        live, less than 48 h since lastupdated
  *   window_expired   48 h passed (live may still read true until the scheduler / Angular turns it off)
- *   not_made_live    her token is in "In Evolution Mapping Activity" but the videos were never made live (no `live`)
  *   disabled         live false while the 48 h had not run out (turned off early)
+ *   live_not_saved   videos are in videolist but live is null / missing — Make mode saved without the Live toggle
+ *   not_made_live    her token is in "In Evolution Mapping Activity" but the videos were never made live (no `live`)
  *   never_enabled    no live record
+ * Data checks: liveDocMissingProfileid (CF-created doc, profileid never written — screens that query by profileid miss
+ * it), deletedVideosStillLive (a video in the live list is deleted in evolutionmappingvideo).
  *
  * Reads: participant metadata (currentael, completedael, crossovermetric, extendedlifeimpact) · liveevolutionmapping
  * (doc id = profileid) · evolutionmappingvideo (her uploaded videos) · accelerated evolution level · participant AEL ·
@@ -60,6 +70,8 @@ function stageFactsOf(tokens = [], logs = []) {
     scopeEnhancementCompletedAt: seLeft ? new Date(seLeft.at).toISOString() : null, nextStageAfterScopeEnhancement: seLeft?.cur ?? null,
     currentStage: current?.currentstage ?? null, currentTokenId: current?.id ?? null, currentQueueId: refId(current?.queueref) ?? null,
     inEvolutionMappingStage: !!emToken,
+    // what the participant page checks on the token (participant-evolution-mapping.component.ts:136-141)
+    emTokenStagestatus: emToken?.stagestatus ?? null, emTokenTokenstatus: emToken?.tokenstatus ?? null,
     evolutionMappingStageEnteredAt: emEntered ? new Date(emEntered.at).toISOString() : null,
     source: "queue_token + queue stage log (stage names and times only)",
   };
@@ -75,10 +87,14 @@ function accessOf(live, stage, now) {
   // live === false is written only when a window ends (scheduler / Angular) or someone turns it off, so it means
   // "was live"; a missing `live` means the videos were never made live (the stage move stamps lastupdated only).
   const wasLive = live?.live === false;
+  // videos listed but live null / missing: Live Evolution Mapping in "Make" mode saved without its (hidden) toggle
+  const listed = Array.isArray(live?.videolist) && live.videolist.length > 0;
+  const liveUnset = live != null && live.live == null;
   let state;
   if (isLive && open) state = "available";
   else if ((isLive || wasLive) && endsMs != null && !open) state = "window_expired";
   else if (wasLive) state = "disabled";
+  else if (liveUnset && listed) state = "live_not_saved";
   else if (stage.inEvolutionMappingStage) state = "not_made_live";
   else state = "never_enabled";
   const hoursLeft = state === "available" ? Math.max(0, Math.round(((endsMs - nowMs) / 3600_000) * 10) / 10) : null;
@@ -87,14 +103,35 @@ function accessOf(live, stage, now) {
     enabledAt: enabledMs != null ? new Date(enabledMs).toISOString() : null, enabledAtIst: istText(enabledMs),
     windowEndsAt: endsMs != null ? new Date(endsMs).toISOString() : null, windowEndsAtIst: istText(endsMs),
     hoursLeft, windowHours: WINDOW_HOURS,
-    rule: "videos are watchable for 48 h from liveevolutionmapping.lastupdated (set by make live, and stamped when her token reaches \"In Evolution Mapping Activity\"); re-enabling = make live again, which restarts the 48 h",
+    rule: "videos are watchable on the participant web page for 48 h from liveevolutionmapping.lastupdated, only while live is true (set only by the Live toggle in Live Evolution Mapping; lastupdated is also stamped when her token moves to \"In Evolution Mapping Activity\" on a link-type stage); re-enabling = make live again with the toggle on, which restarts the 48 h",
   };
 }
 
-function teamActionsOf(access, stage, liveVideos, uploaded) {
+/**
+ * Would the participant web page show the videos now? It loads her queue_token with currentstage = its stage,
+ * stagestatus "Approved", tokenstatus "Active" (participant-evolution-mapping.component.ts:136-141), and the live doc.
+ */
+function pageOf(access, stage) {
+  const blockers = [];
+  if (!stage.inEvolutionMappingStage) blockers.push(`her token is not in "${EM_STAGE}"${stage.currentStage ? ` (current stage "${stage.currentStage}")` : ""}`);
+  else {
+    if (stage.emTokenStagestatus !== "Approved") blockers.push(`token stagestatus is ${stage.emTokenStagestatus ?? "empty"}, not "Approved"`);
+    if (stage.emTokenTokenstatus !== "Active") blockers.push(`token tokenstatus is ${stage.emTokenTokenstatus ?? "empty"}, not "Active"`);
+  }
+  if (access.state !== "available") blockers.push(`videos not available (${access.state})`);
+  return {
+    wouldShow: blockers.length === 0, blockers,
+    where: "Angular participant web page (participant-evolution-mapping) — not the Flutter app",
+    rule: "token currentstage = the page's stage AND stagestatus \"Approved\" AND tokenstatus \"Active\", plus live true within 48 h of lastupdated",
+  };
+}
+
+function teamActionsOf(access, stage, liveVideos, uploaded, page = null) {
   const acts = [];
   if (access.state === "window_expired") {
     acts.push({ action: "re_enable", who: "team", where: WHERE_MAKE_LIVE, detail: `Her 48-hour window ended ${access.windowEndsAtIst}. Make the videos live again if she still needs them — that restarts 48 hours.` });
+  } else if (access.state === "live_not_saved") {
+    acts.push({ action: "switch_live_on", who: "team", where: WHERE_MAKE_LIVE, detail: "Her videos are listed but live was saved empty — the Live toggle is hidden in Make mode. Open her record in Live Evolution Mapping (edit, not Make), switch Live on and save; that starts the 48 hours." });
   } else if (access.state === "not_made_live" || access.state === "disabled") {
     acts.push({ action: "make_live", who: "team", where: WHERE_MAKE_LIVE, detail: access.state === "not_made_live"
       ? `She is in "${EM_STAGE}" but her videos were not made live. Make them live (48-hour window from then).`
@@ -107,6 +144,13 @@ function teamActionsOf(access, stage, liveVideos, uploaded) {
   }
   if (access.state === "available" && !liveVideos.length) {
     acts.push({ action: "check_video_list", who: "team", where: WHERE_MAKE_LIVE, detail: "She is live, but no video is in her live list." });
+  }
+  const deletedLive = liveVideos.filter((v) => v.deleted);
+  if (deletedLive.length) {
+    acts.push({ action: "check_video_list", who: "team", where: WHERE_MAKE_LIVE, detail: `${plural(deletedLive.length, "video")} in her live list ${deletedLive.length === 1 ? "is" : "are"} deleted (${deletedLive.map((v) => v.title || v.id).join(", ")}) — remove ${deletedLive.length === 1 ? "it" : "them"} or upload a replacement.` });
+  }
+  if (access.state === "available" && page && !page.wouldShow) {
+    acts.push({ action: "check_queue_token", who: "team", where: "Queue system (her token)", detail: `Her videos are live but the participant page will not show them: ${page.blockers.join("; ")}.` });
   }
   return acts;
 }
@@ -136,7 +180,11 @@ function project(raw, opts = {}) {
   const liveVideos = mappings.find((m) => m.id === (liveRecord?.id ?? null))?.videos || mappings[0]?.videos || [];
   const uploaded = videos.filter((v) => !v.deleted);
   const notInLiveList = uploaded.filter((v) => !liveVideos.some((l) => l.id === v.id));
-  const teamActions = teamActionsOf(access, stage, liveVideos, uploaded);
+  const page = pageOf(access, stage);
+  const teamActions = teamActionsOf(access, stage, liveVideos, uploaded, page);
+  // data checks (#12009): CF-stamped docs never get profileid; deleted videos left in the live list
+  const deletedVideosStillLive = liveVideos.filter((v) => v.deleted).map((v) => ({ id: v.id, title: v.title }));
+  const liveDocMissingProfileid = !!raw.live && (raw.live.profileid == null || raw.live.profileid === "");
 
   const achieved = new Map();
   for (const a of raw.ael || []) { const lvl = num(first(a.level, a.ael, a.currentael)); if (lvl != null && !achieved.has(lvl)) achieved.set(lvl, a); }
@@ -155,6 +203,7 @@ function project(raw, opts = {}) {
     window_expired: `Evolution Mapping window ENDED ${access.windowEndsAtIst} (opened ${access.enabledAtIst})`,
     not_made_live: `In "${EM_STAGE}" but the videos are NOT live`,
     disabled: "Evolution Mapping videos turned off before the 48 hours ended",
+    live_not_saved: `Evolution Mapping videos LISTED (${plural(liveVideos.length, "video")}) but NOT live — live was saved empty (Make mode hides the Live toggle)`,
     never_enabled: "Evolution Mapping videos never made live",
   }[access.state];
   const stageText = stage.scopeEnhancementCompleted
@@ -162,13 +211,15 @@ function project(raw, opts = {}) {
     : stage.scopeEnhancementStartedAt ? "Scope Enhancement not completed" : "no Scope Enhancement on record";
   const headline = `${accessText} · ${stageText}${stage.currentStage ? ` · current stage "${stage.currentStage}"` : ""}` +
     (uploaded.length ? ` · ${plural(uploaded.length, "video")} uploaded${notInLiveList.length && liveVideos.length ? `, ${notInLiveList.length} not in the live list` : ""}` : " · no videos uploaded") +
+    (access.state === "available" && !page.wouldShow ? ` · the participant page will NOT show them: ${page.blockers.join("; ")}` : "") +
+    (deletedVideosStillLive.length ? ` · ${deletedVideosStillLive.length} deleted video${deletedVideosStillLive.length === 1 ? "" : "s"} still in the live list` : "") +
     ` · AEL level ${currentael ?? "?"}${curName ? ` (${curName})` : ""}` +
     (teamActions.length ? ` · team actions: ${teamActions.map((a) => a.action).join(", ")}` : "");
 
   // nothing of HERS (the AEL level ladder is global config and does not count)
   const hasOwn = liveRecord || mappings.length || uploaded.length || (raw.ael || []).length || wishlist.length || currentael != null || stage.scopeEnhancementStartedAt || stage.currentStage;
   if (!hasOwn) {
-    return emptyEnvelope("No evolution mapping on record for this profile.", now, { access, scopeEnhancement: stage, teamActions: [] });
+    return emptyEnvelope("No evolution mapping on record for this profile.", now, { access, scopeEnhancement: stage, page, teamActions: [] });
   }
   return envelope({
     now,
@@ -176,7 +227,9 @@ function project(raw, opts = {}) {
       headline,
       access, // { state, live, title, enabledAt(+Ist), windowEndsAt(+Ist), hoursLeft, windowHours, rule }
       scopeEnhancement: stage, // { scopeEnhancementCompleted, …CompletedAt, currentStage, inEvolutionMappingStage, evolutionMappingStageEnteredAt }
-      liveVideos: liveVideos.map((v) => ({ id: v.id, title: v.title, videourl: v.videourl })),
+      page, // { wouldShow, blockers[], where, rule } — the Angular participant web page, not the Flutter app
+      dataChecks: { liveDocMissingProfileid, deletedVideosStillLive },
+      liveVideos: liveVideos.map((v) => ({ id: v.id, title: v.title, videourl: v.videourl, deleted: v.deleted === true })),
       videosNotInLiveList: notInLiveList.map((v) => ({ id: v.id, title: v.title })),
       teamActions,
       currentael, currentLevelName: curName, completedael: completed, crossovermetric: num(pmd.crossovermetric), extendedlifeimpact: num(pmd.extendedlifeimpact),
@@ -206,7 +259,7 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "evolutionMapping",
-  description: "Evolution Mapping videos for the participant: summary.access — can she watch them NOW: state available | window_expired | not_made_live | disabled | never_enabled, enabledAt and windowEndsAt (48 hours from liveevolutionmapping.lastupdated, also in IST), hoursLeft; the videos in her live list with titles and uploaded videos missing from it; summary.scopeEnhancement — Scope Enhancement completed and when, current queue stage, whether she is in \"In Evolution Mapping Activity\"; team actions (re_enable / make_live in Live Evolution Mapping — making live restarts the 48 hours; upload_videos). Videos are NOT enabled 48 hours after Scope Enhancement: the 48 hours is the viewing window. Also the AEL ladder and evolution wishlist. WhatsApp em_* messages: use communication.",
+  description: "Evolution Mapping videos for the participant: summary.access — can she watch them NOW: state available | window_expired | disabled | live_not_saved (videos listed but live saved empty: Make mode hides the Live toggle — switch Live on in edit) | not_made_live | never_enabled, enabledAt and windowEndsAt (48 hours from liveevolutionmapping.lastupdated, also in IST), hoursLeft; the videos in her live list with titles and uploaded videos missing from it; summary.scopeEnhancement — Scope Enhancement completed and when, current queue stage, whether she is in \"In Evolution Mapping Activity\"; summary.page — would the Angular participant web page show them (the videos are a web page, not the Flutter app: token stagestatus Approved + tokenstatus Active in the stage, blockers listed); summary.dataChecks — liveDocMissingProfileid, deletedVideosStillLive; team actions (re_enable / make_live / switch_live_on in Live Evolution Mapping — making live with the toggle on restarts the 48 hours; upload_videos; check_video_list; check_queue_token). lastupdated is stamped by the queue only when her token moves to \"In Evolution Mapping Activity\" on a link-type stage; live true comes only from the Live toggle. Videos are NOT enabled 48 hours after Scope Enhancement: the 48 hours is the viewing window. Also the AEL ladder and evolution wishlist. WhatsApp em_* messages: use communication.",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.LIVE_EVOLUTION.name, C.EVOLUTION_VIDEO.name, C.AEL_LEVELS.name, C.PARTICIPANT_AEL.name, C.WISHLIST_LOG.name, C.QUEUE_TOKEN.name, C.QUEUE_STAGE_LOG.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
