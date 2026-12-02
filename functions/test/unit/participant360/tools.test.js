@@ -102,7 +102,7 @@ describe("activeProduct.project", () => {
     expect(d.items[0]).toMatchObject({ participantproductid: "pp_a2", isCurrent: true, status: "ongoing", delivery: { currentStep: 2, totalSteps: 4, progressPct: 50 } });
     expect(d.items[0].deliverables.length).toBe(1);
     expect(d.items.find((p) => p.participantproductid === "pp_a3")).toMatchObject({ status: "not_started", isUnconsumed: true });
-    expect(d.summary).toMatchObject({ currentProductName: "Triple ATC", nextAction: "in queue", currentStep: 2, totalSteps: 4 });
+    expect(d.summary).toMatchObject({ currentProductName: "Triple ATC", nextAction: "fill form" /* T7: channel = the current deliverable type, not deliverymode */, currentStep: 2, totalSteps: 4 });
     expect(d.counts).toMatchObject({ total: 3, completed: 1, ongoing: 1, not_started: 1, unconsumed: 1, deliverables: 2, deliverablesCompleted: 1 });
     expect(d.summary).toMatchObject({ statusBreakdown: { completed: 1, ongoing: 1, null: 1 }, activeStatuses: ["ongoing", "initiated"] });
   });

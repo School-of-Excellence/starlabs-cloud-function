@@ -15,7 +15,7 @@ const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
   toIso, toMs, refId, refPath, normalizeStatus, tally, tallyText, plural,
 } = require("../envelope");
-const { datesOf, eventLinkOf } = require("../delivery");
+const { datesOf, eventLinkOf, istDayOf } = require("../delivery");
 
 /**
  * Statuses that make a product "the active product", in priority order. Operator decision
@@ -34,7 +34,27 @@ function projectStatusDates(v) {
   return out;
 }
 
-const day = (iso) => (iso ? iso.slice(0, 10) : "?");
+/** Calendar day in IST (the participant's day), not the UTC date. */
+const day = (iso) => istDayOf(iso) ?? "?";
+
+/**
+ * Delivery channel (T7, 2026-12-02). participantsproduct.deliverymode holds the product MODE name
+ * ("Priority Mode", "Big Mode", … — participantmode.js:49), never a channel. The channel is the `type` the CF
+ * writes on every delivery step and deliverable (participantproduct.js:80-100): appointment | form | report |
+ * queue | event | fieldwork | unknown. Current step = the ready / ongoing one, else the first not completed.
+ * A deliverymode that already is a channel word is kept as the last fallback.
+ */
+const CHANNELS = new Set(["appointment", "form", "report", "queue", "event", "fieldwork"]);
+function channelOf(steps, dls, deliverymode) {
+  const st = (x) => normalizeStatus(x?.status);
+  const step = Array.isArray(steps) ? (steps.find((x) => ["ongoing", "ready"].includes(st(x))) || steps.find((x) => st(x) !== "completed")) : null;
+  if (step?.type) return { channel: String(step.type).toLowerCase(), channelSource: "delivery step", currentStepLabel: step.label ?? null };
+  const d = dls.find((x) => x.status === "ongoing") || dls.find((x) => x.status === "ready") || dls.find((x) => x.status !== "completed");
+  if (d?.type) return { channel: String(d.type).toLowerCase(), channelSource: "deliverable", currentStepLabel: step?.label ?? null };
+  const mode = String(deliverymode || "").toLowerCase();
+  if (CHANNELS.has(mode)) return { channel: mode, channelSource: "deliverymode", currentStepLabel: null };
+  return { channel: null, channelSource: null, currentStepLabel: step?.label ?? null };
+}
 
 /**
  * Next action. For event / queue-delivered products it follows the event state (gap fix 2026-11-18), using the linked
@@ -45,7 +65,7 @@ const day = (iso) => (iso ? iso.slice(0, 10) : "?");
  */
 function nextActionFor(p, now) {
   if (p.status === "completed") return { action: null, detail: null };
-  const mode = (p.deliverymode || "").toLowerCase();
+  const mode = p.channel || "";
   const nowMs = now.getTime();
   const linked = p.deliverables.filter((d) => d.event);
   const open = linked.find((d) => d.status === "ongoing") || linked.find((d) => d.status !== "completed") || null;
@@ -73,6 +93,8 @@ function nextActionFor(p, now) {
   }
   switch (mode) {
     case "appointment": return { action: "book appointment", detail: null };
+    case "form": return { action: `fill form${p.currentStepLabel ? ` "${p.currentStepLabel}"` : ""}`, detail: null };
+    case "report": return { action: "awaiting report", detail: null };
     case "content": return { action: "consume content", detail: null };
     default: return { action: p.status === "not_started" ? "start product" : "continue product", detail: null };
   }
@@ -104,10 +126,14 @@ function projectProduct(psp, names, seqDoc, deliverables, pmd, requests, now) {
   const totalSteps = steps ? steps.length : null;
   const currentStep = steps ? steps.filter((s) => normalizeStatus(s?.status) === "completed").length : (dls.length ? dls.filter((d) => d.status === "completed").length : null);
   const status = normalizeStatus(psp.status);
+  const ch = channelOf(steps, dls, psp.deliverymode);
+  // activated (initiated / ongoing) but the CF never built the delivery list: no steps and no deliverables
+  const deliveryListMissing = ["initiated", "ongoing"].includes(status) && !(steps && steps.length) && dls.length === 0;
   const nameDoc = names.get(refPath(psp.productref));
   return {
     participantproductid: psp.id, productref: refPath(psp.productref), productname: nameDoc ? nameDoc.product || nameDoc.name || nameDoc.title || null : null,
-    deliverymode: psp.deliverymode ?? null, deliverytype: psp.deliverytype ?? null, sequenceorder: psp.sequenceorder ?? null,
+    deliverymode: psp.deliverymode ?? null, channel: ch.channel, channelSource: ch.channelSource, currentStepLabel: ch.currentStepLabel,
+    deliveryListMissing, deliverytype: psp.deliverytype ?? null, sequenceorder: psp.sequenceorder ?? null,
     status, rawStatus: psp.status ?? null, statusdates: projectStatusDates(psp.statusdate), statusdate: typeof psp.statusdate?.toDate === "function" ? toIso(psp.statusdate) : (psp.statusdate && typeof psp.statusdate === "object" ? toIso(psp.statusdate[psp.status]) : toIso(psp.statusdate)),
     tentativestart: dates.tentativestart, planMonth: dates.planMonth,
     deliveryDate: dates.deliveryDate, eventMonth: dates.eventMonth, planMatchesEvent: dates.planMatchesEvent,
@@ -147,15 +173,18 @@ function project(raw, opts = {}) {
   const dls = products.flatMap((p) => p.deliverables);
   const nextAction = current ? current.nextAction : null;
   const inNow = products.filter((p) => p.inEventDeliveryNow);
+  const listMissing = products.filter((p) => p.deliveryListMissing);
   return envelope({
     now,
     summary: {
       headline: total
-        ? (current ? `Active product ${current.productname || current.participantproductid} (${current.deliverymode || "?"}, ${current.status}${current.delivery.totalSteps ? `, step ${current.delivery.currentStep}/${current.delivery.totalSteps}` : ""}) — ${nextAction}` : (t.completed === total ? "All products completed" : `No active product (none with status ${ACTIVE_STATUSES.join(" | ")})`)) + ` · ${plural(total, "product")} by status: ${tallyText(statusBreakdown)}`
+        ? (current ? `Active product ${current.productname || current.participantproductid} (${current.channel || current.deliverymode || "?"}, ${current.status}${current.delivery.totalSteps ? `, step ${current.delivery.currentStep}/${current.delivery.totalSteps}` : ""}) — ${nextAction}` : (t.completed === total ? "All products completed" : `No active product (none with status ${ACTIVE_STATUSES.join(" | ")})`)) + ` · ${plural(total, "product")} by status: ${tallyText(statusBreakdown)}`
+        + (listMissing.length ? ` · delivery list MISSING for ${listMissing.map((p) => p.productname || p.participantproductid).join(", ")} (no delivery steps or deliverables)` : "")
         : "No product enrollment on record for this profile.",
       statusBreakdown, activeStatuses: [...ACTIVE_STATUSES],
       currentParticipantproductid: current?.participantproductid ?? null, currentProductName: current?.productname ?? null,
-      currentDeliverymode: current?.deliverymode ?? null, currentStatus: current?.status ?? null,
+      currentDeliverymode: current?.deliverymode ?? null, currentChannel: current?.channel ?? null, currentChannelSource: current?.channelSource ?? null,
+      currentDeliveryListMissing: current ? current.deliveryListMissing : null, currentStatus: current?.status ?? null,
       currentStep: current?.delivery.currentStep ?? null, totalSteps: current?.delivery.totalSteps ?? null,
       nextAction, nextActionDetail: current?.nextActionDetail ?? null,
       lastStatusChange: products.map((p) => p.statusdate).filter(Boolean).sort().pop() ?? null,
@@ -172,7 +201,7 @@ function project(raw, opts = {}) {
       // product statuses is counted in `other` (statusBreakdown lists the raw values).
       total, completed: t.completed || 0, ongoing: t.ongoing || 0, initiated: t.initiated || 0, not_started: t.not_started || 0, cancelled: t.cancelled || 0,
       other: products.filter((p) => !KNOWN_PRODUCT_STATUS.has(p.status)).length,
-      unconsumed: products.filter((p) => p.isUnconsumed).length,
+      unconsumed: products.filter((p) => p.isUnconsumed).length, deliveryListMissing: listMissing.length,
       deliverables: dls.length, deliverablesCompleted: dls.filter((d) => d.status === "completed").length,
     },
     items,
@@ -196,9 +225,9 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "activeProduct",
-  description: "The product the participant is on right now (status ongoing, else initiated) and every other enrollment: delivery mode, raw status with every status date, a count of each status value found, step position in the delivery sequence, deliverables with the event request each belongs to (attendance from the request status; in that event delivery now = deliverable ongoing), dates (plan month, event dates from eventref, and effectiveDelivery = the one to use: event dates when approved for an event, else the plan month), and the next action — for event / queue products it follows the event (attend on <date> / at the event now / attendance not marked / attended — continue). NOT for journey/subscription (use purchase).",
+  description: "The product the participant is on right now (status ongoing, else initiated) and every other enrollment: product mode (deliverymode holds the mode name, e.g. Priority Mode), delivery channel of the current step (the type on the delivery step / deliverable: appointment, form, report, queue, event, fieldwork), deliveryListMissing when an activated product has no delivery steps or deliverables, raw status with every status date, a count of each status value found, step position in the delivery sequence, deliverables with the event request each belongs to (attendance from the request status; in that event delivery now = deliverable ongoing), dates (plan month, event dates from eventref, and effectiveDelivery = the one to use: event dates when approved for an event, else the plan month), and the next action — for event / queue products it follows the event (attend on <date> / at the event now / attendance not marked / attended — continue). NOT for journey/subscription (use purchase).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.PSP.name, C.DELIVERY_SEQUENCE.name, C.DELIVERABLES.name, C.PRODUCTS.name, C.EVENT_REQUEST.name, C.EVENT_COLLECTION.name, C.QUEUE_GENERATION.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, ACTIVE_STATUSES,
+  load, project, channelOf, ACTIVE_STATUSES,
 });

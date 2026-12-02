@@ -168,7 +168,7 @@ describe("tool.load() against the golden seed", () => {
 
   test("activeProduct: sequence doc keyed by profileid, deliverables by participantproductid", async () => {
     const d = okData(await tool("activeProduct").load(PID, opts));
-    expect(d.summary).toMatchObject({ currentParticipantproductid: "pp2", currentProductName: "Triple ATC", currentStep: 1, totalSteps: 2, nextAction: "in queue" });
+    expect(d.summary).toMatchObject({ currentParticipantproductid: "pp2", currentProductName: "Triple ATC", currentStep: 1, totalSteps: 2, nextAction: "fill form" /* T7: deliverable type */ });
     expect(d.items[0].deliverables).toHaveLength(1);
     expect(d.counts.total).toBe(2);
   });
