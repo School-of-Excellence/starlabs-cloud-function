@@ -382,26 +382,27 @@ describe("recommendation: playlist validity", () => {
       { id: "p_open", title: "No end", date: ts("2026-07-01T00:00:00Z"), list: [] },
       { id: "p_del", title: "Removed", date: ts("2026-09-15T00:00:00Z"), delete: true, list: [] },
     ] }, { now: NOW }));
-    expect(d.items.map((p) => [p.playlistid, p.isExpired, p.daysLeft])).toEqual([["p_live", false, 10], ["p_exp", true, 0], ["p_open", false, null]]);
+    expect(d.items.map((p) => [p.playlistid, p.isExpired, p.daysLeft])).toEqual([["p_live", false, 11], ["p_exp", true, 0], ["p_open", false, null]]);
     expect(d.items.find((p) => p.playlistid === "p_exp").expiredate).toBe("2026-09-10T00:00:00.000Z");
     expect(d.counts).toMatchObject({ total: 3, expired: 1, deleted: 1 });
     expect(d.summary).toMatchObject({ latestPlaylistId: "p_live", latestPlaylistIsExpired: false, latestPlaylistExpiredate: "2026-09-27T10:00:00.000Z",
-      nextExpiringPlaylist: { playlistid: "p_live", title: "Mode list", daysLeft: 10 } });
-    expect(d.summary.headline).toMatch(/latest "Mode list" 0% done, 0% started, 10 days left \(expires 2026-09-27 IST, last day 2026-09-27\) · 1 expired · access: 2 accessible now$/);
+      nextExpiringPlaylist: { playlistid: "p_live", title: "Mode list", daysLeft: 11 } });
+    // p_open is dated 2026-07-01: the app loads only copies dated after 2026-07-17 (2 months before NOW) -> hidden (#11716)
+    expect(d.summary.headline).toMatch(/latest "Mode list" 0% done, 0% started, 11 days left \(last day 2026-09-27 IST\) · 1 expired · access: 1 accessible now, 1 hidden by the app's 2-month date window$/);
   });
 
-  test("#11646: date picked as 5 Dec (midnight IST, stored 4 Dec 18:30Z) -> expireDayIst 5 Dec, last day 4 Dec", () => {
+  test("#11646 / #11716: date picked as 5 Dec (midnight IST, stored 4 Dec 18:30Z) -> expireDayIst 5 Dec, the app shows it THROUGH 5 Dec", () => {
     const rec = T("recommendation");
     const v = rec.validityOf({ expiredate: ts("2026-12-04T18:30:00Z") }, new Date("2026-11-30T06:00:00Z"));
-    expect(v).toEqual({ expiredate: "2026-12-04T18:30:00.000Z", expireDayIst: "2026-12-05", lastDayIst: "2026-12-04", isExpired: false, daysLeft: 5 });
+    expect(v).toEqual({ expiredate: "2026-12-04T18:30:00.000Z", expireDayIst: "2026-12-05", lastDayIst: "2026-12-05", isExpired: false, daysLeft: 6 });
     // a time inside the day: that same IST day is both the expiry day and the last day access works
     expect(rec.validityOf({ expiredate: ts("2026-12-05T10:00:00Z") }, NOW)).toMatchObject({ expireDayIst: "2026-12-05", lastDayIst: "2026-12-05" });
     expect(rec.validityOf({}, NOW)).toEqual({ expiredate: null, expireDayIst: null, lastDayIst: null, isExpired: false, daysLeft: null });
     const d = rec.project({ playlists: [{ id: "p", title: "Mega Consultation Masterclass", date: ts("2026-11-01T00:00:00Z"), expiredate: ts("2026-12-04T18:30:00Z"), list: [] }] },
       { now: new Date("2026-11-30T06:00:00Z") }).data;
-    expect(d.summary.headline).toContain("(expires 2026-12-05 IST, last day 2026-12-04)");
+    expect(d.summary.headline).toContain("6 days left (last day 2026-12-05 IST)");
     expect(d.summary.headline).not.toContain("2026-12-04T");
-    expect(d.summary.nextExpiringPlaylist).toMatchObject({ expireDayIst: "2026-12-05", lastDayIst: "2026-12-04" });
+    expect(d.summary.nextExpiringPlaylist).toMatchObject({ expireDayIst: "2026-12-05", lastDayIst: "2026-12-05" });
   });
 });
 
@@ -432,7 +433,7 @@ describe("recommendation: curated playlist contents (list = series / solar voice
       ["series", "series/s_mega", "Mega Consultation Masterclass", true, 3, 33], ["series", "series/s_gone", null, false, 0, 0],
     ]);
     expect(eif.contents[0].items.map((v) => [v.videoid, v.title, v.status])).toEqual([["e1", "Session 1", "completed"], ["e2", "Session 2", "inProgress"], ["e3", "Session 3", "notStarted"]]);
-    expect(eif).toMatchObject({ progressPct: 33, counts: { videos: 3, completed: 1, inProgress: 1, notStarted: 1, contents: 2 }, isExpired: false, daysLeft: 79 });
+    expect(eif).toMatchObject({ progressPct: 33, counts: { videos: 3, completed: 1, inProgress: 1, notStarted: 1, contents: 2 }, isExpired: false, daysLeft: 80 });
     const sv = d.items.find((p) => p.playlistid === "p_sv");
     expect(sv.contents[0]).toMatchObject({ kind: "solarvoicePlaylist", name: "Morning Walk", counts: { items: 2, inProgress: 1, notStarted: 1 } });
     expect(sv.contents[0].items.map((v) => [v.videoid, v.title, v.type])).toEqual([["a1", "Walk 1", "solarvoice"], ["a2", "Walk 2", "solarvoice"]]);
@@ -517,7 +518,7 @@ describe("eiflixAccess.project", () => {
     const views = d.items.filter((i) => i.kind === "view");
     expect(views.map((v) => [v.videoid, v.logdate.slice(0, 10), v.seriesids])).toEqual([["e3", "2026-07-13", ["s_jan"]], ["e3", "2026-07-12", ["s_jan"]], ["e2", "2026-07-11", ["s_jan"]], ["e1", "2026-07-10", ["s_jan"]], ["e10", "2026-06-01", ["s_done"]]]);
     const pls = d.items.filter((i) => i.kind === "playlist");
-    expect(pls.map((p) => [p.playlistid, p.playlistKind, p.isExpired, p.daysLeft])).toEqual([["p2", "modeBased", false, 10], ["p1", "personal", true, 0]]);
+    expect(pls.map((p) => [p.playlistid, p.playlistKind, p.isExpired, p.daysLeft])).toEqual([["p2", "modeBased", false, 11], ["p1", "personal", true, 0]]);
     expect(JSON.stringify(d)).not.toMatch(/atcmodel|"m1"/);
   });
   test("wrong tier: mismatch flagged, series the expected tier would unlock marked, limit caps raw views only", () => {
@@ -666,7 +667,7 @@ describe("contentLookup.project", () => {
     const s = d.items.find((i) => i.id === "s_mega");
     expect(s).toMatchObject({ eligibleNow: false, eligibleWithExpectedTier: false, progress: { totalItems: 3, watched: 1, completed: 1, pct: 33 },
       howToUnlock: [{ ruleid: "r_big", tiername: "BiG", by: "biglevel", met: false }],
-      inPlaylists: [{ masterid: "m1", assigned: false, hasCopy: false, deleted: false, isExpired: false, daysLeft: 79 }] });
+      inPlaylists: [{ masterid: "m1", assigned: false, hasCopy: false, deleted: false, isExpired: false, daysLeft: 80 }] });
     expect(s.configIssues.map((i) => i.code)).toEqual(["episode_no_video", "episode_missing"]);
     expect(d.items[0]).toMatchObject({ assigned: false, participantCopies: 0, assignedCount: 2, contents: { eiflix: [{ path: "series/s_mega", name: MEGA.seriesName, exists: true }] }, configIssues: [] });
     expect(d.summary.teamActions.map((a) => [a.action, a.id ?? null, a.code ?? null])).toEqual([["grant_playlist", "m1", null], ["fix_content_config", "s_mega", "episode_no_video"], ["fix_content_config", "s_mega", "episode_missing"]]);
@@ -680,20 +681,21 @@ describe("contentLookup.project", () => {
   });
   test("#11646: expiry picked as 5 Dec (stored 4 Dec 18:30Z) -> expiresOnIst 5 Dec, last day 4 Dec, never the UTC day", () => {
     const m = { ...M1, profileid: ["P"] };
-    const copy = { id: "c1", profileid: "P", bufferdocref: ref("buffermix archive/m1"), type: "eiflix", title: M1.title, expiredate: ts("2026-12-04T18:30:00Z"), list: [ref("series/s_mega")] };
+    const copy = { id: "c1", profileid: "P", bufferdocref: ref("buffermix archive/m1"), type: "eiflix", title: M1.title, date: ts("2026-09-01T00:00:00Z"), expiredate: ts("2026-12-04T18:30:00Z"), list: [ref("series/s_mega")] };
     const d = CL().project(base({ masters: [{ ...m, expiredate: ts("2026-12-04T18:30:00Z") }], myPlaylists: [copy] }), { now: NOW, contentName: Q }).data;
-    expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-04T18:30:00.000Z", expiresOnIst: "2026-12-05", lastDayIst: "2026-12-04" });
-    expect(d.summary.headline).toMatch(/access via_playlist_active until 2026-12-05 IST \(last day 2026-12-04\)/);
+    // the app's 2-month window (copy dated 1 Sep) ends on 1 Nov, before the 5 Dec expiry -> last day in the app 1 Nov
+    expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-04T18:30:00.000Z", expiresOnIst: "2026-12-05", lastDayIst: "2026-11-01" });
+    expect(d.summary.headline).toMatch(/access via_playlist_active · last day in the app 2026-11-01 IST \(expiry 2026-12-05, but the app's 2-month date window ends first\)/);
   });
   test("granted: on the master + own copy, active -> via_playlist_active with expiry (the #11646 reply)", () => {
     const m = { ...M1, profileid: ["P"] };
-    const copy = { id: "c1", profileid: "P", bufferdocref: ref("buffermix archive/m1"), type: "eiflix", title: M1.title, expiredate: ts("2026-12-05T00:00:00Z"), list: [ref("series/s_mega")] };
+    const copy = { id: "c1", profileid: "P", bufferdocref: ref("buffermix archive/m1"), type: "eiflix", title: M1.title, date: ts("2026-09-16T00:00:00Z"), expiredate: ts("2026-12-05T00:00:00Z"), list: [ref("series/s_mega")] };
     const d = CL().project(base({ masters: [m], myPlaylists: [copy] }), { now: NOW, contentName: Q }).data;
-    expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-05T00:00:00.000Z", daysLeft: 79 });
+    expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-05T00:00:00.000Z", lastDayIst: "2026-11-16", daysLeft: 61 });
     expect(d.items.find((i) => i.id === "m1")).toMatchObject({ assigned: true, participantCopies: 1, configIssues: [] });
     expect(d.counts).toMatchObject({ participantPlaylists: 0 }); // the copy belongs to the matched master
     expect(d.summary.teamActions.map((a) => a.action)).not.toContain("grant_playlist");
-    expect(d.summary.headline).toMatch(/access via_playlist_active until 2026-12-05/);
+    expect(d.summary.headline).toMatch(/access via_playlist_active · last day in the app 2026-11-16 IST \(expiry 2026-12-05/);
   });
   test("expired / out of sync / not copied -> via_playlist_expired, extend_playlist, setup issues", () => {
     const m = { ...M1, profileid: ["P"], expiredate: ts("2026-09-10T00:00:00Z") };

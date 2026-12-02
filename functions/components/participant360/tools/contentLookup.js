@@ -17,6 +17,15 @@
  * eligibility messages), content analytics (progress) and episodes / solar voice playlists / content_urls (existence).
  *
  * Setup checks are REPORTED (configIssues + teamActions); this tool never writes.
+ *
+ * App rules mirrored (#11716 / #11646, 2026-12-02):
+ *   - a participant copy is accessible when the APP shows it (recommendation.appViewOf): not deleted, dated within the
+ *     app's 2-month query window, expiry DAY not before today. A copy hidden only by its old date is
+ *     via_playlist_hidden_old_date (extending the expiry does not help: the copy keeps the curated playlist's date).
+ *   - series.type "free" is open to everyone, active or not (eiflixHome.dart:843-860) -> free_series; free and
+ *     "exclusive" series need no tier, so series_no_tier is not raised for them.
+ *   - restricted_inactive applies to tier access only: the app keeps a live recommended playlist and free series open
+ *     for a non-active participant.
  */
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
@@ -25,7 +34,7 @@ const {
 } = require("../envelope");
 
 // statusOf (participant status + the inactive restriction rule) is shared with eiflixAccess
-const { validityOf } = require("./recommendation");
+const { validityOf, appViewOf } = require("./recommendation");
 const P = require("../progress");
 // replies use the IST day the admin picked, never the UTC ISO slice (validityOf / istDayOf)
 const { istDayOf } = require("../delivery");
@@ -72,7 +81,9 @@ function progressOf(leaves, ctx) {
 function seriesIssues(s, docs, tiers) {
   const issues = [];
   const tierIds = (Array.isArray(s.tier) ? s.tier : []).map(refId).filter(Boolean);
-  if (!tierIds.length) issues.push({ code: "series_no_tier", detail: "Series has no tier — no participant gets it through their tier." });
+  // free series are open to all and exclusive ones are given through playlists — neither needs a tier
+  const tierless = ["free", "exclusive"].includes(String(s.type ?? "").toLowerCase());
+  if (!tierIds.length && !tierless) issues.push({ code: "series_no_tier", detail: "Series has no tier — no participant gets it through their tier." });
   for (const t of tierIds) if (!tiers.has(t)) issues.push({ code: "series_unknown_tier", detail: `Series points to tier ${t}, which does not exist.` });
   const seq = (Array.isArray(s.sequence) ? s.sequence : []).map(refId).filter(Boolean);
   if (!seq.length) issues.push({ code: "series_no_episodes", detail: "Series has no episodes." });
@@ -150,7 +161,7 @@ function project(raw, opts = {}) {
     // the series sits in the master's eiflix list, so only an EiFlix copy makes it visible
     const ec = copies.filter((c) => c.type === "eiflix" && c.delete !== true);
     return { masterid: m.id, title: m.title ?? null, assigned: (m.profileid || []).includes(pid), hasCopy: ec.length > 0,
-      copyLive: ec.some((c) => !validityOf(c, now).isExpired), deleted: m.delete === true, ...v };
+      copyLive: ec.some((c) => appViewOf(c, now).appVisible), deleted: m.delete === true, ...v };
   });
 
   const seriesItems = seriesHits.map(({ s, score }) => {
@@ -163,9 +174,14 @@ function project(raw, opts = {}) {
         ? { productid: q.productid, productname: nameOfDoc(docs.get(`products/${q.productid}`)), count: q.count, consumed: q.consumed, met: q.met }
         : { biglevelids: q.biglevelids, biglevels: q.biglevelids.map((id) => levelName(id)), matchedLevels: (q.matchedLevels || []).map((id) => levelName(id)), met: q.met })),
     }));
+    const free = String(s.type ?? "").toLowerCase() === "free";
+    const byTierNow = unlockedBy.some((u) => u.held);
     return {
       kind: "series", id: s.id, name: s.seriesName ?? s.name ?? null, score, matchedVia: "name",
-      eligibleNow: unlockedBy.some((u) => u.held), eligibleWithExpectedTier: unlockedBy.some((u) => u.expected),
+      seriesType: s.type ?? null, free,
+      // free = open to everyone in the app, whatever the tier or customer status
+      eligibleNow: free || byTierNow, accessBy: free ? "free" : byTierNow ? "tier" : null,
+      eligibleWithExpectedTier: unlockedBy.some((u) => u.expected),
       unlockedBy, howToUnlock, inPlaylists: playlistsContaining(sPath),
       progress: progressOf(leavesOf("eiflix", sPath, docs), ctx), completedAllTime: completedSeries.has(s.id),
       configIssues: seriesIssues(s, docs, tiers),
@@ -182,16 +198,21 @@ function project(raw, opts = {}) {
     const copies = myCopiesOf(m), assigned = (m.profileid || []).includes(pid);
     // what the APP shows is the participant's copy (recommended mix playlist) — same rule as recommendation.reconcile()
     const kept = copies.filter((c) => c.delete !== true);
-    const live = kept.filter((c) => !validityOf(c, now).isExpired);
+    // live = shown by the app (appViewOf: not deleted, inside the 2-month date window, expiry day not passed)
+    const live = kept.filter((c) => appViewOf(c, now).appVisible);
     const untilList = live.map((c) => validityOf(c, now).expiredate);
-    const accessUntil = live.length && untilList.every(Boolean) ? untilList.sort()[0] : null; // earliest live copy expiry; null = open-ended
+    const accessUntil = live.length && untilList.every(Boolean) ? untilList.sort()[0] : null; // earliest live copy expiry; null = no expiry
+    const lastDays = live.map((c) => appViewOf(c, now).appLastDayIst).filter(Boolean).sort();
+    // copies the app hides only because of their old date (not deleted, not expired)
+    const hiddenOldDate = kept.filter((c) => !appViewOf(c, now).appVisible && !validityOf(c, now).isExpired);
     return {
       kind: "masterPlaylist", id: m.id, title: m.title ?? null, score, matchedVia: via,
       ...validityOf(m, now), deleted: m.delete === true, assigned, participantCopies: copies.length,
       assignedCount: Array.isArray(m.profileid) ? m.profileid.length : 0,
-      copies: copies.map((c) => ({ playlistid: c.id ?? null, type: c.type ?? null, deleted: c.delete === true, ...validityOf(c, now) })),
+      copies: copies.map((c) => ({ playlistid: c.id ?? null, type: c.type ?? null, deleted: c.delete === true, date: c.date != null ? istDayOf(c.date) : null, ...validityOf(c, now), ...appViewOf(c, now) })),
       missingCopyTypes: missingCopyTypes(m, copies, assigned),
-      accessibleNow: live.length > 0, accessUntil,
+      accessibleNow: live.length > 0, accessUntil, accessLastDayIst: lastDays[0] ?? null,
+      hiddenOldDate: hiddenOldDate.length > 0, hiddenOldDateReason: hiddenOldDate.length ? appViewOf(hiddenOldDate[0], now).appHiddenReason : null,
       copyExpiredate: kept.length ? kept.map((c) => validityOf(c, now).expiredate).filter(Boolean).sort().pop() ?? null : null,
       contents: contentsOf(m), progress: progressOf(idsOfPlaylist(m), ctx),
       configIssues: masterIssues(m, copies, assigned, now, docs),
@@ -200,9 +221,11 @@ function project(raw, opts = {}) {
 
   const ownItems = ownHits.map((c) => {
     const ids = (Array.isArray(c.list) ? c.list : []).flatMap((r) => leavesOf(c.type, pathOf(r, CONTENT_TYPES[c.type] || "series"), docs));
-    const v = validityOf(c, now);
+    const v = validityOf(c, now), app = appViewOf(c, now);
     return { kind: "participantPlaylist", id: c.id, title: c.title ?? null, type: c.type ?? null, score: matchScore(query, c.title), matchedVia: "title",
-      ...v, deleted: c.delete === true, accessibleNow: c.delete !== true && !v.isExpired, accessUntil: c.delete !== true && !v.isExpired ? v.expiredate : null,
+      ...v, ...app, deleted: c.delete === true, accessibleNow: app.appVisible, accessUntil: app.appVisible ? v.expiredate : null,
+      accessLastDayIst: app.appVisible ? app.appLastDayIst : null,
+      hiddenOldDate: c.delete !== true && !app.appVisible && !v.isExpired, hiddenOldDateReason: c.delete !== true && !app.appVisible && !v.isExpired ? app.appHiddenReason : null,
       bufferdocref: refPath(c.bufferdocref), progress: progressOf(ids, ctx), configIssues: [] };
   });
 
@@ -210,18 +233,27 @@ function project(raw, opts = {}) {
   // access verdict across everything that matched — from the participant's COPIES (what the app shows), not the master
   const liveVia = [...masterItems, ...ownItems].filter((x) => x.accessibleNow);
   const notCopied = masterItems.filter((x) => !x.accessibleNow && x.assigned && !x.deleted && !x.isExpired && !x.copies.some((c) => !c.deleted));
+  // copies the app hides only because of their old date (2-month query window) — extending the expiry does not help
+  const hiddenVia = [...masterItems, ...ownItems].filter((x) => !x.accessibleNow && !x.deleted && x.hiddenOldDate);
   const expiredVia = [
-    ...masterItems.filter((x) => !x.accessibleNow && !x.deleted && (x.copies.some((c) => !c.deleted) || (x.assigned && x.isExpired))),
+    ...masterItems.filter((x) => !x.accessibleNow && !x.deleted && !x.hiddenOldDate && (x.copies.some((c) => !c.deleted) || (x.assigned && x.isExpired))),
     ...ownItems.filter((x) => !x.deleted && x.isExpired),
   ];
-  const byTier = seriesItems.filter((x) => x.eligibleNow);
-  const accessIfActive = !all.length ? "not_found" : liveVia.length ? "via_playlist_active" : byTier.length ? "eligible_by_tier"
-    : notCopied.length ? "assigned_not_copied" : expiredVia.length ? "via_playlist_expired" : "locked";
-  // operator decision 2026-11-18: EiFlix is restricted for non-active participants, whatever tier / playlist they still hold
+  const byFree = seriesItems.filter((x) => x.free);
+  const byTier = seriesItems.filter((x) => x.accessBy === "tier");
+  const accessIfActive = !all.length ? "not_found" : liveVia.length ? "via_playlist_active" : byFree.length ? "free_series" : byTier.length ? "eligible_by_tier"
+    : notCopied.length ? "assigned_not_copied" : hiddenVia.length ? "via_playlist_hidden_old_date" : expiredVia.length ? "via_playlist_expired" : "locked";
+  // operator decision 2026-11-18: EiFlix is restricted for non-active participants, whatever tier they still hold
   // (eiflix-tier.js keeps tiers from lastcompletedjourney). Unknown status (no customerstatus) is not restricted.
-  const restricted = status.isActive === false && accessIfActive !== "not_found";
+  // T4 (2026-12-02): the app keeps a live recommended playlist and free series open whatever the status
+  // (eiflixHome.dart:843-860), so those are never overridden.
+  const OPEN_WHEN_INACTIVE = new Set(["not_found", "via_playlist_active", "free_series"]);
+  const restricted = status.isActive === false && !OPEN_WHEN_INACTIVE.has(accessIfActive);
   const access = restricted ? "restricted_inactive" : accessIfActive;
-  const soonest = liveVia.filter((x) => x.accessUntil).sort((a, b) => a.accessUntil.localeCompare(b.accessUntil))[0] || null;
+  const soonest = liveVia.filter((x) => x.accessLastDayIst).sort((a, b) => a.accessLastDayIst.localeCompare(b.accessLastDayIst))[0] || null;
+  const todayIst = istDayOf(now.getTime());
+  const lastDay = soonest?.accessLastDayIst ?? null;
+  const expiryDay = soonest?.accessUntil ? istDayOf(soonest.accessUntil) : null;
 
   // team actions — REPORTED only. Restricted: no access actions (the reply is "restart your journey"); setup fixes still listed.
   const teamActions = [];
@@ -230,6 +262,12 @@ function project(raw, opts = {}) {
   const where = { playlist: "App Engagement > Manage Recommended Playlist", grant: "Participants Analytics > map recommended playlist to participant", series: "Content > Series", tier: TIER_FIX_WHERE };
   if (!restricted && access === "assigned_not_copied") {
     for (const x of notCopied) teamActions.push({ action: "create_missing_copy", where: where.playlist, id: x.id, title: x.title, types: x.missingCopyTypes, detail: `Participant is on "${x.title}" but has no copy (${x.missingCopyTypes.join(" / ")}) — re-share it to them so it appears in the app.` });
+  }
+  if (!restricted && access === "via_playlist_hidden_old_date") {
+    for (const x of hiddenVia) {
+      teamActions.push({ action: "recreate_playlist", where: where.grant, id: x.id, title: x.title,
+        detail: `"${x.title}" is not expired but the app does not load it: ${x.hiddenOldDateReason}. Extending the expiry does not help — the participant's copy keeps the curated playlist's date (content.js buffermixToRecommendedPlaylist). Create a new curated playlist for this participant with the same content and an expiry date (${where.grant}).` });
+    }
   }
   if (access === "locked" || access === "via_playlist_expired") {
     const target = masterItems.find((x) => !x.deleted && !x.assigned) || null;
@@ -255,7 +293,8 @@ function project(raw, opts = {}) {
   const headline = !query ? "No content name given (contentName)."
     : !all.length ? `No series or playlist matches "${query}".`
       : `"${query}": ${all.length} ${all.length === 1 ? "match" : "matches"} — best ${best.kind} "${best.name ?? best.title}" · access ${access}` +
-        (soonest ? ` until ${istDayOf(soonest.accessUntil)} IST (last day ${istDayOf(new Date(new Date(soonest.accessUntil).getTime() - 1))})` : "") +
+        (lastDay ? ` · last day in the app ${lastDay} IST` + (expiryDay && expiryDay !== lastDay ? ` (expiry ${expiryDay}, but the app's 2-month date window ends first)` : "") : "") +
+        (access === "free_series" ? ` · free series "${byFree[0].name}" — open to everyone in the app` : "") +
         (restricted ? ` (would be ${accessIfActive} if active) · participant ${status.customerstatus ?? "not active"}, last journey ${status.lastcompletedjourney ?? "none"} — restart the journey to regain access` : "") +
         (access === "locked" && seriesItems[0] ? ` · unlocked by ${seriesItems[0].unlockedBy.map((u) => u.name).join(", ") || "no tier"}` : "") +
         (teamActions.length ? ` · team actions: ${[...new Set(teamActions.map((a) => a.action))].join(", ")}` : "");
@@ -266,11 +305,13 @@ function project(raw, opts = {}) {
     summary: {
       headline, query, access, accessIfActive, restricted, participant: status,
       bestMatch: best ? { kind: best.kind, id: best.id, name: best.name ?? best.title } : null,
-      // expiresOn = stored instant (UTC); expiresOnIst = the day the admin picked; lastDayIst = last day access works
+      // expiresOn = stored instant (UTC); expiresOnIst = the day the admin picked (the app shows it THROUGH that day);
+      // lastDayIst = last day the app shows it (the earlier of the expiry day and the 2-month date window);
+      // daysLeft = days the app still shows it, today included (1 = today is the last day)
       expiresOn: soonest ? soonest.accessUntil : null,
-      expiresOnIst: soonest ? istDayOf(soonest.accessUntil) : null,
-      lastDayIst: soonest ? istDayOf(new Date(soonest.accessUntil).getTime() - 1) : null,
-      daysLeft: soonest ? daysUntil(new Date(soonest.accessUntil), now) : null,
+      expiresOnIst: expiryDay,
+      lastDayIst: lastDay,
+      daysLeft: lastDay ? Math.round((Date.parse(`${lastDay}T00:00:00Z`) - Date.parse(`${todayIst}T00:00:00Z`)) / 86400000) + 1 : null,
       currentTiers: current.map((t) => ({ tierid: t, name: tierName(t) })),
       unlockTiers: [...new Map(seriesItems.flatMap((x) => x.unlockedBy).map((u) => [u.tierid, u])).values()],
       configIssues: all.reduce((a, x) => a + x.configIssues.length, 0),
@@ -322,7 +363,7 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "contentLookup",
-  description: "Find EiFlix content BY NAME for a participant (contentName=…): every matching series (any tier) and curated playlist (master playlists by title or containing the series, and the participant's own copies). Says whether they can watch it (via_playlist_active | eligible_by_tier | assigned_not_copied | via_playlist_expired | locked | not_found; restricted_inactive when the participant is not active, with accessIfActive), which tier unlocks it and the rules to reach it, progress, expiry, and content setup problems (series without tier / episodes, missing episodes, deleted or expired playlists, assignment not copied to the participant). Team actions are reported, never performed.",
+  description: "Find EiFlix content BY NAME for a participant (contentName=…): every matching series (any tier) and curated playlist (master playlists by title or containing the series, and the participant's own copies). Says whether they can watch it IN THE APP (via_playlist_active = a copy the app shows: not deleted, dated within the last 2 months, expiry day not passed | free_series = series.type free, open to everyone | eligible_by_tier | assigned_not_copied | via_playlist_hidden_old_date = not expired but dated over 2 months ago so the app does not load it (recreate, extending does not help) | via_playlist_expired | locked | not_found; restricted_inactive when the participant is not active and access would come from a tier or an expired / missing playlist — a live playlist and free series stay open — with accessIfActive), expiresOnIst / lastDayIst (the app shows it through the picked day; the 2-month window can end first), which tier unlocks it and the rules to reach it, progress, expiry, and content setup problems (series without tier — not raised for free / exclusive series — or episodes, missing episodes, deleted or expired playlists, assignment not copied to the participant). Team actions are reported, never performed.",
   input_schema: withFilter("contentName", { type: "string", description: "Name (or part of it) of the series or playlist the participant asked for" }),
   sources: [C.SERIES.name, C.BUFFERMIX.name, C.RECOMMENDED_PLAYLIST.name, C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.SOLAR_VOICE_AUDIOS.name, C.EPISODES.name, C.SOLAR_VOICE_PLAYLIST.name, C.CONTENT_URLS.name, C.PRODUCTS.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),

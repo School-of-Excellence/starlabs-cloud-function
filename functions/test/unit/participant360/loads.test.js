@@ -323,7 +323,7 @@ describe("tool.load() against the golden seed", () => {
     dbs.default._store.set("tier", new Map([["T1", { id: "T1", tier: "uP Tier" }], ["T9", { id: "T9", tier: "BiG" }]]));
     dbs.default._store.set("series", new Map([["s9", { seriesName: "Mega Consultation Masterclass", tier: [ref("tier/T9")], sequence: [ref("episodes/ep1"), ref("episodes/epGone")] }]]));
     dbs.default._store.set("buffermix archive", new Map([["m1", { title: "July 2026 - Mega Consultation Masterclass", eiflix: [ref("series/s9")], profileid: [PID], expiredate: ts("2026-12-05T00:00:00Z") }]]));
-    dbs.default._store.set("recommended mix playlist", new Map([["c1", { profileid: PID, bufferdocref: ref("buffermix archive/m1"), type: "eiflix", title: "July 2026 - Mega Consultation Masterclass", expiredate: ts("2026-12-05T00:00:00Z"), list: [ref("series/s9")] }]]));
+    dbs.default._store.set("recommended mix playlist", new Map([["c1", { profileid: PID, bufferdocref: ref("buffermix archive/m1"), type: "eiflix", title: "July 2026 - Mega Consultation Masterclass", date: ts("2026-09-08T00:00:00Z"), expiredate: ts("2026-12-05T00:00:00Z"), list: [ref("series/s9")] }]]));
     const d = okData(await tool("contentLookup").load(PID, { ...opts, contentName: "July 2026 Mega Consultation Masterclass" }));
     expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-05T00:00:00.000Z", unlockTiers: [{ tierid: "T9", name: "BiG", held: false }] });
     expect(d.items.find((i) => i.kind === "series")).toMatchObject({ id: "s9", eligibleNow: false, progress: { totalItems: 2, watched: 1 } });

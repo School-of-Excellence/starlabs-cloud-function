@@ -5,7 +5,9 @@
  * Reads: participant metadata · recommended mix playlist (profileid; list[], personalised, type, date, expiredate,
  * delete, bufferdocref) · buffermix archive (curated playlist master; profileid[] = who may access it) · content analytics + participant content analytics (progress, see ../progress.js) · series / solar voice
  * playlist / content_urls / episodes / solar voice audios (what list entries point to) · procedure_recommend / procedures.
- * Playlist validity: `expiredate` (Manage Recommended Playlist) -> isExpired / daysLeft; `delete: true` left out.
+ * Playlist validity: `expiredate` (Manage Recommended Playlist) -> isExpired / daysLeft by IST DAY (the app shows a copy
+ * through its expiry day); app visibility (appViewOf): the app loads only copies dated in the last 2 months (#11716);
+ * `delete: true` left out.
  * Progress per item (one shared model, ../progress.js): completed = status "complete" or >= 90% of totalruntime
  * (fallback episodes.duration) watched / reached; progressPct; lastPosition.
  * Access (summary.access + items[].access): both sides joined — participant doc (recommended mix playlist copies, what the
@@ -18,23 +20,59 @@ const {
   toIso, toMs, daysUntil, refId, refPath, plural, newestFirst, tally, tallyText, sinceFilter,
 } = require("../envelope");
 const P = require("../progress");
-const { istDayOf } = require("../delivery");
+const { istDayOf, IST_OFFSET_MS } = require("../delivery");
+
+const DAY_MS = 86400000;
+/** Whole days from IST day b to IST day a ("YYYY-MM-DD"). */
+const dayDiff = (a, b) => Math.round((Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / DAY_MS);
+/** "YYYY-MM-DD" + n calendar months (Date.UTC rolls an overflowing day over, like Dart's DateTime). */
+const addMonthsDay = (day, n) => { const [y, m, d] = day.split("-").map(Number); return new Date(Date.UTC(y, m - 1 + n, d)).toISOString().slice(0, 10); };
 
 /**
  * expiredate -> { expiredate (UTC ISO, as stored), expireDayIst, lastDayIst, isExpired, daysLeft }; no expiredate =
  * open-ended (isExpired false, the rest null).
  * The Manage Recommended Playlist date picker saves midnight IST: "5 Dec" is stored as 2026-12-04T18:30Z.
  *   expireDayIst = the day the admin picked ("2026-12-05") — use THIS in replies, never expiredate.slice(0, 10).
- *   lastDayIst   = the last IST day access still works: the day of the instant just before expiry ("2026-12-04"),
- *                  because access ends at that instant (00:00 IST on 5 Dec).
+ *   lastDayIst   = the last day the app still shows it = the picked day itself: the app compares DATES and hides a
+ *                  copy only when the expiry date is BEFORE today (breakthroughs-flutter home.dart:561-566, #11716).
+ *   isExpired    = expireDayIst < today (IST); daysLeft = days the app still shows it, today included
+ *                  (1 = today is the last day, 0 = expired).
  */
 function validityOf(pl, now) {
   const exp = toMs(pl?.expiredate);
   if (exp == null) return { expiredate: null, expireDayIst: null, lastDayIst: null, isExpired: false, daysLeft: null };
-  const isExpired = exp < now.getTime();
+  const expireDayIst = istDayOf(exp), today = istDayOf(now.getTime());
+  const isExpired = expireDayIst < today;
+  return { expiredate: toIso(pl.expiredate), expireDayIst, lastDayIst: expireDayIst, isExpired, daysLeft: isExpired ? 0 : dayDiff(expireDayIst, today) + 1 };
+}
+
+const APP_WINDOW_MONTHS = 2;
+/**
+ * What the APP does with one participant copy (recommended mix playlist), breakthroughs-flutter home.dart:547-566:
+ *   query  date > (today 00:00 local − 2 calendar months)   -> a copy with no date, or dated before that, is never loaded
+ *   skip   delete == true;  expiredate DATE before today
+ * The "expires" line in the app with no expiredate is date + 2 months (recommenedmixplaylist.dart _getExpiryDate).
+ * -> { appVisible, appHiddenReason, appDateCutoffIst, appLastDayIst (last day the app shows it: earlier of the expiry
+ *      day and the 2-month window), appShownExpiryIst (what the app displays as expiry) }
+ */
+function appViewOf(pl, now) {
+  const v = validityOf(pl, now);
+  const today = istDayOf(now.getTime());
+  const cutoffDay = addMonthsDay(today, -APP_WINDOW_MONTHS);
+  const cutoffMs = Date.parse(`${cutoffDay}T00:00:00Z`) - IST_OFFSET_MS;
+  const dateMs = toMs(pl?.date);
+  // last day the query still returns it: the IST day of (date − 1 ms) + 2 months (a midnight date drops a day earlier)
+  const windowLastDay = dateMs == null ? null : addMonthsDay(istDayOf(dateMs - 1), APP_WINDOW_MONTHS);
+  const lastDays = [v.lastDayIst, windowLastDay].filter(Boolean).sort();
+  let reason = null;
+  if (pl?.delete === true) reason = "disabled (delete: true)";
+  else if (dateMs == null) reason = "no date — the app loads only copies dated within the last 2 months";
+  else if (dateMs <= cutoffMs) reason = `dated ${istDayOf(dateMs)} — the app loads only copies dated after ${cutoffDay} (last 2 months), so it is hidden although ${v.isExpired ? "expired" : v.expireDayIst ? `the expiry is ${v.expireDayIst}` : "it has no expiry"}`;
+  else if (v.isExpired) reason = `expired (last day ${v.lastDayIst} IST)`;
   return {
-    expiredate: toIso(pl.expiredate), expireDayIst: istDayOf(exp), lastDayIst: istDayOf(exp - 1),
-    isExpired, daysLeft: isExpired ? 0 : daysUntil(new Date(exp), now),
+    appVisible: reason == null, appHiddenReason: reason, appDateCutoffIst: cutoffDay,
+    appLastDayIst: dateMs == null ? null : lastDays[0] ?? null,
+    appShownExpiryIst: v.expireDayIst ?? (dateMs == null ? null : addMonthsDay(istDayOf(dateMs), APP_WINDOW_MONTHS)),
   };
 }
 
@@ -50,7 +88,7 @@ function projectPlaylist(pl, progress, docs, now = new Date(), completedSeries =
   return {
     kind: pl.personalised === true ? "personal" : "modeBased",
     playlistid: pl.id, procedureid: null, title: pl.title ?? null, type: pl.type ?? null, mode: pl.mode ?? pl.participantmode ?? null,
-    date: toIso(pl.date), ...validityOf(pl, now), bufferdocref: refPath(pl.bufferdocref), personalised: pl.personalised === true,
+    date: toIso(pl.date), ...validityOf(pl, now), ...appViewOf(pl, now), bufferdocref: refPath(pl.bufferdocref), personalised: pl.personalised === true,
     progressPct: s.completedPct, startedPct: s.startedPct, averageProgressPct: s.averageProgressPct, lastWatched: s.lastWatched,
     counts: { videos: s.totalItems, completed: s.completed, inProgress: s.inProgress, notStarted: s.notStarted, contents: contents.length },
     contentNames: contents.map((c) => c.name).filter(Boolean),
@@ -92,12 +130,14 @@ function reconcile(copies, masters, profileid, now) {
     if (m && m.delete === true && c.delete !== true) issues.push("master playlist disabled but this copy is still live");
     if (m && m.delete !== true && c.delete === true) issues.push("copy disabled but the master playlist is live");
     if (m && !sameTime(m.expiredate, c.expiredate)) issues.push(`expiry out of sync (master ${toIso(m.expiredate) ?? "none"}, copy ${toIso(c.expiredate) ?? "none"})`);
-    const v = validityOf(c, now);
+    // accessible = what the app shows: not deleted, dated within its 2-month query window, not past the expiry day
+    const app = appViewOf(c, now);
     accessOf.set(c, {
       source: !mp ? "participantDocOnly" : m ? "both" : "participantDocOnly",
       fromCuratedPlaylist: !!mp, masterid: mp ? refId(c.bufferdocref) : null, assignedInPlaylistDoc: mp ? !!m : null,
-      accessibleNow: c.delete !== true && !v.isExpired,
-      reason: c.delete === true ? "disabled (delete: true)" : v.isExpired ? "expired" : "live",
+      accessibleNow: app.appVisible,
+      reason: app.appVisible ? "live" : c.delete === true ? "disabled (delete: true)" : validityOf(c, now).isExpired ? "expired" : app.appHiddenReason,
+      appLastDayIst: app.appLastDayIst,
       issues,
     });
   }
@@ -118,6 +158,7 @@ function projectMissing({ master: m, type }, progress, docs, now, completedSerie
   return {
     ...projectPlaylist(pl, progress, docs, now, completedSeries),
     kind: "assignedNotCopied",
+    appVisible: false, appHiddenReason: "no copy in recommended mix playlist", appLastDayIst: null,
     access: { source: "playlistDocOnly", fromCuratedPlaylist: true, masterid: m.id, assignedInPlaylistDoc: true, accessibleNow: false,
       reason: "assigned in the curated playlist but no copy in recommended mix playlist — the app will not show it", issues: ["copy missing"] },
   };
@@ -150,13 +191,15 @@ function project(raw, opts = {}) {
   const latest = pls[0] || null;
   const lastWatched = videos.filter((v) => v.lastWatched).sort((a, b) => b.lastWatched.localeCompare(a.lastWatched))[0] || null;
   const copyRows = playlistRows.filter((p) => p.kind !== "assignedNotCopied");
-  const brief = (p) => ({ playlistid: p.playlistid, masterid: p.access?.masterid ?? null, title: p.title, type: p.type, expiredate: p.expiredate, expireDayIst: p.expireDayIst ?? null, lastDayIst: p.lastDayIst ?? null, reason: p.access?.reason ?? null, issues: p.access?.issues ?? [] });
+  const brief = (p) => ({ playlistid: p.playlistid, masterid: p.access?.masterid ?? null, title: p.title, type: p.type, date: p.date ?? null, expiredate: p.expiredate, expireDayIst: p.expireDayIst ?? null, lastDayIst: p.lastDayIst ?? null, appLastDayIst: p.appLastDayIst ?? null, reason: p.access?.reason ?? null, issues: p.access?.issues ?? [] });
   const access = {
     assignedInPlaylistDoc: masters.length,
     assignedLive: masters.filter((m) => m.delete !== true).length,
     copiesInParticipantDoc: (raw.playlists || []).length,
     accessibleNow: copyRows.filter((p) => p.access?.accessibleNow).map(brief),
-    expired: copyRows.filter((p) => p.access && !p.access.accessibleNow).map(brief),
+    // not shown by the app: expired, or outside its 2-month date window (reason says which)
+    expired: copyRows.filter((p) => p.access && !p.access.accessibleNow && p.isExpired).map(brief),
+    hiddenByAppDateWindow: copyRows.filter((p) => p.access && !p.access.accessibleNow && !p.isExpired).map(brief),
     assignedNotCopied: rec.missing.map(({ master: m, type }) => ({ masterid: m.id, title: m.title ?? null, type, expiredate: toIso(m.expiredate), expireDayIst: istDayOf(m.expiredate) })),
     copiesNotAssigned: copyRows.filter((p) => p.access?.fromCuratedPlaylist && p.access.assignedInPlaylistDoc === false).map(brief),
     outOfSync: copyRows.filter((p) => p.access?.issues.length).map(brief),
@@ -169,9 +212,10 @@ function project(raw, opts = {}) {
     summary: {
       headline: total
         ? `${plural(total, "recommendation")} (${tallyText(tk)}); ${plural(videos.length, "video")}: ${tallyText(tv)}` +
-          (latest ? ` · latest "${latest.title || latest.playlistid}" ${latest.progressPct}% done, ${latest.startedPct}% started${latest.averageProgressPct != null ? `, avg ${latest.averageProgressPct}% through` : ""}${latest.isExpired ? ", expired " + latest.expireDayIst + " IST" : latest.daysLeft != null ? `, ${latest.daysLeft} days left (expires ${latest.expireDayIst} IST, last day ${latest.lastDayIst})` : ""}` : "") +
+          (latest ? ` · latest "${latest.title || latest.playlistid}" ${latest.progressPct}% done, ${latest.startedPct}% started${latest.averageProgressPct != null ? `, avg ${latest.averageProgressPct}% through` : ""}${latest.isExpired ? ", expired " + latest.expireDayIst + " IST" : latest.daysLeft != null ? `, ${latest.daysLeft} ${latest.daysLeft === 1 ? "day" : "days"} left (last day ${latest.lastDayIst} IST)` : ""}${!latest.isExpired && latest.appVisible === false ? ` — NOT shown in the app: ${latest.appHiddenReason}` : ""}` : "") +
           (expired ? ` · ${expired} expired` : "") +
           ` · access: ${access.accessibleNow.length} accessible now` +
+          (access.hiddenByAppDateWindow.length ? `, ${access.hiddenByAppDateWindow.length} hidden by the app's 2-month date window` : "") +
           (access.assignedNotCopied.length ? `, ${access.assignedNotCopied.length} assigned but not copied` : "") +
           (access.outOfSync.length ? `, ${access.outOfSync.length} out of sync` : "")
         : "No recommendations on record for this profile.",
@@ -211,11 +255,11 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "recommendation",
-  description: "All recommended content — personal and mode-based playlists — with what is inside each (series and their episodes, Solar Voice playlists and tracks, content items) and progress on every item (notStarted | inProgress | completed, progress %, last position), playlist totals (completed / started / average progress %) and validity (expiredate, isExpired, daysLeft; deleted playlists left out), plus who may access each curated playlist: participant copies (recommended mix playlist) joined with the curated playlist's profileid[] (buffermix archive) -> summary.access (accessibleNow, expired, assignedNotCopied, copiesNotAssigned, outOfSync). NOT for what they watched outside recommendations (use content).",
+  description: "All recommended content — personal and mode-based playlists — with what is inside each (series and their episodes, Solar Voice playlists and tracks, content items) and progress on every item (notStarted | inProgress | completed, progress %, last position), playlist totals (completed / started / average progress %) and validity (expiredate; expireDayIst = the day the admin picked, which is also lastDayIst — the app shows a playlist THROUGH that day; isExpired / daysLeft by IST day, today included; deleted playlists left out) and app visibility (appVisible / appHiddenReason / appLastDayIst: the app loads only copies dated within the last 2 months, so an old-dated copy is hidden even before its expiry — summary.access.hiddenByAppDateWindow), plus who may access each curated playlist: participant copies (recommended mix playlist) joined with the curated playlist's profileid[] (buffermix archive) -> summary.access (accessibleNow, expired, assignedNotCopied, copiesNotAssigned, outOfSync). NOT for what they watched outside recommendations (use content).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.RECOMMENDED_PLAYLIST.name, C.BUFFERMIX.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.EPISODES.name, C.SERIES.name, C.SOLAR_VOICE_PLAYLIST.name, C.SOLAR_VOICE_AUDIOS.name, C.CONTENT_URLS.name, C.PROCEDURE_RECOMMEND.name, C.PROCEDURES.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
   // re-exported for older callers
-  load, project, projectPlaylist, validityOf, reconcile,
+  load, project, projectPlaylist, validityOf, appViewOf, reconcile, APP_WINDOW_MONTHS,
   progressMap: P.progressMap, COMPLETE_RATIO: P.COMPLETE_RATIO, loadPlaylistDocs: P.loadPlaylistDocs, expandEntry: P.expandEntry,
 });

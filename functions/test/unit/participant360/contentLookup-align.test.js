@@ -14,7 +14,7 @@ const Q = "Mega Consultation Masterclass";
 const master = (o = {}) => ({ id: "m1", _path: "buffermix archive/m1", title: "July 2026 - Mega Consultation Masterclass", profileid: ["P1"],
   expiredate: LATER, eiflix: [ref("series/s1")], solarvoice: [ref("solar voice playlist/sv1")], generalcontent: [], ...o });
 const copy = (o = {}) => ({ id: "c1", profileid: "P1", type: "eiflix", title: "July 2026 - Mega Consultation Masterclass", list: [ref("series/s1")],
-  bufferdocref: ref("buffermix archive/m1"), expiredate: FUT, ...o });
+  bufferdocref: ref("buffermix archive/m1"), date: ts("2026-11-10T00:00:00Z"), expiredate: FUT, ...o });
 const base = (o = {}) => ({ profileid: "P1", pmd: { customerstatus: "active", activejourney: "lyl" }, rules: [], tiers: new Map(), bigLevels: [],
   series: [], masters: [master()], myPlaylists: [copy()], analytics: [], docs: new Map(), ...o });
 const run = (raw, opts = {}) => requireFresh("tools/contentLookup").project(raw, { now: NOW, contentName: Q, ...opts }).data;
@@ -22,7 +22,7 @@ const run = (raw, opts = {}) => requireFresh("tools/contentLookup").project(raw,
 describe("access from the participant's copies", () => {
   test("live copy -> via_playlist_active; expiry and daysLeft from the COPY, not the master", () => {
     const d = run(base());
-    expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-05T00:00:00.000Z", daysLeft: 17 });
+    expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-05T00:00:00.000Z", lastDayIst: "2026-12-05", daysLeft: 18 });
     const m = d.items.find((i) => i.kind === "masterPlaylist");
     expect(m).toMatchObject({ accessibleNow: true, accessUntil: "2026-12-05T00:00:00.000Z", missingCopyTypes: ["solarvoice"] });
     expect(m.configIssues.find((i) => i.code === "assignment_not_fanned_out")).toMatchObject({ types: ["solarvoice"] });
@@ -61,11 +61,17 @@ describe("participant status (inactive participants keep tiers from lastcomplete
   test("active", () => {
     expect(run(base()).summary.participant).toEqual({ customerstatus: "active", isActive: true, activejourney: "lyl", lastcompletedjourney: null, tierJourneySource: "activejourney" });
   });
-  test("non active: restricted_inactive, underlying verdict kept in accessIfActive, headline says restart", () => {
+  // T4 (2026-12-02): the app keeps a live recommended playlist open whatever the status (eiflixHome.dart:843-860)
+  test("non active + live app-visible playlist -> via_playlist_active, NOT restricted", () => {
     const d = run(base({ pmd: { customerstatus: "non active", lastcompletedjourney: "lyl" } }));
-    expect(d.summary).toMatchObject({ access: "restricted_inactive", accessIfActive: "via_playlist_active", restricted: true,
+    expect(d.summary).toMatchObject({ access: "via_playlist_active", accessIfActive: "via_playlist_active", restricted: false,
       participant: { isActive: false, tierJourneySource: "lastcompletedjourney" } });
-    expect(d.summary.headline).toMatch(/access restricted_inactive .*\(would be via_playlist_active if active\) · participant non active, last journey lyl — restart the journey/);
+    expect(d.summary.headline).not.toMatch(/restricted_inactive|restart the journey/);
+  });
+  test("non active + only an expired playlist: restricted_inactive, underlying verdict kept in accessIfActive, headline says restart", () => {
+    const d = run(base({ pmd: { customerstatus: "non active", lastcompletedjourney: "lyl" }, myPlaylists: [copy({ expiredate: PAST })] }));
+    expect(d.summary).toMatchObject({ access: "restricted_inactive", accessIfActive: "via_playlist_expired", restricted: true });
+    expect(d.summary.headline).toMatch(/access restricted_inactive .*\(would be via_playlist_expired if active\) · participant non active, last journey lyl — restart the journey/);
   });
   test("restricted: no access team actions (grant / copy / extend / tier), setup fixes still listed", () => {
     const d = run(base({ pmd: { customerstatus: "non active", lastcompletedjourney: "lyl" }, myPlaylists: [] }));
