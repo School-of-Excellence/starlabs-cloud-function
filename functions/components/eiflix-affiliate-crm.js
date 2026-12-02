@@ -7,6 +7,9 @@
  *
  *   verifyEmailOTPNewUsers        stores the code on new_user_data: `affiliatecode` + `affiliate`
  *                                 { code, how, from, entryurl, workshopid, capturedat, utm?, fbclid? }.
+ *                                 The web sends `utm` (a map of utm_* keys) and `fbclid`; `affiliateutm` /
+ *                                 `affiliatefbclid` and top-level utm_* are read too, and whatever is still missing
+ *                                 is read from the entry link's query.
  *   eiflixAffiliateSignupToCrm    c - new_user_data/{docid}: POST {BASE}/v1/purchases, status "pending",
  *                                 metadata.event "signup". No abandonafterminutes, so the CRM makes the person and
  *                                 the lead at once.
@@ -23,8 +26,13 @@
  *            httpstatus, requestid, error, attempts, phonedropped, at }.
  * Retries  A network error, 5xx, 408, 409 (the CRM's "two requests raced, send it again") or 429 is tried 3 times
  *          here; then the function throws and Cloud Functions retries the event (retry: true) until the event is
- *          MAX_RETRY_AGE_MS old, when it is recorded `failed`. Any other 4xx is final. A 400 that names the phone is
- *          sent once more without the phone, so a number the CRM can't read never loses the lead.
+ *          MAX_RETRY_AGE_MS old, when it is recorded `failed`. An answer only a fix on our side ends - 401 (the key),
+ *          403 (its scope), 404 (no crmApi route: the CRM not deployed yet) or a 400 that names the pipeline (the id
+ *          in classify/eiflixcrm) - is tried once per event and redelivered the same way, so a fix within
+ *          MAX_RETRY_AGE_MS still sends it. Any other 4xx is final. A 400 that names the phone is sent once more
+ *          without the phone, so a number the CRM can't read never loses the lead.
+ * Resend   scripts/eiflix-affiliate-resend.js sends again what is still not `sent` (after a fix that came too late,
+ *          or a switch that was off), through handleSignup / handlePayment.
  *
  * EiFlix's own friend referrals use ?ref= too (a profile id, kept as `refferedprofile`). A profile id never has a
  * dash, so an `AH-` value there is an affiliate code from a web build older than this change: it is moved to
@@ -63,6 +71,8 @@ const ATTEMPT_DELAYS_MS = [0, 2000, 6000];
 const REQUEST_TIMEOUT_MS = 15000;
 const MAX_RETRY_AGE_MS = 6 * 60 * 60 * 1000;
 const RETRY_STATUSES = new Set([408, 409, 429]);
+// Answers only a fix on our side ends (key, scope, crmApi not deployed): redelivered, never retried inside one run.
+const FIX_STATUSES = new Set([401, 403, 404]);
 const DOC_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const UTM_KEY_RE = /^utm_[a-z0-9_]{1,40}$/;
 
@@ -104,10 +114,25 @@ function isoOf(v) {
   return d && Number.isFinite(d.getTime()) ? d.toISOString() : null;
 }
 
+/** The [name, value] pairs of a link's query, and of a query inside its #fragment; [] for anything else. */
+function queryParamsOf(url) {
+  if (typeof url !== "string" || !url) return [];
+  try {
+    const u = new URL(url);
+    const pairs = [...u.searchParams.entries()];
+    const q = u.hash.indexOf("?");
+    if (q >= 0) pairs.push(...new URLSearchParams(u.hash.slice(q + 1)).entries());
+    return pairs;
+  } catch (e) {
+    return [];
+  }
+}
+
 /**
  * The affiliate part of a verifyEmailOTPNewUsers request, or null when it carries no valid code.
- * Request fields: affiliatecode, affiliateentryurl, affiliateworkshopid, affiliatecapturedat, utm_* (or a `utm`
- * map), fbclid. Never throws on odd input; an invalid code is ignored.
+ * Request fields: affiliatecode, affiliateentryurl, affiliateworkshopid, affiliatecapturedat, `utm` (a map of utm_*
+ * keys; `affiliateutm` too) or top-level utm_*, `fbclid` (or `affiliatefbclid`). utm_* and fbclid still missing are
+ * read from the entry link. Never throws on odd input; an invalid code is ignored.
  * @returns {{affiliatecode: string, affiliate: object, dropreferredprofile: boolean}|null}
  */
 function readAffiliateSignup(data) {
@@ -132,9 +157,14 @@ function readAffiliateSignup(data) {
     const val = text(v, 300);
     if (UTM_KEY_RE.test(key) && val && Object.keys(utm).length < 10 && !(key in utm)) utm[key] = val;
   };
-  if (isPlain(d.utm)) Object.entries(d.utm).forEach(([k, v]) => putUtm(/^utm_/i.test(k) ? k : `utm_${k}`, v));
+  [d.utm, d.affiliateutm].forEach((m) => {
+    if (isPlain(m)) Object.entries(m).forEach(([k, v]) => putUtm(/^utm_/i.test(k) ? k : `utm_${k}`, v));
+  });
   Object.keys(d).forEach((k) => { if (/^utm_/i.test(k)) putUtm(k, d[k]); });
-  const fbclid = text(d.fbclid, 500);
+  const linkParams = queryParamsOf(entryurl);
+  linkParams.forEach(([k, v]) => { if (/^utm_/i.test(k)) putUtm(k, v); });
+  const linkFbclid = linkParams.find(([k]) => k.toLowerCase() === "fbclid");
+  const fbclid = text(d.fbclid, 500) || text(d.affiliatefbclid, 500) || (linkFbclid ? text(linkFbclid[1], 500) : null);
 
   const affiliate = { code, how: "link", from, entryurl, workshopid, capturedat: isoOf(d.affiliatecapturedat) };
   if (Object.keys(utm).length) affiliate.utm = utm;
@@ -313,15 +343,20 @@ function buildPaymentBody({ user, uid, workshop, payment, pipelineid }) {
   };
 }
 
-/** What a CRM answer means: sent, retry, or final failure. */
+/**
+ * What a CRM answer means: sent; `retryable` (passing: tried again now and redelivered); `awaitingfix` (only a fix on
+ * our side ends it - the key, its scope, crmApi not deployed, the pipeline id: redelivered, not tried again now); or
+ * a final failure.
+ */
 function outcomeOf(status, data) {
   const d = isPlain(data) ? data : {};
-  if (status >= 200 && status < 300) return { ok: true, retryable: false, httpstatus: status, data: d, error: null, fields: null, requestid: d.requestid || null };
+  if (status >= 200 && status < 300) return { ok: true, retryable: false, awaitingfix: false, httpstatus: status, data: d, error: null, fields: null, requestid: d.requestid || null };
   const err = isPlain(d.error) ? d.error : {};
   const fields = isPlain(err.fields) ? err.fields : null;
   const error = [text(err.code, 60) || `http ${status}`, text(err.message, 300), fields ? JSON.stringify(fields) : null]
     .filter(Boolean).join(": ").slice(0, 1000);
-  return { ok: false, retryable: status >= 500 || RETRY_STATUSES.has(status), httpstatus: status, data: d, error, fields, requestid: d.requestid || null };
+  const awaitingfix = FIX_STATUSES.has(status) || (status === 400 && !!fields && Object.keys(fields).some((f) => /^pipeline/i.test(f)));
+  return { ok: false, retryable: status >= 500 || RETRY_STATUSES.has(status), awaitingfix, httpstatus: status, data: d, error, fields, requestid: d.requestid || null };
 }
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -335,7 +370,7 @@ async function postOnce(post, base, key, body) {
     });
     return outcomeOf(res.status, res.data);
   } catch (e) {
-    return { ok: false, retryable: true, httpstatus: null, data: null, error: `network: ${[e.code, e.message].filter(Boolean).join(" ")}`.slice(0, 1000), fields: null, requestid: null };
+    return { ok: false, retryable: true, awaitingfix: false, httpstatus: null, data: null, error: `network: ${[e.code, e.message].filter(Boolean).join(" ")}`.slice(0, 1000), fields: null, requestid: null };
   }
 }
 
@@ -363,7 +398,7 @@ async function sendToCrm(base, key, body, { post = axios.post, sleep = defaultSl
 function crmRecord(orderid, r, { final = false } = {}) {
   const d = r.data || {};
   return {
-    status: r.ok ? "sent" : (r.retryable && !final ? "retrying" : "failed"),
+    status: r.ok ? "sent" : ((r.retryable || r.awaitingfix) && !final ? "retrying" : "failed"),
     orderid,
     purchaseid: d.purchaseid || null,
     result: d.result || null,
@@ -399,9 +434,12 @@ async function loadWorkshop(db, id) {
   return snap.exists ? workshopInfo(id, snap.data()) : null;
 }
 
-/** Save the CRM outcome; a retryable failure throws afterwards so Cloud Functions retries the event. */
-async function finish(ref, patch, orderid, r, event, now, label) {
-  const final = eventAgeMs(event, now) > MAX_RETRY_AGE_MS;
+/**
+ * Save the CRM outcome; a retryable failure throws afterwards so Cloud Functions retries the event. `final` (the
+ * resend script, where nothing redelivers) records it `failed` instead.
+ */
+async function finish(ref, patch, orderid, r, event, now, label, final = false) {
+  final = final || eventAgeMs(event, now) > MAX_RETRY_AGE_MS;
   const rec = crmRecord(orderid, r, { final });
   await ref.set({ affiliate: patch(rec) }, { merge: true });
   console.log(`${label}: ${orderid} → ${rec.status}`, { httpstatus: rec.httpstatus, purchaseid: rec.purchaseid, requestid: rec.requestid, error: rec.error, attempts: rec.attempts });
@@ -410,8 +448,9 @@ async function finish(ref, patch, orderid, r, event, now, label) {
 }
 
 /**
- * new_user_data created → the CRM sign-up order. `deps` = { db, base, key, now, post?, sleep?, delays? }.
- * @returns {Promise<{outcome: string, body?: object}>}
+ * new_user_data created → the CRM sign-up order. `deps` = { db, base, key, now, post?, sleep?, delays?, final? }
+ * (`final`: a failure is recorded `failed` at once, never thrown for a retry - the resend script).
+ * @returns {Promise<{outcome: string, body?: object, record?: object}>}
  */
 async function handleSignup(event, deps) {
   const { db, base, now } = deps;
@@ -455,8 +494,8 @@ async function handleSignup(event, deps) {
   }
   const body = buildSignupBody({ user, uid, workshop, pipelineid: config.pipelineid, signedupat: isoOf(user.created) || isoOf(event.time) || now.toISOString() });
   const r = await sendToCrm(base, deps.key, body, deps);
-  await finish(ref, (rec) => ({ crm: rec }), orderid, r, event, now, label);
-  return { outcome: r.ok ? "sent" : "failed", body };
+  const record = await finish(ref, (rec) => ({ crm: rec }), orderid, r, event, now, label, deps.final === true);
+  return { outcome: r.ok ? "sent" : "failed", body, record };
 }
 
 /** The affiliate's new_user_data doc for a payment: by profile id, else by uid. null when it has no code. */
@@ -473,7 +512,7 @@ async function findAffiliateUser(db, profileid, uid) {
 
 /**
  * workshoppaymentlog created → the same order, paid. `deps` as handleSignup.
- * @returns {Promise<{outcome: string, body?: object}>}
+ * @returns {Promise<{outcome: string, body?: object, record?: object}>}
  */
 async function handlePayment(event, deps) {
   const { db, base, now } = deps;
@@ -518,8 +557,8 @@ async function handlePayment(event, deps) {
   const payment = paymentInfo(log, paymentid, event.time);
   const body = buildPaymentBody({ user, uid, workshop, payment, pipelineid: config.pipelineid });
   const r = await sendToCrm(base, deps.key, body, deps);
-  await finish(ref, record, orderid, r, event, now, label);
-  return { outcome: r.ok ? "sent" : "failed", body };
+  const saved = await finish(ref, record, orderid, r, event, now, label, deps.final === true);
+  return { outcome: r.ok ? "sent" : "failed", body, record: saved };
 }
 
 /** Cloud Functions' deps: this project's CRM, the key only when there is one. */
@@ -553,7 +592,7 @@ exports.eiflixAffiliatePaymentToCrm = onDocumentCreated(
 
 exports.readAffiliateSignup = readAffiliateSignup;
 exports._ = {
-  CODE_RE, MAX_RETRY_AGE_MS, normaliseAffiliateCode, workshopIdFromUrl, isoOf, readAffiliateSignup, signupOrderId,
+  CODE_RE, MAX_RETRY_AGE_MS, NEW_USERS, normaliseAffiliateCode, workshopIdFromUrl, isoOf, queryParamsOf, readAffiliateSignup, signupOrderId,
   workshopInfo, splitName, phoneWithCode, contactOf, flatMetadata, buildSignupBody, paymentInfo, buildPaymentBody,
   outcomeOf, sendToCrm, crmRecord, crmBaseFor, handleSignup, handlePayment,
 };
