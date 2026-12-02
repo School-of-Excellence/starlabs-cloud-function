@@ -4,7 +4,8 @@
  *
  * Reads:
  *   wati logs          — keyed by WhatsApp number (waId / number), NOT profileid  -> matched on phone digits
- *   email archive      — one doc per email sent (profileid; subject, broadcastname, date, sent/delivery/open flags)
+ *   email archive      — one doc per email sent (profileid ARRAY -> array-contains, plus == for old string docs, #11988;
+ *                        subject, broadcastname, date, sent/delivery/open flags)
  *   email logs         — one row per Postmark EVENT (profileid, emailarchiveid, RecordType Open|Delivery|"", msgstatus, time)
  *   notificationrecord — push audit; profileid[] array-contains                     -> matched on profileid
  *   notifications/{uid}/logs — in-app inbox, subcollection keyed by Firebase uid    -> matched on uid
@@ -13,6 +14,7 @@
  * webhook writes them back; they are read if present and never invented.
  */
 const { C, col, docsOf } = require("../collection");
+const { emailArchiveOf } = require("../bigCheck");
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, refId, normalizeStatus, plural, newestFirst, sinceFilter, tally, tallyText,
@@ -151,7 +153,7 @@ async function load(profileid, opts = {}, ctx = {}) {
       docsOf(C.WATI_LOGS, (c) => c.where("number", "==", phone)),
     ]).then(([a, b]) => { const s = new Set(); return [...a, ...b].filter((x) => (s.has(x.id) ? false : s.add(x.id))); }) : [],
     Promise.all([
-      docsOf(C.EMAIL_ARCHIVE, (c) => c.where("profileid", "==", profileid)).catch(() => []),
+      emailArchiveOf(profileid),
       docsOf(C.EMAIL_LOGS, (c) => c.where("profileid", "==", profileid)).catch(() => []),
       p.email ? docsOf(C.EMAIL_LOGS, (c) => c.where("email", "==", p.email)).catch(() => []) : [],
     ]).then(([archive, byPid, byEmail]) => { const s = new Set(); return { archive, events: [...byPid, ...byEmail].filter((x) => (s.has(x.id) ? false : s.add(x.id))) }; }),

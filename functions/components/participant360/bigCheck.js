@@ -9,18 +9,30 @@
  *   activejourney_big        participant metadata.activejourney is a B!G journey
  *                            -> B!G participant lists (big-cohorts / big-dashboard: activejourney in B!G journeys)
  *   lastcompletedjourney_big lastcompletedjourney is B!G and there is NO activejourney -> same lists
- *   purchased_big_journey    a participantjourneyproduct (not cancelled) on a B!G journey
+ *   purchased_big_journey    a LIVE participantjourneyproduct (initiated / ongoing) on a B!G journey; past ones
+ *                            (completed / downgraded / …) are listed in detail.past but do not set the marker
  *   big_cohort_member        in a `big cohorts` doc (participantidlist has the profileid, or members has the uid)
  *   big_invitation           `biginvitation` docs for the profileid
- *   arena_participant        `arena participant` docs -> B!G arena / live event participation
- *   big_messages             email archive / push (notificationrecord) whose title or broadcast name says B!G
+ *   arena_participant        `arena participant` docs whose queue is a B!G event: arena participant.queueid ->
+ *                            queue generation.arenaeventidlist -> arena events.productref -> products.atcmodel
+ *                            (the chain big-planner.component.ts:406-416 uses). Non-B!G and unresolved arenas are
+ *                            counted in the detail but do not set the marker.
+ *   big_messages             email archive (profileid is an ARRAY: array-contains, plus == for old string docs) /
+ *                            push (notificationrecord) whose title or broadcast name says "B!G", "BIG" or "BiG"
+ *                            (plain "big" / "Big" is ordinary English and does not count)
  *                            (WhatsApp is matched by phone — use the communication tool for it)
+ *
+ * Journey consistency (#11988): journeyConsistency lists every live journey purchase and flags
+ *   multipleLiveJourneys (more than one initiated / ongoing) and activejourneyMissing (live purchase, metadata null).
  *
  * Sales record = salesleads where profileid (Sales CRM sync, service.js updateSalesLead). Only LEAD_FIELDS leave
  * (no amounts, phone, email, billing or notes).
  *   status: null = pending, "Approved" / "Rejected" (saleslead screen).
  *   applied: a participantjourneyproduct has salesleadsref -> this lead, or is the lead's participantjourneyproductid /
  *     upgradeto… / downgradeto… — i.e. onboarding (create-watson-profile) has processed it.
+ *     A DOWNGRADE lead with downgradefrom… is applied only when that purchase's journeystatus is "downgraded"
+ *     (create-watson-profile.component.ts:1651). Its downgradeto… can hold the FROM id (same file :1604/1664), so a
+ *     downgradeto… equal to downgradefrom… is not proof and is flagged (downgradeToEqualsFrom).
  *   soldProgram: newest lead not rejected, with a journey, journeytype new | upgrade | downgrade.
  *   downgradeRequests: every downgrade lead; pending = not rejected and not applied yet.
  *
@@ -29,7 +41,7 @@
  * Read-only. No ATC data: big assignment* / big aggregate level are not read, and participant metadata must arrive
  * through stripHidden, so the B!G level map (mapatcmodeltobiglevel, a HIDDEN_KEY) is never read or returned.
  */
-const { C, docsOf } = require("./collection");
+const { C, docsOf, getAllByRef } = require("./collection");
 const { toIso, refId, normalizeStatus } = require("./envelope");
 const { familyOfDoc, programOfLabel } = require("./program");
 const { roleOf } = require("./tools/finance");
@@ -57,7 +69,10 @@ function watsonProgramOf(w) {
   return { status: "ok", error: null, current, others: live.filter((r) => r !== current) };
 }
 
-const BIG_TEXT = /(^|[^a-z])b[i!]g([^a-z]|$)/i;
+// "B!G" in any case, or the whole words "BIG" / "BiG" as written. Plain "big" / "Big" is ordinary English (#11988).
+const BIG_TEXT = Object.freeze({
+  test: (s) => { const t = String(s ?? ""); return /b!g/i.test(t) || /(^|[^A-Za-z])(BIG|BiG)([^A-Za-z]|$)/.test(t); },
+});
 const LIVE_JOURNEY = new Set(["initiated", "ongoing"]);
 const SOLD_TYPES = new Set(["new", "upgrade", "downgrade"]);
 const first = (...v) => v.find((x) => x != null && x !== "") ?? null;
@@ -78,8 +93,8 @@ const pickLead = (l) => Object.fromEntries([["id", l.id], ...LEAD_FIELDS.filter(
 
 /** Allow-listed view of the participant's sales leads, newest first. Pure. */
 function salesLeadsOf(leads, pjps, journeys) {
-  const appliedIds = new Set(pjps.map((j) => refId(j.salesleadsref)).filter(Boolean));
-  const pjpIds = new Set(pjps.map((j) => j.id));
+  const appliedIds = new Set((pjps || []).map((j) => refId(j.salesleadsref)).filter(Boolean));
+  const pjpById = new Map((pjps || []).map((j) => [j.id, j]));
   return (leads || []).map(pickLead).map((l) => {
     const links = {
       participantjourneyproductid: l.participantjourneyproductid ?? null,
@@ -89,13 +104,28 @@ function salesLeadsOf(leads, pjps, journeys) {
       downgradetoparticipantjourneyproductid: l.downgradetoparticipantjourneyproductid ?? null,
       downgradetonewpurchase: l.downgradetonewpurchase ?? null,
     };
-    const toIds = [links.participantjourneyproductid, links.upgradetoparticipantjourneyproductid, links.downgradetoparticipantjourneyproductid].filter(Boolean);
+    const journeytype = lower(l.journeytype);
+    const fromId = links.downgradefromparticipantjourneyproductid;
+    const downgradeToEqualsFrom = !!fromId && links.downgradetoparticipantjourneyproductid === fromId;
+    // a "to" id equal to the "from" id proves nothing (create-watson-profile writes the from id there)
+    const toIds = [links.participantjourneyproductid, links.upgradetoparticipantjourneyproductid, links.downgradetoparticipantjourneyproductid]
+      .filter((id) => id && id !== fromId);
+    let applied, appliedCheck;
+    if (journeytype === "downgrade" && fromId) {
+      const fromPjp = pjpById.get(fromId);
+      const fromStatus = fromPjp ? normalizeStatus(fromPjp.journeystatus) : null;
+      applied = fromStatus === "downgraded";
+      appliedCheck = fromPjp ? `downgradefrom purchase ${fromId} journeystatus ${fromStatus}` : `downgradefrom purchase ${fromId} not found for this profile`;
+    } else {
+      applied = appliedIds.has(l.id) || toIds.some((id) => pjpById.has(id));
+      appliedCheck = applied ? "a journey purchase links to this lead" : "no journey purchase links to this lead";
+    }
     return {
-      leadid: l.id, date: toIso(first(l.purchasedate, l.date)), journeytype: lower(l.journeytype),
+      leadid: l.id, date: toIso(first(l.purchasedate, l.date)), journeytype,
       status: lower(l.status) || "pending", statusupdateddate: toIso(l.statusupdateddate),
       journey: journeyInfo(refId(l.journey), journeys), purchaselabel: l.purchaselabel ?? null, labelProgram: programOfLabel(l.purchaselabel),
       salesperson: l.salespersonname ?? null, addons: Array.isArray(l.addons) ? l.addons.length : 0,
-      applied: appliedIds.has(l.id) || toIds.some((id) => pjpIds.has(id)), links,
+      applied, appliedCheck, downgradeToEqualsFrom, links,
     };
   }).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
 }
@@ -128,12 +158,22 @@ function bigCheckOf(raw, program) {
 
   const active = journeyInfo(refId(pmd?.activejourney), journeys);
   const last = journeyInfo(refId(pmd?.lastcompletedjourney), journeys);
-  const bigPurchases = pjps
-    .map((j) => ({ participantjourneyproductid: j.id, ...journeyInfo(refId(j.journeyref), journeys), journeystatus: normalizeStatus(j.journeystatus) }))
-    .filter((p) => p.family === "BiG" && p.journeystatus !== "cancelled");
+  const purchaseRows = pjps.map((j) => ({ participantjourneyproductid: j.id, ...journeyInfo(refId(j.journeyref), journeys), journeystatus: normalizeStatus(j.journeystatus) }));
+  // only a LIVE B!G purchase is a marker; a completed / downgraded one is history (#11988)
+  const bigPurchases = purchaseRows.filter((p) => p.family === "BiG" && LIVE_JOURNEY.has(p.journeystatus));
+  const pastBigPurchases = purchaseRows.filter((p) => p.family === "BiG" && !LIVE_JOURNEY.has(p.journeystatus) && p.journeystatus !== "cancelled");
+  const liveJourneys = purchaseRows.filter((p) => LIVE_JOURNEY.has(p.journeystatus));
   const livePjp = pjps.find((j) => LIVE_JOURNEY.has(normalizeStatus(j.journeystatus)));
-  const metadataVsPurchase = active && livePjp && refId(livePjp.journeyref) !== active.journeyid
+  const metadataVsPurchase = active && livePjp && !liveJourneys.some((p) => p.journeyid === active.journeyid)
     ? { activejourney: active.journeyid, livePurchaseJourney: refId(livePjp.journeyref), note: "participant metadata.activejourney differs from the live purchase" } : null;
+  const journeyConsistency = {
+    liveJourneys,
+    multipleLiveJourneys: liveJourneys.length > 1,
+    activejourneyMissing: !refId(pmd?.activejourney) && liveJourneys.length > 0,
+    note: liveJourneys.length > 1
+      ? `${liveJourneys.length} journey purchases are initiated / ongoing at once — only one should be live; the concerned team closes the wrong one.`
+      : !refId(pmd?.activejourney) && liveJourneys.length ? "A journey purchase is live but participant metadata.activejourney is not set — B!G / program lists fall back to lastcompletedjourney." : null,
+  };
 
   const msg = (kind) => (d) => ({ kind, id: d.id, title: first(d.subject, d.title, d.templatename), broadcastname: first(d.broadcastname), sentAt: toIso(first(d.date, d.sentAt, d.created)) });
   const messages = [...(raw.emails || []).map(msg("email")), ...(raw.pushes || []).map(msg("push"))]
@@ -141,16 +181,24 @@ function bigCheckOf(raw, program) {
     .sort((a, b) => (b.sentAt || "").localeCompare(a.sentAt || ""));
   const cohorts = (raw.cohorts || []).map((c) => ({ cohortid: c.id, name: first(c.cohortname, c.name, c.title), marathonref: refId(c.marathonref), eventref: refId(c.eventref) }));
   const invitations = (raw.invitations || []).map((i) => ({ id: i.id, eventref: refId(i.eventref), status: i.status ?? null, created: toIso(i.created), expirydate: toIso(i.expirydate) }));
-  const arenas = (raw.arenas || []).map((a) => ({ id: a.id, eventref: refId(a.eventref), queueid: refId(a.queueid), status: a.status ?? null }));
+  // arena program from loadBigRaw's chain (queue -> arena events -> products.atcmodel); none resolved -> "unresolved"
+  const arenas = (raw.arenas || []).map((a) => {
+    const atcmodels = Array.isArray(a._atcmodels) ? a._atcmodels : [];
+    const families = atcmodels.map((m) => familyOfDoc({ atcmodel: m }).family);
+    return { id: a.id, eventref: refId(a.eventref), queueid: refId(a.queueid), queuename: a._queuename ?? null, status: a.status ?? null,
+      atcmodels, program: !atcmodels.length ? "unresolved" : families.includes("BiG") ? "BiG" : "not_big" };
+  });
+  const bigArenas = arenas.filter((a) => a.program === "BiG");
+  const arenaDetail = arenas.length ? { big: bigArenas, notBig: arenas.filter((a) => a.program === "not_big").length, unresolved: arenas.filter((a) => a.program === "unresolved").length } : null;
 
   const lists = "listed as a B!G participant (B!G cohorts / dashboard select participant metadata.activejourney, else lastcompletedjourney, in journeys with atcmodel B!G)";
   const markers = [
     check("activejourney_big", active?.family === "BiG", active, lists),
     check("lastcompletedjourney_big", !active && last?.family === "BiG", last, lists),
-    check("purchased_big_journey", bigPurchases.length, bigPurchases.length ? bigPurchases : null, "a B!G journey purchase on record (participantjourneyproduct)"),
+    check("purchased_big_journey", bigPurchases.length, bigPurchases.length ? bigPurchases : null, "a live (initiated / ongoing) B!G journey purchase (participantjourneyproduct)"),
     check("big_cohort_member", cohorts.length, cohorts.length ? cohorts : null, "in a B!G cohort: cohort messages and cohort-based event eligibility"),
     check("big_invitation", invitations.length, invitations.length ? invitations : null, "B!G invitations sent (biginvitation)"),
-    check("arena_participant", arenas.length, arenas.length ? arenas : null, "B!G arena / live event participation (arena participant)"),
+    check("arena_participant", bigArenas.length, arenaDetail, "B!G arena / live event participation (arena participant on a queue whose event product is B!G; non-B!G and unresolved arenas are counted, not marked)"),
     check("big_messages", messages.length, messages.length ? { total: messages.length, latest: messages.slice(0, 5) } : null, "email / push titled B!G (WhatsApp: use communication)"),
   ];
   const present = markers.filter((i) => i.present);
@@ -175,11 +223,14 @@ function bigCheckOf(raw, program) {
     nextStep += ` Watson not checked (${watson.status === "not_configured" ? "finance endpoint not configured" : watson.status === "not_found" ? "no Watson record" : watson.error || watson.status}) — compare with the Watson purchase by hand.`;
   }
   if (pendingDowngrades.length) nextStep += ` A downgrade request is registered and not applied yet (lead ${pendingDowngrades.map((l) => l.leadid).join(", ")}, ${pendingDowngrades[0].status}).`;
+  if (journeyConsistency.note) nextStep += ` ${journeyConsistency.note}`;
   if (!leads.length) nextStep += " No sales lead on record — escalate to sales to confirm the program sold.";
 
   const headlinePart = `program ${program?.journeyid ? program.atcmodel || program.family : "unknown"}` +
     (present.length ? ` · B!G markers: ${present.map((i) => i.marker).join(", ")}` : " · no B!G markers") +
     (metadataVsPurchase ? " · activejourney ≠ live purchase" : "") +
+    (journeyConsistency.multipleLiveJourneys ? ` · ${liveJourneys.length} live journeys` : "") +
+    (journeyConsistency.activejourneyMissing ? " · activejourney not set" : "") +
     (soldProgram ? ` · sales: ${soldName} (${soldProgram.atcmodel || soldProgram.family}, ${soldProgram.journeytype}, ${soldProgram.status})${salesVsSystem === "mismatch" ? " ≠ system" : ""}` : " · no sales lead") +
     (watson.current ? ` · Watson: ${watsonName}${watsonVsSystem === "mismatch" ? " ≠ system" : ""}` : watson.status === "ok" ? " · Watson: no live journey purchase" : ` · Watson not checked (${watson.status})`) +
     (pendingDowngrades.length ? ` · ${pendingDowngrades.length} downgrade request${pendingDowngrades.length === 1 ? "" : "s"} pending` : "") +
@@ -191,7 +242,7 @@ function bigCheckOf(raw, program) {
       verdict, nextStep,
       program: program?.journeyid ? program : null,
       programRule: "program = journey.atcmodel of participant metadata.activejourney, else the active purchase, else lastcompletedjourney (journey name when atcmodel is empty)",
-      markers, metadataVsPurchase,
+      markers, metadataVsPurchase, journeyConsistency, pastBigPurchases,
       soldProgram, salesVsSystem, downgradeRequests, salesLeads: leads,
       // Watson (finance) side: the current live journey purchase and its program (from the label)
       watsonProgram: watson, watsonVsSystem, watsonVsSales,
@@ -202,11 +253,55 @@ function bigCheckOf(raw, program) {
       },
       counts: {
         bigMarkers: present.length, bigPurchases: bigPurchases.length, salesLeads: leads.length, pendingDowngrades: pendingDowngrades.length,
-        bigCohorts: cohorts.length, bigInvitations: invitations.length, arenaParticipations: arenas.length, bigMessages: messages.length,
+        bigCohorts: cohorts.length, bigInvitations: invitations.length, arenaParticipations: arenas.length, bigArenaParticipations: bigArenas.length,
+        bigMessages: messages.length, liveJourneys: liveJourneys.length,
       },
     },
     counts: { bigMarkers: present.length, salesLeads: leads.length, pendingDowngrades: pendingDowngrades.length, watsonLivePurchases: watson.status === "ok" ? (watson.current ? 1 : 0) + watson.others.length : null },
   };
+}
+
+/**
+ * `email archive` docs for a profile. profileid is an ARRAY on these docs (CF communication.js reads
+ * archiveData['profileid'] || []), so `==` alone finds nothing (#11988). array-contains + == (old string docs),
+ * deduped by id. Each failure -> [].
+ */
+async function emailArchiveOf(profileid) {
+  if (!profileid) return [];
+  const safe = (p) => p.catch(() => []);
+  const [arr, str] = await Promise.all([
+    safe(docsOf(C.EMAIL_ARCHIVE, (c) => c.where("profileid", "array-contains", profileid))),
+    safe(docsOf(C.EMAIL_ARCHIVE, (c) => c.where("profileid", "==", profileid))),
+  ]);
+  return [...new Map([...arr, ...str].map((d) => [d.id, d])).values()];
+}
+
+/**
+ * Adds the program of each arena participation: queueid -> queue generation.arenaeventidlist -> arena events.productref
+ * -> products.atcmodel (big-planner.component.ts:406-416). Sets _queuename and _atcmodels ([] = unresolved).
+ * A read failure leaves the arenas unresolved, never drops them.
+ */
+async function arenaProgramsOf(arenas) {
+  if (!arenas.length) return arenas;
+  try {
+    const qPath = (id) => `${C.QUEUE_GENERATION.name}/${id}`;
+    const qids = [...new Set(arenas.map((a) => refId(a.queueid)).filter(Boolean))];
+    const queues = qids.length ? await getAllByRef(qids.map(qPath)) : new Map();
+    const partIds = (q) => (q && Array.isArray(q.arenaeventidlist) ? q.arenaeventidlist.map(refId).filter(Boolean) : []);
+    const partPaths = [...new Set([...queues.values()].flatMap(partIds).map((id) => `${C.ARENA_EVENTS.name}/${id}`))];
+    const parts = partPaths.length ? await getAllByRef(partPaths) : new Map();
+    const prodPath = (p) => (p && refId(p.productref) ? `${C.PRODUCTS.name}/${refId(p.productref)}` : null);
+    const prodPaths = [...new Set([...parts.values()].map(prodPath).filter(Boolean))];
+    const products = prodPaths.length ? await getAllByRef(prodPaths) : new Map();
+    return arenas.map((a) => {
+      const q = refId(a.queueid) ? queues.get(qPath(refId(a.queueid))) : null;
+      const models = partIds(q).map((id) => parts.get(`${C.ARENA_EVENTS.name}/${id}`)).map(prodPath).filter(Boolean)
+        .map((p) => products.get(p)?.atcmodel).filter((m) => typeof m === "string" && m.trim()).map((m) => m.trim());
+      return { ...a, _queuename: q?.queuename ?? null, _atcmodels: [...new Set(models)] };
+    });
+  } catch {
+    return arenas;
+  }
 }
 
 /**
@@ -220,8 +315,8 @@ async function loadBigRaw(profileid, uid, participant = null) {
     safe(docsOf(C.BIG_COHORTS, (c) => c.where("participantidlist", "array-contains", profileid))),
     uid ? safe(docsOf(C.BIG_COHORTS, (c) => c.where("members", "array-contains", uid))) : [],
     safe(docsOf(C.BIG_INVITATION, (c) => c.where("profileid", "==", profileid))),
-    safe(docsOf(C.ARENA_PARTICIPANT, (c) => c.where("profileid", "==", profileid))),
-    safe(docsOf(C.EMAIL_ARCHIVE, (c) => c.where("profileid", "==", profileid))),
+    safe(docsOf(C.ARENA_PARTICIPANT, (c) => c.where("profileid", "==", profileid)).then(arenaProgramsOf)),
+    emailArchiveOf(profileid),
     safe(docsOf(C.NOTIFICATION_RECORD, (c) => c.where("profileid", "array-contains", profileid))),
     // Watson purchases through the finance endpoint (never throws; not configured -> status not_configured, no call)
     watsonApi.fetchFinance({ email: participant?.email ?? null, profileid }).catch((e) => ({ status: "error", error: e.message })),
@@ -230,4 +325,4 @@ async function loadBigRaw(profileid, uid, participant = null) {
   return { leads, cohorts, invitations, arenas, emails, pushes, watson };
 }
 
-module.exports = Object.freeze({ bigCheckOf, loadBigRaw, salesLeadsOf, pickLead, watsonProgramOf, LEAD_FIELDS, BIG_TEXT });
+module.exports = Object.freeze({ bigCheckOf, loadBigRaw, salesLeadsOf, pickLead, watsonProgramOf, emailArchiveOf, arenaProgramsOf, LEAD_FIELDS, BIG_TEXT });
