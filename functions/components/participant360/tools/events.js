@@ -92,8 +92,33 @@ function deliveryOf(r, psps, deliverables) {
   };
 }
 
+/**
+ * The participant's zone at one event (Zone Management > event-zone-management):
+ *   1. submitted — `event participant zones` doc `{profileid} - {eventid}`: selectedzone (zone doc id), addedflow
+ *      automatic | manual (manual = a conflict the team resolved). This is what the team assigned.
+ *   2. derived   — not submitted yet: the event's zones whose cohorts[] holds one of the participant's B!G cohorts
+ *      (big cohorts.participantidlist) — the same rule the screen uses before submitting. One zone -> that zone;
+ *      several -> "conflict" with the candidates (the screen asks the team to pick); none -> "not_in_any_zone".
+ * -> { status: submitted | derived | conflict | not_in_any_zone | no_zones, zoneid, zonename, addedflow, candidates[], viaCohorts[] }
+ */
+function zoneOf(evId, zones, participantZones, myCohortIds) {
+  const evZones = zones.filter((z) => refId(z.eventref) === evId);
+  const zid = (z) => z.docid ?? z.id;
+  const nameOfZone = (id) => evZones.find((z) => zid(z) === id)?.zonename ?? null;
+  const pz = participantZones.find((p) => refId(p.eventref) === evId) || null;
+  if (pz && pz.selectedzone) {
+    return { status: "submitted", zoneid: pz.selectedzone, zonename: nameOfZone(pz.selectedzone), addedflow: pz.addedflow ?? null, candidates: [], viaCohorts: (pz.eligiliblecohorts || pz.eligiblecohorts || []).map(refId) };
+  }
+  if (!evZones.length) return { status: "no_zones", zoneid: null, zonename: null, addedflow: null, candidates: [], viaCohorts: [] };
+  const hits = evZones.map((z) => ({ z, via: (Array.isArray(z.cohorts) ? z.cohorts : []).map(refId).filter((c) => myCohortIds.has(c)) })).filter((h) => h.via.length);
+  const viaCohorts = [...new Set(hits.flatMap((h) => h.via))];
+  if (hits.length === 1) return { status: "derived", zoneid: zid(hits[0].z), zonename: hits[0].z.zonename ?? null, addedflow: null, candidates: [], viaCohorts };
+  if (hits.length > 1) return { status: "conflict", zoneid: null, zonename: null, addedflow: null, candidates: hits.map((h) => ({ zoneid: zid(h.z), zonename: h.z.zonename ?? null })), viaCohorts };
+  return { status: "not_in_any_zone", zoneid: null, zonename: null, addedflow: null, candidates: [], viaCohorts: [] };
+}
+
 function projectRequest(r, ctx, now) {
-  const { names, eticket, invitations, arenas, zones, scans, psps, deliverables, productevent } = ctx;
+  const { names, eticket, invitations, arenas, scans, psps, deliverables, productevent } = ctx;
   const ev = names.get(refPath(r.eventref)) || null, prod = names.get(refPath(r.productref)) || null;
   const ae = r.arenaeventid ? names.get(`arena events/${refId(r.arenaeventid)}`) || null : null;
   const evId = refId(r.eventref);
@@ -103,7 +128,7 @@ function projectRequest(r, ctx, now) {
   const et = eticket.find((e) => refId(e.eventref) === evId) || null;
   const inv = invitations.find((i) => refId(i.eventref) === evId) || null;
   const ar = arenas.find((a) => refId(a.eventref) === evId || refId(a.queueid) === evId) || null;
-  const zone = zones.find((z) => refId(z.eventref) === evId) || null;
+  const zone = zoneOf(evId, ctx.zones, ctx.participantZones, ctx.myCohortIds);
   const attendance = attendanceOf(r, end, now);
   const productid = refId(r.productref);
   const scanTimes = scans.filter((s) => refId(s.eventref) === evId).map((s) => toIso(s.logdate)).filter(Boolean).sort();
@@ -123,7 +148,7 @@ function projectRequest(r, ctx, now) {
     delivery: { ...delivery, deliveryDate: delivery.linked ? { start, end } : null },
     doccreateddate: toIso(r.doccreateddate), initiatedfrom: r.initiatedfrom ?? null, deliveryref: refPath(r.deliveryRef ?? r.deliveryref),
     eticket: { eligible: et ? et.eligible !== false : false, issued: et ? et.issued === true || !!et.qr || !!et.ticketid : false, qr: et ? et.qr ?? et.ticketid ?? null : null },
-    zone: zone ? { zonename: zone.zonename ?? null, cohorts: Array.isArray(zone.cohorts) ? zone.cohorts.map(refId) : [] } : null,
+    zone, // her zone at this event: submitted by the team, else derived from her cohorts (see zoneOf)
     invitation: inv ? { status: inv.status ?? null, expirydate: toIso(inv.expirydate), created: toIso(inv.created) } : null,
     arena: ar ? { queueid: refId(ar.queueid), pairingmode: ar.pairingmode ?? null, stagerole: Array.isArray(ar.stagerole) ? ar.stagerole : [], status: ar.status ?? null, liveassignmentstatus: ar.liveassignmentstatus ?? null } : null,
   };
@@ -138,13 +163,18 @@ function productEventsOf(pe, names) {
   });
 }
 
-/** Pure projection. raw = { pmd, requests[], names: Map, eticket[], invitations[], arenas[], zones[], scans[], psps[], deliverables[] } */
+/**
+ * Pure projection. raw = { pmd, requests[], names: Map, eticket[], invitations[], arenas[], zones[], scans[], psps[], deliverables[],
+ *   participantZones[] (event participant zones), cohorts[] (big cohorts holding this participant) }
+ */
 function project(raw, opts = {}) {
   const { limit, since, now } = parseOptions(opts);
   const kindFilter = opts.kind ? String(opts.kind).toLowerCase() : null;
   const names = raw.names || new Map();
+  const myCohortIds = new Set((raw.cohorts || []).flatMap((c) => [c.docid, c.id]).filter(Boolean).map(String));
   const ctx = { names, eticket: raw.eticket || [], invitations: raw.invitations || [], arenas: raw.arenas || [], zones: raw.zones || [],
-    scans: raw.scans || [], psps: raw.psps || [], deliverables: raw.deliverables || [], productevent: raw.pmd?.productevent };
+    scans: raw.scans || [], psps: raw.psps || [], deliverables: raw.deliverables || [], productevent: raw.pmd?.productevent,
+    participantZones: raw.participantZones || [], myCohortIds };
   const all = newestFirst((raw.requests || []).map((r) => projectRequest(r, ctx, now)), "start_date");
   let items = kindFilter ? all.filter((i) => i.eventKind === kindFilter) : all;
   const total = items.length;
@@ -180,6 +210,7 @@ function project(raw, opts = {}) {
           (notMarked.length ? ` · ${notMarked.length} approved, attendance not marked — do not say "attended"` : "")
         : "No event participation on record for this profile.",
       nextEventId: next ? refId(next.eventref) : null, nextEventName: next?.eventname ?? null, nextEventKind: next?.eventKind ?? null, nextEventStart: next?.start_date ?? null, nextEventStatus: next?.status_norm ?? null,
+      nextEventZone: next?.zone ?? null, // { status: submitted | derived | conflict | not_in_any_zone | no_zones, zonename, … }
       nextBigEventName: nextBig?.eventname ?? null, nextBigEventStart: nextBig?.start_date ?? null, nextBigEticketEligible: nextBig?.eticket.eligible ?? null,
       lastAttendedEventName: attended[0]?.eventname ?? null, lastAttendedAt: attended[0]?.attendedAt ?? attended[0]?.start_date ?? null,
       attendanceRule: "attended only when request status is 'attended'; approved + ended without it = 'approved, attendance not marked'",
@@ -204,7 +235,7 @@ function project(raw, opts = {}) {
 }
 
 async function load(profileid, opts = {}) {
-  const [pmd, requests, eticket, invitations, arenas, scans, psps, deliverables] = await Promise.all([
+  const [pmd, requests, eticket, invitations, arenas, scans, psps, deliverables, participantZones, cohorts] = await Promise.all([
     docById(C.PMD, profileid).then(stripHidden),
     docsOf(C.EVENT_REQUEST, (c) => c.where("profileid", "==", profileid)),
     docsOf(C.ETICKET, (c) => c.where("profileid", "==", profileid)).catch(() => []),
@@ -213,26 +244,32 @@ async function load(profileid, opts = {}) {
     docsOf(C.ETICKET_LOG, (c) => c.where("profileid", "==", profileid)).catch(() => []),
     docsOf(C.PSP, (c) => c.where("profileid", "==", profileid)).catch(() => []),
     docsOf(C.DELIVERABLES, (c) => c.where("profileid", "==", profileid)).catch(() => []),
+    // zones: what the team submitted for her, and her B!G cohorts for the cohort -> zone fallback
+    docsOf(C.EVENT_PARTICIPANT_ZONES, (c) => c.where("profileid", "==", profileid)).catch(() => []),
+    docsOf(C.BIG_COHORTS, (c) => c.where("participantidlist", "array-contains", profileid)).catch(() => []),
   ]);
   if (!requests.length && !invitations.length) return emptyEnvelope("No event participation on record for this profile.", parseOptions(opts).now);
   const eventRefs = requests.map((r) => r.eventref).filter(Boolean);
   const arenaPaths = requests.map((r) => (r.arenaeventid ? `arena events/${refId(r.arenaeventid)}` : null)).filter(Boolean);
   const peProducts = pmd?.productevent && typeof pmd.productevent === "object" ? Object.keys(pmd.productevent).map((id) => `products/${id}`) : [];
+  // zones of every event she has a request for (`in` takes 30 values -> chunks of 30)
+  const uniqRefs = [...new Map(eventRefs.map((r) => [refPath(r) ?? String(r), r])).values()];
+  const refChunks = [];
+  for (let i = 0; i < uniqRefs.length; i += 30) refChunks.push(uniqRefs.slice(i, i + 30));
   const [names, zones] = await Promise.all([
     getAllByRef([...eventRefs, ...requests.map((r) => r.productref), ...arenaPaths, ...peProducts]),
-    eventRefs.length ? docsOf(C.EVENT_ZONES, (c) => c.where("eventref", "in", eventRefs.slice(0, 30))).catch(() => []) : [],
+    Promise.all(refChunks.map((ch) => docsOf(C.EVENT_ZONES, (c) => c.where("eventref", "in", ch)).catch(() => []))).then((r) => r.flat()),
   ]);
-  // event zones carry cohorts[]/coordinators[]/mentors[], not participants — the zone a participant
-  // sits in is the zone whose cohorts[] contains one of their B!G cohorts; until that join is wired
-  // the first zone of the event is reported (zonename only). TODO(confirm on data).
-  return project({ pmd, requests, names, eticket, invitations, arenas, zones, scans, psps, deliverables }, opts);
+  // event zones carry cohorts[] (not participants): her zone is the submitted one (event participant zones), else the
+  // zone whose cohorts[] holds one of her B!G cohorts — zoneOf()
+  return project({ pmd, requests, names, eticket, invitations, arenas, zones, scans, psps, deliverables, participantZones, cohorts }, opts);
 }
 
 module.exports = Object.freeze({
   name: "events",
-  description: "All live-event and big-event participation: requested / approved / rejected / cancelled, going, attendance from the request status only (attended | unattended; an approved event that has ended without it is 'approved, attendance not marked' — never say 'attended' then), the product delivery each request belongs to (the deliverable whose fileref holds the request; in an event delivery NOW = that deliverable is ongoing) and the next event-based delivery with its date (the linked event's start / end), events attended per product (participant metadata.productevent), e-ticket, zone, B!G invitation and arena participation. Filter kind=live|big.",
+  description: "All live-event and big-event participation: requested / approved / rejected / cancelled, going, attendance from the request status only (attended | unattended; an approved event that has ended without it is 'approved, attendance not marked' — never say 'attended' then), the product delivery each request belongs to (the deliverable whose fileref holds the request; in an event delivery NOW = that deliverable is ongoing) and the next event-based delivery with its date (the linked event's start / end), events attended per product (participant metadata.productevent), e-ticket, her zone at each event (zone.status submitted = assigned by the team in Zone Management; derived = from her B!G cohort, not submitted yet; conflict = her cohorts sit in several zones, the team must pick; not_in_any_zone; no_zones), B!G invitation and arena participation. Filter kind=live|big.",
   input_schema: withFilter("kind", { type: "string", enum: ["live", "big"] }),
-  sources: [C.PMD.name, C.EVENT_REQUEST.name, C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.EVENT_ZONES.name, C.ETICKET.name, C.ETICKET_LOG.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.PSP.name, C.DELIVERABLES.name],
+  sources: [C.PMD.name, C.EVENT_REQUEST.name, C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.EVENT_ZONES.name, C.EVENT_PARTICIPANT_ZONES.name, C.BIG_COHORTS.name, C.ETICKET.name, C.ETICKET_LOG.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.PSP.name, C.DELIVERABLES.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, eventKind, attendanceOf, deliveryOf,
+  load, project, eventKind, attendanceOf, deliveryOf, zoneOf,
 });

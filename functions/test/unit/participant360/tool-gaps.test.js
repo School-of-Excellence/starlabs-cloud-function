@@ -166,3 +166,81 @@ describe("recommendation: since", () => {
     expect(d.summary.viewingRowsCapped).toBe(false);
   });
 });
+
+describe("events: her zone at each event (submitted, else derived from her B!G cohort)", () => {
+  const E = () => T("events");
+  const zones = [
+    { id: "zA", eventref: ref("event collection/ev1"), zonename: "Zone A", cohorts: ["c1"] },
+    { id: "zB", eventref: ref("event collection/ev1"), zonename: "Zone B", cohorts: ["c2", "c3"] },
+    { id: "zC", eventref: ref("event collection/ev2"), zonename: "Zone C", cohorts: ["c9"] },
+  ];
+  test("submitted zone wins (Zone Management submit)", () => {
+    const z = E().zoneOf("ev1", zones, [{ eventref: ref("event collection/ev1"), selectedzone: "zB", addedflow: "manual", eligiliblecohorts: ["c2"] }], new Set(["c1"]));
+    expect(z).toMatchObject({ status: "submitted", zoneid: "zB", zonename: "Zone B", addedflow: "manual", viaCohorts: ["c2"] });
+  });
+  test("not submitted: derived from her cohort; conflict when her cohorts sit in two zones; none; no zones", () => {
+    expect(E().zoneOf("ev1", zones, [], new Set(["c3"]))).toMatchObject({ status: "derived", zoneid: "zB", zonename: "Zone B", viaCohorts: ["c3"] });
+    expect(E().zoneOf("ev1", zones, [], new Set(["c1", "c2"]))).toMatchObject({ status: "conflict", zonename: null, candidates: [{ zoneid: "zA", zonename: "Zone A" }, { zoneid: "zB", zonename: "Zone B" }] });
+    expect(E().zoneOf("ev1", zones, [], new Set(["c9"]))).toMatchObject({ status: "not_in_any_zone", zonename: null });
+    expect(E().zoneOf("ev3", zones, [], new Set(["c1"]))).toMatchObject({ status: "no_zones" });
+  });
+  test("load: zone per request + summary.nextEventZone, from event participant zones and big cohorts", async () => {
+    installFirebaseMocks({ dbs: { default: makeFirestore({
+      "event participation request": {
+        r1: { profileid: "P1", eventref: ref("event collection/ev1"), status: "approved" },
+        r2: { profileid: "P1", eventref: ref("event collection/ev2"), status: "approved" },
+      },
+      "event collection": { ev1: { name: "Live Dec", start_date: ts("2026-12-20T04:30:00Z"), end_date: ts("2026-12-21T12:00:00Z"), venue: "Mumbai" },
+        ev2: { name: "Live Jan", start_date: ts("2027-01-20T04:30:00Z"), end_date: ts("2027-01-21T12:00:00Z"), venue: "Pune" } },
+      "event zones": Object.fromEntries(zones.map((z) => [z.id, z])),
+      "event participant zones": { "P1 - ev2": { profileid: "P1", eventref: ref("event collection/ev2"), selectedzone: "zC", addedflow: "automatic" } },
+      "big cohorts": { c2: { docid: "c2", participantidlist: ["P1"] }, c1: { docid: "c1", participantidlist: ["P9"] } },
+    }) } });
+    const r = await require(path.join("../../../components/participant360/tools", "events")).handler({ profileid: "P1" }, { now: NOW });
+    const zoneOfReq = (id) => r.data.items.find((i) => i.requestid === id).zone;
+    expect(zoneOfReq("r1")).toMatchObject({ status: "derived", zonename: "Zone B" });
+    expect(zoneOfReq("r2")).toMatchObject({ status: "submitted", zonename: "Zone C", addedflow: "automatic" });
+    expect(r.data.summary.nextEventZone).toMatchObject({ status: "derived", zonename: "Zone B" });
+  });
+});
+
+describe("appointment: call notes (onboarding report + general notes)", () => {
+  const raw = {
+    appointments: [{ id: "ap_onb", bookedby: "P1", journeycoach: true, onboarding: true, attended: true, starttime: ts("2026-10-05T05:00:00Z") }],
+    pjps: [
+      { id: "pj1", journeyref: ref("journey/J_BIG"), appointmentid: "ap_onb", onboardedby: ["H1"], onboardedtime: ts("2026-10-05T06:00:00Z"),
+        onboardingreport: "Discussed her goals. She asked to move to CPM.", opportunities: ["Upgrade"],
+        onboardingreportlog: [{ updated: ts("2026-10-05T06:00:00Z"), report: "Discussed her goals." }, { updated: ts("2026-10-06T06:00:00Z"), report: "Discussed her goals. She asked to move to CPM." }] },
+      { id: "pj0", journeyref: ref("journey/J_OLD") },
+    ],
+    pmd: { generalnotes: [
+      { note: "Called, no answer", updatedby: "H2", updated: ts("2026-11-01T10:00:00Z") },
+      { note: "Wants a downgrade to CPM", updatedby: "H1", updated: ts("2026-11-10T10:00:00Z") },
+    ] },
+    names: new Map([["profile_data/H1", { name: "Coach Asha" }], ["profile_data/H2", { name: "Coach Ravi" }], ["journey/J_BIG", { journey: "B!G Accelerator" }]]),
+  };
+  test("onboarding report on the onboarding appointment and in summary.notes, newest log first", () => {
+    const d = T("appointment").project(raw, { now: NOW }).data;
+    expect(d.items[0].onboardingReport).toMatchObject({ participantjourneyproductid: "pj1", journeyname: "B!G Accelerator", report: "Discussed her goals. She asked to move to CPM.",
+      opportunities: ["Upgrade"], onboardedby: [{ profileid: "H1", name: "Coach Asha" }], mentionsJourneyChange: true });
+    expect(d.items[0].onboardingReport.reportLog.map((l) => l.updated)).toEqual(["2026-10-06T06:00:00.000Z", "2026-10-05T06:00:00.000Z"]);
+    expect(d.summary.notes.onboardingReports).toHaveLength(1); // pj0 has no report
+    expect(d.counts).toMatchObject({ onboardingReports: 1, generalNotes: 2 });
+  });
+  test("general notes newest first with who wrote them; journeyChange lists where it is mentioned", () => {
+    const n = T("appointment").project(raw, { now: NOW }).data.summary.notes;
+    expect(n.generalNotes.map((g) => [g.note, g.updatedby.name, g.mentionsJourneyChange])).toEqual([["Wants a downgrade to CPM", "Coach Asha", true], ["Called, no answer", "Coach Ravi", false]]);
+    expect(n.journeyChange.mentioned).toBe(true);
+    expect(n.journeyChange.where.map((w) => w.source)).toEqual(["onboarding report", "general note"]);
+    expect(T("appointment").project(raw, { now: NOW }).data.summary.headline).toMatch(/3 call notes \(latest 2026-11-10\), a journey change is mentioned$/);
+  });
+  test("no notes -> empty lists, 'no call notes'; notes without appointments still load", async () => {
+    const none = T("appointment").project({ appointments: raw.appointments }, { now: NOW }).data.summary;
+    expect(none.notes).toMatchObject({ onboardingReports: [], generalNotes: [], journeyChange: { mentioned: false, where: [] } });
+    expect(none.headline).toMatch(/ · no call notes$/);
+    installFirebaseMocks({ dbs: { default: makeFirestore({ "participant metadata": { P1: { generalnotes: [{ note: "Follow up in Jan", updated: ts("2026-11-20T00:00:00Z") }] } } }) } });
+    const r = await require(path.join("../../../components/participant360/tools", "appointment")).handler({ profileid: "P1" }, { now: NOW });
+    expect(r.data.summary.notes.generalNotes.map((g) => g.note)).toEqual(["Follow up in Jan"]);
+    expect(r.data.counts.total).toBe(0);
+  });
+});

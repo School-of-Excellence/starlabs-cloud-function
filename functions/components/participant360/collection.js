@@ -174,7 +174,8 @@ const C = Object.freeze({
   EVENT_REQUEST: { db: "default", name: "event participation request" },
   EVENT_COLLECTION: { db: "default", name: "event collection" },
   ARENA_EVENTS: { db: "default", name: "arena events" },
-  EVENT_ZONES: { db: "default", name: "event zones" },
+  EVENT_ZONES: { db: "default", name: "event zones" }, // eventref, zonename, cohorts[] (big cohort ids)
+  EVENT_PARTICIPANT_ZONES: { db: "default", name: "event participant zones" }, // doc `{profileid} - {eventid}`: selectedzone, addedflow (Zone Management submit)
   ETICKET: { db: "default", name: "e-ticket eligibility" },
   ETICKET_LOG: { db: "default", name: "arena e-ticket log" }, // QR scans at the venue (qr-scanner): profileid, eventref, logdate = recorded attendance
   BIG_INVITATION: { db: "default", name: "biginvitation" },

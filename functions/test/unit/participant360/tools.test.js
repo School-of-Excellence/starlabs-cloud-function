@@ -849,11 +849,12 @@ describe("events.project", () => {
       { id: "r3", eventref: ref("event collection/ev_past"), status: "attended" },
     ],
     names, eticket: [{ eventref: ref("event collection/ev_big"), eligible: true }], invitations: [{ eventref: ref("event collection/ev_big"), status: "accepted", expirydate: ts("2026-09-30T00:00:00Z") }], arenas: [], zones: [{ eventref: ref("event collection/ev_big"), zonename: "Zone B", cohorts: ["c17"] }],
+    cohorts: [{ id: "c17", participantidlist: ["P"] }], // her B!G cohort -> Zone B (derived)
   };
   test("kind, normalised status, attendance, nested eticket/zone/invitation", () => {
     const d = expectLocked(T("events").project(raw, { now: NOW }));
     const big = d.items.find((i) => i.requestid === "r1");
-    expect(big).toMatchObject({ eventKind: "big", status_norm: "approved", attendance: "pending", isGoing: true, eticket: { eligible: true, issued: false }, zone: { zonename: "Zone B" }, invitation: { status: "accepted" } });
+    expect(big).toMatchObject({ eventKind: "big", status_norm: "approved", attendance: "pending", isGoing: true, eticket: { eligible: true, issued: false }, zone: { status: "derived", zonename: "Zone B" }, invitation: { status: "accepted" } });
     expect(d.items.find((i) => i.requestid === "r2")).toMatchObject({ eventKind: "live", status_norm: "requested", daysUntil: 4 });
     expect(d.items.find((i) => i.requestid === "r3")).toMatchObject({ attendance: "attended", daysUntil: null });
     expect(d.summary).toMatchObject({ nextEventName: "Readiness Call", nextBigEventName: "uP! Live Dec", nextBigEticketEligible: true, lastAttendedEventName: "BT Live 2025" });

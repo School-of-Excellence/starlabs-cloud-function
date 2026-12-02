@@ -45,6 +45,7 @@ function goldenSeed() {
       biginvitation: { bi1: { profileid: PID, eventref: ref("event collection/evBig"), status: "accepted", expirydate: ts("2026-09-30T00:00:00Z") } },
       "arena participant": { ar1: { profileid: PID, queueid: "qg", pairingmode: "manual", stagerole: ["participant"], status: "active" }, ar2: { profileid: PID, eventref: ref("event collection/evLive"), pairingmode: "auto", stagerole: [], status: "active" } },
       "event zones": { z1: { eventref: ref("event collection/evBig"), zonename: "Zone B", cohorts: ["c17"] } },
+      "big cohorts": { c17: { docid: "c17", cohortname: "B!G 17", participantidlist: [PID] } }, // -> her zone at evBig is derived: Zone B
       "wati logs": { w1: { waId: "919876543210", templateName: "reminder", created: ts("2026-09-15T04:00:00Z"), status: "read" }, w2: { number: "919876543210", templateName: "emi", created: ts("2026-09-03T04:00:00Z") } },
       "email archive": { ea1: { profileid: PID, subject: "Welcome", broadcastname: "Welcome to uP!", date: ts("2026-03-02T10:35:00Z"), postmark_msgid: "pm1" }, ea2: { profileid: PID, subject: "Invite", date: ts("2026-08-01T06:05:00Z") } },
       "email logs": { e1: { profileid: PID, email: "asha@example.com", emailarchiveid: "ea1", RecordType: "Open", msgstatus: "open", time: ts("2026-03-02T11:01:00Z") }, e2: { profileid: PID, email: "asha@example.com", emailarchiveid: "ea2", RecordType: "Delivery", msgstatus: "delivery", time: ts("2026-08-01T06:06:00Z") }, eOther: { profileid: "P9", email: "x@y", emailarchiveid: "zz" } },
@@ -202,7 +203,7 @@ describe("tool.load() against the golden seed", () => {
   test("events: requests by profileid, event names via refs, eticket/invitation/arena/zone joined by event", async () => {
     const d = okData(await tool("events").load(PID, opts));
     const big = d.items.find((i) => i.requestid === "er1");
-    expect(big).toMatchObject({ eventname: "uP! Live Dec", eventKind: "big", status_norm: "approved", eticket: { eligible: true }, invitation: { status: "accepted" }, zone: { zonename: "Zone B" } });
+    expect(big).toMatchObject({ eventname: "uP! Live Dec", eventKind: "big", status_norm: "approved", eticket: { eligible: true }, invitation: { status: "accepted" }, zone: { status: "derived", zonename: "Zone B", viaCohorts: ["c17"] } });
     expect(big.arena).toBeNull(); // ar1 carries only queueid "qg" — no eventref match (arena↔event join is inferred, see spec §7)
     expect(d.items.find((i) => i.requestid === "er2").arena).toMatchObject({ pairingmode: "auto" }); // ar2 matches by eventref
     expect(d.summary.productEvents).toMatchObject([{ productid: "live", eventids: ["evOld"] }]); // productevent = { productid: [attended eventid] } (eventparticipationdata_to_pmd)
@@ -222,7 +223,8 @@ describe("tool.load() against the golden seed", () => {
   test("events: optional collections failing are tolerated", async () => {
     dbs.default._throwOn.set("e-ticket eligibility", "x"); dbs.default._throwOn.set("event zones", "y");
     const d = okData(await tool("events").load(PID, opts));
-    expect(d.items.find((i) => i.requestid === "er1")).toMatchObject({ eticket: { eligible: false }, zone: null });
+    // zones unreadable -> no_zones (before: null). Her zone is unknown, never guessed.
+    expect(d.items.find((i) => i.requestid === "er1")).toMatchObject({ eticket: { eligible: false }, zone: { status: "no_zones", zonename: null } });
   });
 
   test("communication: wati by phone digits (waId or number), email by emailid/email, push by array-contains, in-app by uid subcollection, devices by ref or uid", async () => {
