@@ -251,7 +251,7 @@ describe("journeyPlanning.project", () => {
     expect(aug.products[0]).toMatchObject({ participantproductid: "pp_sv", packagename: "uP! Gold", status: "ongoing", startedOnPlan: true, isOverdue: false,
       statusdates: { initiated: "2026-08-20T05:00:00.000Z", ongoing: "2026-08-21T05:00:00.000Z" },
       delivery: { source: "participantdeliverysequence", completedSteps: 1, totalSteps: 3, currentStep: "Session 2", currentStepStatus: "ready" } });
-    expect(aug.content.solarvoice[0]).toEqual({ playlist: "solar voice playlist/sv1", name: "Morning Walk", preferredday: "all", preferredtime: "07:00", completedcontent: 2, completedplaylist: 0,
+    expect(aug.content.solarvoice[0]).toEqual({ playlist: "solar voice playlist/sv1", name: "Morning Walk", preferredday: "all", preferredtime: "07:00", completedcontent: 2, completedplaylist: 0, completed: 0, playlistCompleted: false,
       liveProgress: { totalItems: 0, watched: 0, completed: 0, inProgress: 0, notStarted: 0, pct: 0, completedPct: 0, averageProgressPct: null, lastWatched: null, watchedInPlannedMonth: 0, completedAllTime: null, items: [] } }); // no sequence / no views in this fixture
     expect(aug.content.eiflix[0]).toMatchObject({ name: "Owning", completedcontent: 0 });
     expect(aug.content.workshop).toEqual([{ ref: "workshopconfiguration/w1", name: "EI Masterclass" }]);

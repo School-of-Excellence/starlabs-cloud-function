@@ -9,7 +9,7 @@
  *     journeyplan.component.ts:516), sequenceorder, status, statusdate, packageref, deliverytype.
  *   participantplanning — one doc per month, id `{profileid}_{MM}_{YYYY}`: solarvoice[] / eiflix[] /
  *     generalcontent[] ({ playlist ref, preferredday, preferredtime, completedcontent[],
- *     completedplaylist[] }), workshop[] refs, products[] refs, lasteditedon, lasteditedby (profileid).
+ *     completedplaylist[] (Angular), completed[] (Flutter) }), workshop[] refs, products[] refs, lasteditedon, lasteditedby (profileid).
  *     A month saved with nothing planned is DELETED, so "no doc" = nothing planned that month.
  *   participantdeliverysequence (doc id == profileid) — delivery steps of activated products.
  *   productToDeliverySequence — step template for products not activated yet (option matching
@@ -24,7 +24,11 @@
  * participant in the Flutter onboarding planner (journeyProductPlanning.dart:164); bulk product jobs create it as null.
  * planLastEditedBy is the CONTENT plan's editor only.
  * Delivery date: participantsproduct.eventref -> its event / queue dates (deliveryDate, summary.nextDelivery).
- * completedcontent / completedplaylist only change when a coach saves the plan (not live progress).
+ * Completion keys on a plan entry (T8, 2026-12-02): completedcontent[] is written by BOTH the coach screen and the
+ * Flutter app as the participant plays (AppServices.dart:1481-1566 updateparticipantplanning, current month doc only);
+ * a finished playlist is recorded as completed[] by Flutter and completedplaylist[] by Angular
+ * (manage-recommended-playlist-component.ts:579). Both playlist keys are read. liveProgress (content analytics) stays
+ * the source of truth for what was watched. Days in headlines are IST.
  */
 const { C, docsOf, docById, getAllByRef } = require("../collection");
 const {
@@ -33,7 +37,7 @@ const {
 } = require("../envelope");
 const { ACTIVE_STATUSES } = require("./activeProduct");
 const P = require("../progress");
-const { monthKeyOf, monthStartIso, deliveryDateOf, datesOf } = require("../delivery");
+const { monthKeyOf, monthStartIso, deliveryDateOf, datesOf, istDayOf } = require("../delivery");
 
 const CONTENT_KINDS = Object.freeze(["solarvoice", "eiflix", "generalcontent"]);
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
@@ -131,14 +135,23 @@ function liveProgressOf(kind, path, ctx, monthKey) {
   };
 }
 
+/** The playlist is marked finished on the plan entry under either key (Flutter completed[], Angular completedplaylist[]). */
+function playlistCompletedOf(entry, path) {
+  const id = refId(path);
+  const keys = [entry?.completed, entry?.completedplaylist].filter(Array.isArray).flat();
+  return id != null && keys.some((r) => refId(r) === id);
+}
+
 function projectContent(entry, names, kind, ctx, monthKey) {
   const path = refPath(entry?.playlist);
   return {
     playlist: path, name: nameOfDoc(names.get(path)),
     preferredday: entry?.preferredday ?? null, preferredtime: entry?.preferredtime ?? null,
-    // as of the last time a coach saved the plan (NOT live) — kept for comparison
+    // written on the plan doc by the coach screen and by the app while playing (see header); liveProgress is the truth
     completedcontent: Array.isArray(entry?.completedcontent) ? entry.completedcontent.length : 0,
-    completedplaylist: Array.isArray(entry?.completedplaylist) ? entry.completedplaylist.length : 0,
+    completedplaylist: Array.isArray(entry?.completedplaylist) ? entry.completedplaylist.length : 0, // Angular key
+    completed: Array.isArray(entry?.completed) ? entry.completed.length : 0, // Flutter key
+    playlistCompleted: playlistCompletedOf(entry, path),
     liveProgress: liveProgressOf(kind, path, ctx, monthKey),
   };
 }
@@ -232,7 +245,7 @@ function project(raw, opts = {}) {
     if (m.counts.workshop) parts.push("workshop");
     return parts.join(", ") || "nothing";
   };
-  const day = (iso) => (iso ? iso.slice(0, 10) : "?");
+  const day = (iso) => istDayOf(iso) ?? "?"; // IST calendar day, not the UTC slice
   const head = [];
   if (planStatus === "none") head.push("No journey plan on record");
   else {
@@ -322,5 +335,5 @@ module.exports = Object.freeze({
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PSP.name, C.PARTICIPANT_PLANNING.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.EPISODES.name, C.SOLAR_VOICE_AUDIOS.name, C.DELIVERY_SEQUENCE.name, C.PRODUCT_TO_SEQUENCE.name, C.PRODUCTS.name, C.PACKAGE.name, C.PROFILE.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, monthKeyOf, planningMonthOf, deliveryOf, deliveryDateOf,
+  load, playlistCompletedOf, project, monthKeyOf, planningMonthOf, deliveryOf, deliveryDateOf,
 });
