@@ -18,6 +18,15 @@
  *     delivery now?" = a deliverable linked to one of her requests with status ongoing.
  *  3. DELIVERY DATE: an event-based delivery is dated by its event (start / end in event collection / arena events), so
  *     the date of the next delivery = the date of the event linked to her next not-completed deliverable.
+ *
+ * #11710 / #11929 corrections (2026-12-02):
+ *  - next delivery is an event that has NOT ended; a past event is never offered as "next" (no fallback). Linked
+ *    deliverables still open after their event ended are listed in eventDelivery.overNotCompleted (attendance not marked).
+ *  - in an event delivery NOW needs the deliverable ongoing AND the event not over; ongoing after the end is
+ *    delivery.ongoingAfterEvent.
+ *  - product-funnel writes status "revoked" (product cancelled) -> status_norm / attendance "revoked", never next or
+ *    going; and attendance_state "no_show" with status still "approved" -> attendance "unattended".
+ *  - attendedAt = the latest statuslog entry with status "attended" (updatedon, approve screen), else eventdate.attended.
  */
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
@@ -26,7 +35,17 @@ const {
 } = require("../envelope");
 
 // raw `status` also carries the attendance outcome (attended | unattended); both normalise to status_norm "approved".
-const NORM = { requested: "requested", request: "requested", pending: "requested", approved: "approved", approve: "approved", accepted: "approved", attended: "approved", unattended: "approved", rejected: "rejected", reject: "rejected", declined: "rejected", cancelled: "cancelled", canceled: "cancelled" };
+const NORM = { requested: "requested", request: "requested", pending: "requested", approved: "approved", approve: "approved", accepted: "approved", attended: "approved", unattended: "approved", rejected: "rejected", reject: "rejected", declined: "rejected", cancelled: "cancelled", canceled: "cancelled", revoked: "revoked" };
+// not going and never "next": rejected / cancelled requests and revoked ones (product-funnel: product cancelled)
+const CLOSED = new Set(["rejected", "cancelled", "revoked"]);
+const isOver = (end, now) => end != null && toMs(end) != null && toMs(end) < now.getTime();
+
+/** Latest statuslog "attended" mark (approve screen: { status, updatedby, updatedon }), else eventdate.attended. */
+function attendedAtOf(r) {
+  const marks = (Array.isArray(r?.statuslog) ? r.statuslog : [])
+    .filter((e) => e && normalizeStatus(e.status) === "attended").map((e) => toIso(e.updatedon)).filter(Boolean).sort();
+  return marks.length ? marks[marks.length - 1] : toIso(r?.eventdate?.attended);
+}
 
 function eventKind(ev) {
   const t = String(ev?.eventtype || ev?.type || "").toLowerCase();
@@ -38,7 +57,9 @@ function eventKind(ev) {
 }
 
 /**
- * attended | unattended — from request status only (rule 1).
+ * attended | unattended — from request status only (rule 1); attendance_state "no_show" (product-funnel, status stays
+ *   "approved") is unattended too.
+ * revoked — status "revoked" (product-funnel: product cancelled, event profile removed).
  * not_marked — approved, event over, no attended / unattended status yet.
  * pending — approved / requested and the event has not ended.
  * none — never approved (requested / rejected / cancelled / other) and the event is over.
@@ -46,9 +67,10 @@ function eventKind(ev) {
 function attendanceOf(r, end, now) {
   const s = normalizeStatus(r.status);
   if (s === "attended") return "attended";
+  if (s === "revoked") return "revoked";
   if (s === "unattended" || s === "noshow" || s === "no_show") return "unattended";
-  const ended = end != null && toMs(end) < now.getTime();
-  if (!ended) return "pending";
+  if (normalizeStatus(r.attendance_state) === "no_show") return "unattended";
+  if (!isOver(end, now)) return "pending";
   return NORM[s] === "approved" ? "not_marked" : "none";
 }
 
@@ -71,7 +93,7 @@ function eventFacts(ev, ae, evPath) {
  * The deliverable that references this request (rule 2): deliverables.fileref contains the request ref
  * (participantproduct.js). Fallback: same participantproductid + an event / fieldwork deliverable.
  */
-function deliveryOf(r, psps, deliverables) {
+function deliveryOf(r, psps, deliverables, end = null, now = new Date()) {
   const reqPath = `${C.EVENT_REQUEST.name}/${r.id}`;
   const ppid = refId(r.participantproductid);
   let d = deliverables.find((x) => (Array.isArray(x.fileref) ? x.fileref : [x.fileref]).some((f) => refPath(f) === reqPath)) || null;
@@ -83,12 +105,15 @@ function deliveryOf(r, psps, deliverables) {
   const pid = ppid ?? (d ? refId(d.participantproductid) : null);
   const p = pid ? psps.find((x) => x.id === pid || x.docid === pid) || null : null;
   const dStatus = d ? normalizeStatus(d.status ?? "") || "not_started" : null;
+  const over = isOver(end, now);
   return {
     linked: !!d, how, participantproductid: pid ?? null,
     productStatus: p ? normalizeStatus(p.status ?? "not_started") : null,
     deliverable: d ? { deliverableid: d.id ?? null, type: d.type ?? null, status: dStatus } : null,
-    // rule 2: she is in this event delivery NOW while the linked deliverable is ongoing
-    inDeliveryNow: dStatus === "ongoing",
+    // rule 2: she is in this event delivery NOW while the linked deliverable is ongoing AND the event has not ended
+    inDeliveryNow: dStatus === "ongoing" && !over,
+    // deliverable still ongoing although its event is over: attendance not marked / deliverable not closed
+    ongoingAfterEvent: dStatus === "ongoing" && over,
   };
 }
 
@@ -132,15 +157,18 @@ function projectRequest(r, ctx, now) {
   const attendance = attendanceOf(r, end, now);
   const productid = refId(r.productref);
   const scanTimes = scans.filter((s) => refId(s.eventref) === evId).map((s) => toIso(s.logdate)).filter(Boolean).sort();
-  const delivery = deliveryOf(r, psps, deliverables);
+  const delivery = deliveryOf(r, psps, deliverables, end, now);
   return {
     requestid: r.id, eventref: refPath(r.eventref), arenaeventid: refId(r.arenaeventid), eventname: facts.name, eventSource: facts.source,
     eventKind: eventKind({ venue: facts.venue, type: facts.type, eventtype: ev?.eventtype }),
     venue: facts.venue, start_date: start, end_date: end, daysUntil: start && toMs(start) > now.getTime() ? daysUntil(start, now) : null,
     productref: refPath(r.productref), productname: prod ? prod.product || prod.name || null : null, participantproductid: refId(r.participantproductid),
     status: r.status ?? null, status_norm: norm,
-    attendance, attendanceLabel: attendance === "not_marked" ? "approved, attendance not marked" : attendance,
-    attendedAt: attendance === "attended" ? toIso(r.eventdate?.attended) : null,
+    attendance,
+    attendanceLabel: attendance === "not_marked" ? "approved, attendance not marked" : attendance === "revoked" ? "revoked (product cancelled)" : attendance,
+    attendance_state: r.attendance_state ?? null,
+    attendedAt: attendance === "attended" ? attendedAtOf(r) : null,
+    eventOver: isOver(end, now),
     attendedPerMetadata: productid && evId ? Array.isArray(productevent?.[productid]) && productevent[productid].map(refId).includes(evId) : null,
     qrScannedAt: scanTimes[0] ?? null, // informational — attendance is the status (rule 1)
     isGoing: norm === "approved" && attendance === "pending",
@@ -179,7 +207,7 @@ function project(raw, opts = {}) {
   let items = kindFilter ? all.filter((i) => i.eventKind === kindFilter) : all;
   const total = items.length;
   items = sinceFilter(items, "start_date", since).slice(0, limit);
-  const future = all.filter((i) => i.daysUntil != null && i.status_norm !== "rejected" && i.status_norm !== "cancelled").sort((a, b) => a.daysUntil - b.daysUntil);
+  const future = all.filter((i) => i.daysUntil != null && !CLOSED.has(i.status_norm)).sort((a, b) => a.daysUntil - b.daysUntil);
   const next = future[0] || null, nextBig = future.find((i) => i.eventKind === "big") || null;
   const attended = all.filter((i) => i.attendance === "attended");
   const notMarked = all.filter((i) => i.attendance === "not_marked");
@@ -188,9 +216,11 @@ function project(raw, opts = {}) {
   // rule 2: in an event delivery now = a linked deliverable with status ongoing
   const inNow = all.filter((i) => i.delivery.inDeliveryNow);
   // rule 3: next event-based delivery = earliest event linked to a deliverable that is not completed yet
-  const openLinked = all.filter((i) => i.delivery.linked && i.delivery.deliverable?.status !== "completed" && i.status_norm !== "rejected" && i.status_norm !== "cancelled")
+  const openLinked = all.filter((i) => i.delivery.linked && i.delivery.deliverable?.status !== "completed" && !CLOSED.has(i.status_norm))
     .sort((a, b) => (a.start_date || "9999").localeCompare(b.start_date || "9999"));
-  const nextDelivery = openLinked.find((i) => !i.end_date || toMs(i.end_date) >= now.getTime()) || openLinked[0] || null;
+  // #11710: only an event that has not ended is "next"; an ended one is reported, never offered as the next delivery
+  const nextDelivery = openLinked.find((i) => !i.eventOver) || null;
+  const overNotCompleted = openLinked.filter((i) => i.eventOver);
   const brief = (i) => ({
     requestid: i.requestid, eventname: i.eventname, start_date: i.start_date, end_date: i.end_date, status_norm: i.status_norm,
     attendance: i.attendance, attendanceLabel: i.attendanceLabel, productname: i.productname, participantproductid: i.delivery.participantproductid,
@@ -206,7 +236,8 @@ function project(raw, opts = {}) {
       headline: all.length
         ? `${plural(all.length, "event request")}: ${tallyText(ts)}; attendance: ${tallyText(ta)}` + (next ? ` · next ${next.eventname || next.eventref} on ${day(next.start_date)} (${next.status_norm})` : "") +
           (inNow.length ? ` · IN EVENT DELIVERY NOW: ${inNow.map((i) => i.eventname || i.eventref).join(", ")}` : "") +
-          (nextDelivery ? ` · next event delivery: ${nextDelivery.eventname || nextDelivery.eventref} ${day(nextDelivery.start_date)}–${day(nextDelivery.end_date)}` : "") +
+          (nextDelivery ? ` · next event delivery: ${nextDelivery.eventname || nextDelivery.eventref} ${day(nextDelivery.start_date)}–${day(nextDelivery.end_date)}` : openLinked.length ? " · no upcoming event delivery" : "") +
+          (overNotCompleted.length ? ` · ${overNotCompleted.length} event ${overNotCompleted.length === 1 ? "delivery" : "deliveries"} over, deliverable not completed: ${overNotCompleted.map((i) => `${i.eventname || i.eventref} ended ${day(i.end_date)} (${i.attendanceLabel})`).join(", ")}` : "") +
           (notMarked.length ? ` · ${notMarked.length} approved, attendance not marked — do not say "attended"` : "")
         : "No event participation on record for this profile.",
       nextEventId: next ? refId(next.eventref) : null, nextEventName: next?.eventname ?? null, nextEventKind: next?.eventKind ?? null, nextEventStart: next?.start_date ?? null, nextEventStatus: next?.status_norm ?? null,
@@ -218,16 +249,18 @@ function project(raw, opts = {}) {
         inEventDeliveryNow: inNow.length > 0,
         current: inNow.map(brief),
         nextDelivery: nextDelivery ? { ...brief(nextDelivery), deliveryDate: { start: nextDelivery.start_date, end: nextDelivery.end_date } } : null,
-        rule: "in now = deliverable linked to the request (deliverables.fileref) with status ongoing; delivery date = the linked event's start / end",
+        // linked deliverables not completed although the event is over (attendance not marked / deliverable not closed)
+        overNotCompleted: overNotCompleted.map((i) => ({ ...brief(i), ongoingAfterEvent: i.delivery.ongoingAfterEvent })),
+        rule: "in now = deliverable linked to the request (deliverables.fileref) ongoing AND the event not ended; next = earliest linked, not completed, not ended event (never a past one); delivery date = the linked event's start / end",
       },
       productEvents, // participant metadata.productevent: events attended per product
       metadataMismatch: mismatch.map((i) => ({ requestid: i.requestid, eventname: i.eventname, status: i.status, attendedPerMetadata: i.attendedPerMetadata })),
     },
     counts: {
       total, live: all.filter((i) => i.eventKind === "live").length, big: all.filter((i) => i.eventKind === "big").length,
-      requested: ts.requested || 0, approved: ts.approved || 0, rejected: ts.rejected || 0, cancelled: ts.cancelled || 0,
+      requested: ts.requested || 0, approved: ts.approved || 0, rejected: ts.rejected || 0, cancelled: ts.cancelled || 0, revoked: ts.revoked || 0,
       going: all.filter((i) => i.isGoing).length, attended: ta.attended || 0, unattended: ta.unattended || 0, pending: ta.pending || 0,
-      notMarked: ta.not_marked || 0, inEventDeliveryNow: inNow.length,
+      notMarked: ta.not_marked || 0, inEventDeliveryNow: inNow.length, eventDeliveriesOverNotCompleted: overNotCompleted.length,
       invitations: (raw.invitations || []).length,
     },
     items,
@@ -267,7 +300,7 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "events",
-  description: "All live-event and big-event participation: requested / approved / rejected / cancelled, going, attendance from the request status only (attended | unattended; an approved event that has ended without it is 'approved, attendance not marked' — never say 'attended' then), the product delivery each request belongs to (the deliverable whose fileref holds the request; in an event delivery NOW = that deliverable is ongoing) and the next event-based delivery with its date (the linked event's start / end), events attended per product (participant metadata.productevent), e-ticket, her zone at each event (zone.status submitted = assigned by the team in Zone Management; derived = from her B!G cohort, not submitted yet; conflict = her cohorts sit in several zones, the team must pick; not_in_any_zone; no_zones), B!G invitation and arena participation. Filter kind=live|big.",
+  description: "All live-event and big-event participation: requested / approved / rejected / cancelled / revoked (product cancelled — never going or next), going, attendance from the request status only (attended | unattended, also attendance_state no_show; an approved event that has ended without it is 'approved, attendance not marked' — never say 'attended' then; attendedAt from the statuslog 'attended' mark), the product delivery each request belongs to (the deliverable whose fileref holds the request; in an event delivery NOW = that deliverable is ongoing AND the event has not ended) and the next event-based delivery with its date (the linked event's start / end; only an event that has not ended — summary.eventDelivery.overNotCompleted lists linked deliveries whose event is over but not completed), events attended per product (participant metadata.productevent), e-ticket, her zone at each event (zone.status submitted = assigned by the team in Zone Management; derived = from her B!G cohort, not submitted yet; conflict = her cohorts sit in several zones, the team must pick; not_in_any_zone; no_zones), B!G invitation and arena participation. Filter kind=live|big.",
   input_schema: withFilter("kind", { type: "string", enum: ["live", "big"] }),
   sources: [C.PMD.name, C.EVENT_REQUEST.name, C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.EVENT_ZONES.name, C.EVENT_PARTICIPANT_ZONES.name, C.BIG_COHORTS.name, C.ETICKET.name, C.ETICKET_LOG.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.PSP.name, C.DELIVERABLES.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),

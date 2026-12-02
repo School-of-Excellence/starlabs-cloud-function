@@ -38,7 +38,7 @@ describe("deliverable ↔ event request", () => {
   test("fileref holds the request -> event name / dates / attendance; ongoing = in that delivery now", () => {
     const d = run({ psps: [psp()], deliverables: [dl()], requests: [req()] });
     expect(d.items[0].deliverables[0].event).toEqual({ requestid: "R1", eventref: "event collection/future", eventname: "BT Live Dec",
-      start: "2026-12-12T03:30:00.000Z", end: "2026-12-14T12:30:00.000Z", requestStatus: "approved", attendance: "pending", inDeliveryNow: true });
+      start: "2026-12-12T03:30:00.000Z", end: "2026-12-14T12:30:00.000Z", requestStatus: "approved", attendance: "pending", eventOver: false, inDeliveryNow: true, ongoingAfterEvent: false });
     expect(d.items[0].inEventDeliveryNow).toBe(true);
     expect(d.summary).toMatchObject({ inEventDeliveryNow: true, eventDeliveriesNow: [{ participantproductid: "PP1", productname: "BT Live Product", deliverableid: "D1", eventname: "BT Live Dec", attendance: "pending" }] });
   });

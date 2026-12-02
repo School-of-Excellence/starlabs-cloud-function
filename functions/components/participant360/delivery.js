@@ -101,13 +101,19 @@ function eventLinkOf(deliverable, requests, names, now = new Date()) {
   const end = toIso(ev ? (queue ? ev.queueenddate : ev.end_date ?? ev.enddate) : null);
   const s = normalizeStatus(r?.status ?? "");
   const dStatus = normalizeStatus(deliverable.status ?? "") || "not_started";
+  const eventOver = !!end && toMs(end) < now.getTime();
+  const noShow = normalizeStatus(r?.attendance_state ?? "") === "no_show"; // product-funnel; status stays "approved"
   return {
     requestid: rid, eventref: evPath, eventname: ev ? first(ev.name, ev.eventname, ev.queuename) : null, start, end,
     requestStatus: r?.status ?? null,
-    // attendance = the request status only (operator rule): attended / unattended; approved + over without it = not_marked
-    attendance: s === "attended" ? "attended" : s === "unattended" ? "unattended"
-      : s === "approved" && end && toMs(end) < now.getTime() ? "not_marked" : r ? "pending" : null,
-    inDeliveryNow: dStatus === "ongoing",
+    // attendance = the request status only (operator rule): attended / unattended (or attendance_state no_show);
+    // revoked = product cancelled (product-funnel); approved + over without a mark = not_marked
+    attendance: s === "attended" ? "attended" : s === "revoked" ? "revoked" : s === "unattended" || noShow ? "unattended"
+      : s === "approved" && eventOver ? "not_marked" : r ? "pending" : null,
+    eventOver,
+    // in the delivery NOW only while the deliverable is ongoing AND its event has not ended (#11710)
+    inDeliveryNow: dStatus === "ongoing" && !eventOver,
+    ongoingAfterEvent: dStatus === "ongoing" && eventOver,
   };
 }
 

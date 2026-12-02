@@ -58,14 +58,15 @@ describe("rule 2: in an event delivery NOW = linked deliverable ongoing", () => 
   const psp = (status = "ongoing") => ({ id: "PP1", profileid: "P1", productref: ref("products/p1"), status });
   const dl = (o = {}) => ({ id: "D1", profileid: "P1", participantproductid: "PP1", type: "event", status: "ongoing", fileref: [ref("event participation request/r1")], ...o });
 
-  test("deliverable.fileref holds the request and is ongoing -> in delivery now", () => {
-    const d = run({ requests: [req({ participantproductid: "PP1" })], psps: [psp()], deliverables: [dl()] });
+  // #11710 (2026-12-02): "now" also needs the event not ended — the ended case is in events-11710.test.js
+  test("deliverable.fileref holds the request, is ongoing and the event has not ended -> in delivery now", () => {
+    const d = run({ requests: [req({ participantproductid: "PP1", eventref: ref("event collection/next") })], psps: [psp()], deliverables: [dl()] });
     expect(d.items[0].delivery).toEqual({ linked: true, how: "deliverable.fileref", participantproductid: "PP1", productStatus: "ongoing",
-      deliverable: { deliverableid: "D1", type: "event", status: "ongoing" }, inDeliveryNow: true,
-      deliveryDate: { start: "2026-10-27T00:00:00.000Z", end: "2026-10-28T12:00:00.000Z" } });
+      deliverable: { deliverableid: "D1", type: "event", status: "ongoing" }, inDeliveryNow: true, ongoingAfterEvent: false,
+      deliveryDate: { start: "2026-12-10T00:00:00.000Z", end: "2026-12-12T00:00:00.000Z" } });
     expect(d.summary.eventDelivery).toMatchObject({ inEventDeliveryNow: true,
-      current: [{ eventname: "Business/Career Accelerator", attendance: "not_marked", deliverableStatus: "ongoing", productname: "Breakthrough Live", linkedBy: "deliverable.fileref" }] });
-    expect(d.summary.headline).toMatch(/IN EVENT DELIVERY NOW: Business\/Career Accelerator/);
+      current: [{ eventname: "Next Immersive", attendance: "pending", deliverableStatus: "ongoing", productname: "Breakthrough Live", linkedBy: "deliverable.fileref" }] });
+    expect(d.summary.headline).toMatch(/IN EVENT DELIVERY NOW: Next Immersive/);
     expect(d.counts.inEventDeliveryNow).toBe(1);
   });
   test("deliverable completed (attended) -> linked, not in it now; not started -> not now either", () => {
