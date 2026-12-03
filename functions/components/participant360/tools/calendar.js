@@ -28,6 +28,17 @@ toDay,
 } = require("../envelope");
 
 const KINDS = Object.freeze(["event", "workshop", "queue"]);
+
+/**
+ * D1 (#12065): `until` = window end (a participant deadline). A plain date "YYYY-MM-DD" means the END of that day in
+ * IST (23:59:59.999 IST); any other value is read as a timestamp. null when missing or unreadable.
+ */
+function untilMsOf(v) {
+  if (v == null || v === "") return null;
+  const s = String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) { const ms = Date.parse(`${s}T23:59:59.999+05:30`); return Number.isFinite(ms) ? ms : null; }
+  return toMs(v);
+}
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
 const nameOf = (d) => (d ? first(d.name, d.title, d.product, d.queuename) : null);
 
@@ -100,6 +111,19 @@ function project(raw, opts = {}) {
     ...(raw.queues || []).map((q) => projectQueue(q, nowMs)),
   ].filter((i) => { const e = toMs(i.end); return e == null || e >= fromMs; })
     .sort((a, b) => (a.start || "").localeCompare(b.start || ""));
+  // D1: with `until`, keep what STARTS by then (undated kept); event parts starting after it are dropped;
+  // endsByUntil says whether the entry is also over by then (can be finished before the deadline)
+  const untilMs = untilMsOf(opts.until);
+  if (untilMs != null) {
+    const startsBy = (v) => { const s = toMs(v); return s == null || s <= untilMs; };
+    for (let n = all.length - 1; n >= 0; n--) {
+      const i = all[n];
+      if (!startsBy(i.start)) { all.splice(n, 1); continue; }
+      if (i.kind === "event") i.parts = i.parts.filter((p) => startsBy(p.startdate));
+      const e = toMs(i.end);
+      i.endsByUntil = e != null ? e <= untilMs : null;
+    }
+  }
   const rows = kindFilter ? all.filter((i) => i.kind === kindFilter) : all;
   const items = rows.slice(0, limit);
   const byKind = Object.fromEntries(KINDS.map((k) => [k, all.filter((i) => i.kind === k).length]));
@@ -117,13 +141,14 @@ function project(raw, opts = {}) {
     now,
     summary: {
       headline: rows.length
-        ? `${rows.length} upcoming calendar ${rows.length === 1 ? "entry" : "entries"} (${KINDS.map((k) => `${byKind[k]} ${k}`).join(", ")})` +
+        ? `${rows.length} upcoming calendar ${rows.length === 1 ? "entry" : "entries"}${untilMs != null ? ` starting by ${toDay(new Date(untilMs))}` : ""} (${KINDS.map((k) => `${byKind[k]} ${k}`).join(", ")})` +
           (ongoing.length ? ` · ${ongoing.length} running now` : "") +
           (next ? ` · next: ${next.name || next.id} on ${day(next.start)}${next.venue || next.location ? ` (${next.venue || next.location})` : ""}` : "") +
           (who && partRows.length ? ` · eligible for ${eligibleParts.length} of ${partRows.length} event part${partRows.length === 1 ? "" : "s"}` : "")
-        : "No upcoming calendar entries.",
+        : untilMs != null ? `No calendar entries starting by ${toDay(new Date(untilMs))}.` : "No upcoming calendar entries.",
       nextEntry: next ? { kind: next.kind, id: next.id, name: next.name, start: next.start, venue: next.venue ?? next.location ?? null, daysUntil: next.daysUntil } : null,
-      window: { from: new Date(fromMs).toISOString() },
+      window: { from: new Date(fromMs).toISOString(), until: untilMs != null ? new Date(untilMs).toISOString() : null, untilIst: untilMs != null ? toDay(new Date(untilMs)) : null,
+        rule: untilMs != null ? "entries (and event parts) that START by `until`; endsByUntil = also over by then" : null },
       eligibilityApplied: !!who,
       eligibility: who ? {
         participantFound: !!who.pmd, customerstatus: who.pmd?.customerstatus ?? null,
@@ -132,7 +157,7 @@ function project(raw, opts = {}) {
         rule: "mirrors Event Participation Confirmations participantBucket() — see eventEligibility.js",
       } : null,
     },
-    counts: { total: rows.length, returned: items.length, ongoing: ongoing.length, event: byKind.event, workshop: byKind.workshop, queue: byKind.queue },
+    counts: { total: rows.length, returned: items.length, ongoing: ongoing.length, ...(untilMs != null ? { endsByUntil: rows.filter((i) => i.endsByUntil === true).length } : {}), event: byKind.event, workshop: byKind.workshop, queue: byKind.queue },
     items,
   });
 }
@@ -177,9 +202,15 @@ async function loadParticipant(profileid, partDocs) {
 
 module.exports = Object.freeze({
   name: "calendar",
-  description: "Upcoming entries from the StarLabs calendars (not the personal appointment calendar): events with their parts and products (event collection + arena events), workshop / campaign calendar entries shown in the app (workshopcampaigncalendar), and queue-based events (queue generation). Entries are listed for everyone; every event part also carries THIS participant's eligibility verdict (eligible / upgrade / addon / continuity / not_eligible) from the part's eligibility config (journeys, cohorts, customer status, product consumption), with summary.eligibility.eligibleParts. Filter calendarKind=event|workshop|queue; since = window start (default now).",
-  input_schema: withFilter("calendarKind", { type: "string", enum: [...KINDS] }),
+  description: "Upcoming entries from the StarLabs calendars (not the personal appointment calendar): events with their parts and products (event collection + arena events), workshop / campaign calendar entries shown in the app (workshopcampaigncalendar), and queue-based events (queue generation). Entries are listed for everyone; every event part also carries THIS participant's eligibility verdict (eligible / upgrade / addon / continuity / not_eligible) from the part's eligibility config (journeys, cohorts, customer status, product consumption), with summary.eligibility.eligibleParts. Filter calendarKind=event|workshop|queue; since = window start (default now); until = window end (YYYY-MM-DD = end of that IST day): only entries / event parts starting by then, endsByUntil per entry.",
+  input_schema: Object.freeze({
+    ...withFilter("calendarKind", { type: "string", enum: [...KINDS] }),
+    properties: {
+      ...withFilter("calendarKind", { type: "string", enum: [...KINDS] }).properties,
+      until: { type: "string", description: "Window end, e.g. a participant deadline. YYYY-MM-DD = end of that day in IST; keeps entries and event parts that START by then (endsByUntil = also over by then)." },
+    },
+  }),
   sources: [C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.WORKSHOP_CALENDAR.name, C.QUEUE_GENERATION.name, C.NEW_USER_TAGS.name, C.PRODUCTS.name, C.PROFILE.name, C.PMD.name, C.PSP.name, C.BIG_COHORTS.name, C.QUEUE_TOKEN.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, KINDS,
+  load, project, KINDS, untilMsOf,
 });
