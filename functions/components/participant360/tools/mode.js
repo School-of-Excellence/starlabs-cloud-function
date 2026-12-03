@@ -20,6 +20,7 @@ const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection"
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
   toIso, toMs, refPath, plural,
+toDay,
 } = require("../envelope");
 
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
@@ -171,7 +172,7 @@ function project(raw, opts = {}) {
   const byStatus = (s) => items.filter((i) => i.config.status === s).length;
 
   const per = shown.map((i) => `${i.productname || i.productref || "(no product)"}: ${i.mode} [${i.config.status}${i.counts.widgets ? `, ${plural(i.counts.widgets, "widget")}` : ""}]` +
-    (i.nextmode && i.nextmodedate ? ` → ${i.nextmode} ${i.nextmodedate.slice(0, 10)}${i.nextModeOverdue ? " (OVERDUE)" : ""}` : ""));
+    (i.nextmode && i.nextmodedate ? ` → ${i.nextmode} ${toDay(i.nextmodedate)}${i.nextModeOverdue ? " (OVERDUE)" : ""}` : ""));
   const overdue = items.filter((i) => i.nextModeOverdue);
   const upcoming = items.filter((i) => i.nextmodedate && !i.nextModeOverdue).sort((a, b) => a.nextmodedate.localeCompare(b.nextmodedate));
   const nextChange = upcoming[0] || null;

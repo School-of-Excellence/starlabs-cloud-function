@@ -24,6 +24,7 @@ const { evaluatePart, VERDICTS } = require("../eventEligibility");
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, toMs, daysUntil, refId, refPath,
+toDay,
 } = require("../envelope");
 
 const KINDS = Object.freeze(["event", "workshop", "queue"]);
@@ -104,7 +105,7 @@ function project(raw, opts = {}) {
   const byKind = Object.fromEntries(KINDS.map((k) => [k, all.filter((i) => i.kind === k).length]));
   const next = rows.find((i) => !i.isOngoing) || null;
   const ongoing = rows.filter((i) => i.isOngoing);
-  const day = (iso) => (iso ? iso.slice(0, 10) : "?");
+  const day = (iso) => toDay(iso) ?? "?"; // IST day
   const who = raw.participant || null;
   const allParts = rows.filter((i) => i.kind === "event").flatMap((e) => e.parts.map((p) => ({ e, p })));
   const partRows = allParts.filter(({ p }) => !p.isPast); // eligibility only for parts still to come / running

@@ -29,7 +29,8 @@
  */
 const B = require("../bigquery");
 const { C, col, docsOf } = require("../collection");
-const { envelope, parseOptions, toIso, toMs, refId, PARTICIPANT_INPUT_SCHEMA } = require("../envelope");
+const { envelope, parseOptions, toIso, toMs, refId, PARTICIPANT_INPUT_SCHEMA, toDay,
+} = require("../envelope");
 
 const DEFAULT_DAYS = 30;
 const REPORT_LOOKBACK_DAYS = 14;  // window when only reportedAt is given
@@ -329,7 +330,7 @@ function project(raw, opts = {}) {
       : shared == null ? "could not count installs sharing the fingerprint — confidence capped" : null,
   };
 
-  const day = (iso) => (iso ? iso.slice(0, 10) : "?");
+  const day = (iso) => toDay(iso) ?? "?"; // IST day
   const last = all[0] || null;
   const notes = [];
   if (!cl.configured) notes.push(`Crashlytics not available (${cl.unavailable || "export not configured"}) — native crashes not included`);

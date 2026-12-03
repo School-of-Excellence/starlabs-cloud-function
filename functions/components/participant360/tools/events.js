@@ -32,6 +32,7 @@ const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection"
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, toMs, daysUntil, refId, refPath, normalizeStatus, plural, newestFirst, sinceFilter, tally, tallyText,
+toDay,
 } = require("../envelope");
 
 // raw `status` also carries the attendance outcome (attended | unattended); both normalise to status_norm "approved".
@@ -229,7 +230,7 @@ function project(raw, opts = {}) {
   const productEvents = productEventsOf(raw.pmd?.productevent, names);
   const mismatch = all.filter((i) => (i.attendance === "attended") !== (i.attendedPerMetadata === true) && i.attendedPerMetadata != null);
 
-  const day = (iso) => (iso ? iso.slice(0, 10) : "?");
+  const day = (iso) => toDay(iso) ?? "?"; // IST day
   return envelope({
     now,
     summary: {

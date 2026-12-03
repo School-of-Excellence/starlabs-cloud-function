@@ -8,6 +8,7 @@ const { C, docsOf, getAllByRef } = require("../collection");
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, refId, refPath, plural, newestFirst, sinceFilter,
+toDay,
 } = require("../envelope");
 
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
@@ -38,7 +39,7 @@ function project(raw, opts = {}) {
   return envelope({
     now,
     summary: {
-      headline: all.length ? `${plural(all.length, "VideoAsk")}: ${events} at events, ${all.length - events} outside events` + (last ? ` · last "${last.videoask || last.videoaskid}" on ${last.submittedAt?.slice(0, 10)}` : "") : "No VideoAsk submissions on record for this profile.",
+      headline: all.length ? `${plural(all.length, "VideoAsk")}: ${events} at events, ${all.length - events} outside events` + (last ? ` · last "${last.videoask || last.videoaskid}" on ${toDay(last.submittedAt)}` : "") : "No VideoAsk submissions on record for this profile.",
       lastSubmittedAt: last?.submittedAt ?? null, lastVideoask: last?.videoask ?? null, lastKind: last?.kind ?? null, lastEventName: lastEvent?.eventname ?? null,
     },
     counts: { total, events, nonEvents: all.length - events, withTranscript: all.filter((i) => i.transcript).length },

@@ -14,6 +14,7 @@ const { C, col, docsOf, docById, getAllByRef, stripHidden } = require("../collec
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, toMs, refId, refPath, plural, newestFirst, sinceFilter,
+toDay,
 } = require("../envelope");
 
 function deriveStatus(a, now) {
@@ -139,15 +140,15 @@ function project(raw, opts = {}) {
   const nNotes = notes.onboardingReports.length + notes.generalNotes.length;
   const latestNote = [notes.onboardingReports[0]?.onboardedtime, notes.generalNotes[0]?.updated].filter(Boolean).sort().pop() ?? null;
   const notesText = nNotes
-    ? ` · ${plural(nNotes, "call note")}${latestNote ? ` (latest ${latestNote.slice(0, 10)})` : ""}${notes.journeyChange.mentioned ? ", a journey change is mentioned" : ""}`
+    ? ` · ${plural(nNotes, "call note")}${latestNote ? ` (latest ${toDay(latestNote)})` : ""}${notes.journeyChange.mentioned ? ", a journey change is mentioned" : ""}`
     : " · no call notes";
   return envelope({
     now,
     summary: {
       headline: (all.length
         ? `${plural(all.length, "appointment")}: ${by("attended").length} attended, ${by("cancelled").length} cancelled, ${by("missed").length} missed, ${upcoming.length} upcoming` +
-          (next ? ` · next ${next.appointmenttype || "appointment"} on ${next.starttime?.slice(0, 10)}${next.hosts[0]?.name ? " with " + next.hosts[0].name : ""}` : "") +
-          (latestCall ? ` · latest Journey Coach call: ${latestCall.callType} on ${latestCall.starttime?.slice(0, 10) ?? "?"} (${latestCall.status})${latestCall.hosts[0]?.name ? " with " + latestCall.hosts[0].name : ""}` : " · no Journey Coach call on record")
+          (next ? ` · next ${next.appointmenttype || "appointment"} on ${toDay(next.starttime)}${next.hosts[0]?.name ? " with " + next.hosts[0].name : ""}` : "") +
+          (latestCall ? ` · latest Journey Coach call: ${latestCall.callType} on ${toDay(latestCall.starttime) ?? "?"} (${latestCall.status})${latestCall.hosts[0]?.name ? " with " + latestCall.hosts[0].name : ""}` : " · no Journey Coach call on record")
         : "No appointments on record for this profile.") + notesText,
       notes,
       latestJourneyCoachCall: callSummary(latestCall), latestOnboardingCall: callSummary(latestOnboarding), latestCoachingCall: callSummary(latestCoaching),

@@ -51,10 +51,14 @@ function toMs(v) {
   return iso ? new Date(iso).getTime() : null;
 }
 
-/** YYYY-MM-DD for headlines. */
+/**
+ * YYYY-MM-DD for headlines — the calendar day in IST (UTC+5:30), the participant's and the team's day (T12,
+ * 2026-12-02). The UTC slice showed anything between 00:00 and 05:29 IST as the day before.
+ */
+const IST_OFFSET_MS = 330 * 60 * 1000;
 function toDay(v) {
-  const iso = toIso(v);
-  return iso ? iso.slice(0, 10) : null;
+  const ms = toMs(v);
+  return ms == null || !Number.isFinite(ms) ? null : new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
 /** Whole days from `now` to `v` (negative in the past); null when unknown. */

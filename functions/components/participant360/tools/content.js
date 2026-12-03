@@ -10,6 +10,7 @@ const { C, docsOf, getAllByRef } = require("../collection");
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, toMs, refId, plural, newestFirst, sinceFilter, tally, tallyText,
+toDay,
 } = require("../envelope");
 
 /** Most recent plays read per call (cost cap). summary.playsCapped is true when it is reached. */
@@ -59,12 +60,12 @@ function project(raw, opts = {}) {
     now,
     summary: {
       headline: acts.length
-        ? `Currently on "${cur.videoname || cur.videoid}" (${cur.type || "?"}, ${cur.completionPct != null ? cur.completionPct + "% " : ""}last ${cur.logdate?.slice(0, 10)}) · last 30 days: ${plural(recent.length, "play")}, ${Math.round(secs(recent) / 60)} min, ${new Set(recent.map((a) => a.logdate?.slice(0, 10))).size} active days · all-time ${tallyText(tt)}`
+        ? `Currently on "${cur.videoname || cur.videoid}" (${cur.type || "?"}, ${cur.completionPct != null ? cur.completionPct + "% " : ""}last ${toDay(cur.logdate)}) · last 30 days: ${plural(recent.length, "play")}, ${Math.round(secs(recent) / 60)} min, ${new Set(recent.map((a) => toDay(a.logdate))).size} active days · all-time ${tallyText(tt)}`
         : "No content activity on record for this profile.",
       currentVideoid: cur?.videoid ?? null, currentVideoname: cur?.videoname ?? null, currentType: cur?.type ?? null, currentPlaylistid: cur?.playlistid ?? null, lastActivity: cur?.logdate ?? null,
       // totals cover the latest 1,000 plays read (not all-time for heavy viewers); playsCapped says when that limit was hit
       totalPlays: acts.length, totalSeconds: secs(acts), playsCapped: acts.length >= PLAY_CAP,
-      last30dPlays: recent.length, last30dSeconds: secs(recent), last30dActiveDays: new Set(recent.map((a) => a.logdate?.slice(0, 10))).size,
+      last30dPlays: recent.length, last30dSeconds: secs(recent), last30dActiveDays: new Set(recent.map((a) => toDay(a.logdate))).size,
       // tier: never loaded here (always null before) — removed; EiFlix tier questions use eiflixAccess
     },
     counts: { total, eiflixcontent: tt.eiflixcontent || 0, solarvoice: tt.solarvoice || 0, other: acts.length - (tt.eiflixcontent || 0) - (tt.solarvoice || 0), workshops: workshops.length, workshopsReturned: ws.length },

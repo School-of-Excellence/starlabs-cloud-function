@@ -248,14 +248,14 @@ function teamActionsOf({ issueText, branch, status, nextEmi, balance }) {
   const acts = [];
   if (issueText && EMI_PAUSE.test(issueText)) {
     acts.push({ action: "review_emi_pause", who: "finance team", subjectToApproval: true,
-      detail: `Participant asks to stop / pause the EMI. Route to the finance team for review — a pause is subject to approval.${balance != null ? ` Balance ₹${Number(balance).toLocaleString("en-IN")}.` : ""}${nextEmi?.date ? ` Next EMI ${nextEmi.date.slice(0, 10)}.` : ""}` });
+      detail: `Participant asks to stop / pause the EMI. Route to the finance team for review — a pause is subject to approval.${balance != null ? ` Balance ₹${Number(balance).toLocaleString("en-IN")}.` : ""}${nextEmi?.date ? ` Next EMI ${toDay(nextEmi.date)}.` : ""}` });
   }
   if (issueText && EMI_RESCHEDULE.test(issueText)) {
     acts.push({ action: "review_emi_reschedule", who: "finance team", subjectToApproval: true,
       detail: `Participant asks to reschedule / restructure the EMI. Route to the finance team — a new schedule is subject to approval.${balance != null ? ` Balance ₹${Number(balance).toLocaleString("en-IN")} excl. GST.` : ""}` });
   }
   if (branch === "not_covered") acts.push({ action: "finance_review_status", who: "finance team", detail: `Financial status "${status}" has no branch in the support process — confirm the reply with the finance team.` });
-  if (nextEmi?.paymentstatus === "missed") acts.push({ action: "follow_up_missed_emi", who: "finance team", detail: `The scheduled EMI${nextEmi.date ? ` of ${nextEmi.date.slice(0, 10)}` : ""} is marked missed.` });
+  if (nextEmi?.paymentstatus === "missed") acts.push({ action: "follow_up_missed_emi", who: "finance team", detail: `The scheduled EMI${nextEmi.date ? ` of ${toDay(nextEmi.date)}` : ""} is marked missed.` });
   return acts;
 }
 

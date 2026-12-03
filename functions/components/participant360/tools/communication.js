@@ -18,6 +18,7 @@ const { emailArchiveOf } = require("../bigCheck");
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, refId, normalizeStatus, plural, newestFirst, sinceFilter, tally, tallyText,
+toDay,
 } = require("../envelope");
 
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
@@ -128,7 +129,7 @@ function project(raw, opts = {}) {
     now,
     summary: {
       headline: all.length
-        ? `${plural(all.length, "message")} (${tallyText(byKind)}); status: ${tallyText(byStatus)}` + (all[0] ? ` · last ${all[0].kind} "${all[0].title || ""}" on ${all[0].sentAt?.slice(0, 10)}` : "") + ` · ${devices.filter((d) => d.active).length} active device(s)`
+        ? `${plural(all.length, "message")} (${tallyText(byKind)}); status: ${tallyText(byStatus)}` + (all[0] ? ` · last ${all[0].kind} "${all[0].title || ""}" on ${toDay(all[0].sentAt)}` : "") + ` · ${devices.filter((d) => d.active).length} active device(s)`
         : "No communication on record for this profile.",
       lastSentAt: all[0]?.sentAt ?? null, lastChannel: all[0]?.kind ?? null, lastTitle: all[0]?.title ?? null, lastFailedAt: lastFailed?.sentAt ?? null,
       activeDevices: devices.filter((d) => d.active).length, devices,

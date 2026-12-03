@@ -10,6 +10,7 @@ const { C, docsOf } = require("../collection");
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, refPath, normalizeStatus, plural, newestFirst, sinceFilter,
+toDay,
 } = require("../envelope");
 
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
@@ -69,7 +70,7 @@ function project(raw, opts = {}) {
   return envelope({
     now,
     summary: {
-      headline: all.length ? `${plural(submitted.length, "form")} submitted, ${plural(drafts.length, "draft")}` + (lastSub ? ` · last submitted ${lastSub.formname || lastSub.docid} on ${lastSub.submittedAt?.slice(0, 10)}` : "") + (lastDraft ? ` · draft ${lastDraft.formname || lastDraft.docid} saved ${lastDraft.lastSavedAt?.slice(0, 10)}` : "") : "No forms on record for this profile.",
+      headline: all.length ? `${plural(submitted.length, "form")} submitted, ${plural(drafts.length, "draft")}` + (lastSub ? ` · last submitted ${lastSub.formname || lastSub.docid} on ${toDay(lastSub.submittedAt)}` : "") + (lastDraft ? ` · draft ${lastDraft.formname || lastDraft.docid} saved ${toDay(lastDraft.lastSavedAt)}` : "") : "No forms on record for this profile.",
       database: "firestore-forms",
       lastSubmittedAt: lastSub?.submittedAt ?? null, lastSubmittedForm: lastSub?.formname ?? null,
       lastDraftSavedAt: lastDraft?.lastSavedAt ?? null, lastDraftForm: lastDraft?.formname ?? null,

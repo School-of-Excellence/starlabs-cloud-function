@@ -10,6 +10,7 @@ const { C, col, docsOf, docById, stripHidden, admin } = require("../collection")
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
   toIso, refId, plural, newestFirst, sinceFilter, tally,
+toDay,
 } = require("../envelope");
 
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
@@ -50,7 +51,7 @@ function project(raw, opts = {}) {
     now,
     summary: {
       headline: raw.profile
-        ? `${p.name || "(no name)"} <${p.email || "?"}> · uid ${auth?.uid ?? refId(p.user_ref) ?? "?"}${auth ? ` · ${auth.providers.join("/") || "no provider"}${auth.emailVerified ? ", verified" : ", unverified"}${auth.disabled ? ", DISABLED" : ""} · last sign-in ${auth.lastSignInAt?.slice(0, 10) ?? "never"}` : " · no Firebase Auth user"} · profile created ${toIso(p.created)?.slice(0, 10) ?? "?"} · ${devices.filter((d) => d.active).length} active device(s)`
+        ? `${p.name || "(no name)"} <${p.email || "?"}> · uid ${auth?.uid ?? refId(p.user_ref) ?? "?"}${auth ? ` · ${auth.providers.join("/") || "no provider"}${auth.emailVerified ? ", verified" : ", unverified"}${auth.disabled ? ", DISABLED" : ""} · last sign-in ${toDay(auth.lastSignInAt) ?? "never"}` : " · no Firebase Auth user"} · profile created ${toDay(p.created) ?? "?"} · ${devices.filter((d) => d.active).length} active device(s)`
         : "No profile on record for this profileid.",
       uid: auth?.uid ?? refId(p.user_ref) ?? null, profileid: p.profileid ?? p.id ?? null, email: p.email ?? null,
       emailVerified: auth?.emailVerified ?? null, phoneNumber: first(auth?.phoneNumber, p.phonenumber, p.number), providers: auth?.providers ?? [], disabled: auth?.disabled ?? null,
