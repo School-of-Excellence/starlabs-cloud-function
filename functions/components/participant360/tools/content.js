@@ -7,11 +7,18 @@
  * furthest position reached instead.
  */
 const { C, docsOf, getAllByRef } = require("../collection");
+const { positionSecOf, videoItemsOf, titleOf: workshopTitleOf } = require("./workshopVideos");
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, toMs, refId, refPath, plural, newestFirst, sinceFilter, tally, tallyText,
 toDay,
 } = require("../envelope");
+
+/**
+ * V2 (#12081): the app writes plays with `from` (AppServices.dart :2368) but its workshop resume lookup reads
+ * `contentfrom` (:2644), so a workshop play without `contentfrom` is never found for resume.
+ */
+const WORKSHOP_FROM = "eiflixworkshop";
 
 /** Most recent plays read per call (cost cap). summary.playsCapped is true when it is reached. */
 const PLAY_CAP = 1000;
@@ -25,6 +32,9 @@ function projectActivity(r, episodes) {
     type: r.type ?? null, playlistid: refId(r.playlistid), playlistTitle: r.playlisttitle ?? null,
     series: Array.isArray(ep?.series) ? ep.series.map(refId).join(", ") || null : refId(ep?.series) ?? null,
     durationSec: dur, totaltimespend: spent, completionPct: dur ? Math.min(100, Math.round((spent / dur) * 100)) : null,
+    // V2: where the play came from (eiflixworkshop = a workshop lesson) and the resume position the app stores
+    from: r.from ?? r.contentfrom ?? null, positionSec: positionSecOf(r.lastwatchedtime), runtimeSec: Number(r.totalruntime) || null,
+    resumeLookupMiss: (r.from ?? r.contentfrom) === WORKSHOP_FROM && r.contentfrom == null,
   };
 }
 
@@ -71,7 +81,36 @@ function projectOrphanEnrolment(e) {
   };
 }
 
-/** Pure projection. raw = { analytics[], episodes: Map, workshops[] (participant workshop), enrolled[] (workshop participant enrolled) } */
+/**
+ * V2: workshop plays grouped by workshop — the enrolled workshops' configs map each lesson episode to its workshop.
+ * configs = workshopconfiguration docs ({id, ...}); plays = projected activity rows (newest first).
+ */
+function workshopPlaysOf(configs, plays) {
+  const owner = new Map();
+  for (const w of configs || []) for (const v of videoItemsOf(w)) if (v.episodeid && !owner.has(v.episodeid)) owner.set(v.episodeid, w);
+  const groups = new Map();
+  let unmatched = 0;
+  for (const a of plays) {
+    const w = a.videoid ? owner.get(a.videoid) : null;
+    if (!w) { if (a.from === WORKSHOP_FROM) unmatched++; continue; }
+    if (!groups.has(w.id)) groups.set(w.id, { w, rows: [] });
+    groups.get(w.id).rows.push(a);
+  }
+  const workshops = (configs || []).filter((w) => groups.has(w.id)).map((w) => {
+    const rows = groups.get(w.id).rows;
+    const latest = new Map();
+    for (const a of rows) if (!latest.has(a.videoid)) latest.set(a.videoid, a);
+    return {
+      workshopid: w.id, title: workshopTitleOf(w), lessonVideos: videoItemsOf(w).length, lessonsPlayed: latest.size, plays: rows.length,
+      lastPlayedAt: rows[0].logdate, lastPlayedDayIst: toDay(rows[0].logdate), secondsWatched: rows.reduce((s, a) => s + a.totaltimespend, 0),
+      partiallyWatched: [...latest.values()].filter((a) => a.positionSec != null && a.runtimeSec != null && a.positionSec < a.runtimeSec - 5)
+        .map((a) => ({ videoid: a.videoid, videoname: a.videoname, positionSec: a.positionSec, runtimeSec: a.runtimeSec })),
+    };
+  });
+  return { workshops, unmatchedWorkshopPlays: unmatched };
+}
+
+/** Pure projection. raw = { analytics[], episodes: Map, workshops[] (participant workshop), enrolled[] (workshop participant enrolled), configs[] (their workshopconfiguration docs) } */
 function project(raw, opts = {}) {
   const { limit, since, now } = parseOptions(opts);
   const typeFilter = opts.type ? String(opts.type).toLowerCase() : null;
@@ -98,6 +137,9 @@ function project(raw, opts = {}) {
   const recent = acts.filter((a) => toMs(a.logdate) != null && toMs(a.logdate) >= d30);
   const secs = (arr) => arr.reduce((s, a) => s + a.totaltimespend, 0);
   const tt = tally(acts, "type");
+  const wp = workshopPlaysOf(raw.configs, acts);
+  const wsPlays = acts.filter((a) => a.from === WORKSHOP_FROM);
+  const misses = wsPlays.filter((a) => a.resumeLookupMiss).length;
   return envelope({
     now,
     summary: {
@@ -109,8 +151,12 @@ function project(raw, opts = {}) {
       totalPlays: acts.length, totalSeconds: secs(acts), playsCapped: acts.length >= PLAY_CAP,
       last30dPlays: recent.length, last30dSeconds: secs(recent), last30dActiveDays: new Set(recent.map((a) => toDay(a.logdate))).size,
       // tier: never loaded here (always null before) — removed; EiFlix tier questions use eiflixAccess
+      // V2: plays per enrolled workshop (lesson episodes from workshopconfiguration), resume positions
+      workshopPlays: wp.workshops, unmatchedWorkshopPlays: wp.unmatchedWorkshopPlays,
+      resumeLookup: { workshopPlays: wsPlays.length, missingContentfrom: misses,
+        note: misses ? "the app's workshop resume reads `contentfrom`, these plays only have `from` — resume will not find them (app issue, not data)" : null },
     },
-    counts: { total, eiflixcontent: tt.eiflixcontent || 0, solarvoice: tt.solarvoice || 0, other: acts.length - (tt.eiflixcontent || 0) - (tt.solarvoice || 0), workshops: workshops.length, workshopsReturned: ws.length, enrollmentDocMissing: workshops.filter((w) => w.enrollmentDocMissing).length, participantWorkshopMissing: workshops.filter((w) => w.participantWorkshopMissing).length },
+    counts: { total, eiflixcontent: tt.eiflixcontent || 0, solarvoice: tt.solarvoice || 0, other: acts.length - (tt.eiflixcontent || 0) - (tt.solarvoice || 0), workshops: workshops.length, workshopsReturned: ws.length, enrollmentDocMissing: workshops.filter((w) => w.enrollmentDocMissing).length, participantWorkshopMissing: workshops.filter((w) => w.participantWorkshopMissing).length, workshopPlays: wsPlays.length, resumeLookupMisses: misses },
     items,
   });
 }
@@ -123,15 +169,20 @@ async function load(profileid, opts = {}) {
   ]);
   if (!analytics.length && !workshops.length && !enrolled.length) return emptyEnvelope("No content activity on record for this profile.", parseOptions(opts).now);
   const ids = [...new Set(analytics.map((r) => refId(r.videoid)).filter(Boolean))].slice(0, 300);
-  const episodes = await getAllByRef(ids.map((id) => `episodes/${id}`));
-  return project({ analytics, episodes, workshops, enrolled }, opts);
+  const wsIds = [...new Set([...workshops, ...enrolled].map((d) => refId(d.workshopref)).filter(Boolean))];
+  const [episodes, cfgMap] = await Promise.all([
+    getAllByRef(ids.map((id) => `episodes/${id}`)),
+    wsIds.length ? getAllByRef(wsIds.map((id) => `${C.WORKSHOP_CONFIG.name}/${id}`)).catch(() => new Map()) : new Map(),
+  ]);
+  const configs = wsIds.map((id) => cfgMap.get(`${C.WORKSHOP_CONFIG.name}/${id}`)).filter(Boolean);
+  return project({ analytics, episodes, workshops, enrolled, configs }, opts);
 }
 
 module.exports = Object.freeze({
   name: "content",
-  description: "Recent content activity: what the participant is consuming right now, the last plays, time spent by type (eiflixcontent | solarvoice), 30-day activity and workshop enrolments (name = detailpage.title; status = enrolled | enrollednotstarted from workshop participant enrolled, statusSource; enrollmentDocMissing / participantWorkshopMissing when one half of the enrolment is missing). Does NOT say whether the participant may enrol in a workshop. Filter type=… NOT for recommended playlists (use recommendation).",
+  description: "Recent content activity: what the participant is consuming right now, the last plays, time spent by type (eiflixcontent | solarvoice), 30-day activity and workshop enrolments (name = detailpage.title; status = enrolled | enrollednotstarted from workshop participant enrolled, statusSource; enrollmentDocMissing / participantWorkshopMissing when one half of the enrolment is missing). Each play has from (eiflixworkshop = workshop lesson), positionSec (resume position) and runtimeSec; workshopPlays groups plays by enrolled workshop (lessons played, last played, partially watched lessons); resumeLookup counts workshop plays the app's resume cannot find (written with from, read as contentfrom). Hosting / HLS of the lessons: use workshopVideos. Does NOT say whether the participant may enrol in a workshop. Filter type=… NOT for recommended playlists (use recommendation).",
   input_schema: withFilter("type", { type: "string", enum: ["eiflixcontent", "solarvoice"] }),
-  sources: [C.CONTENT_ANALYTICS.name, C.EPISODES.name, C.PARTICIPANT_WORKSHOP.name, C.WORKSHOP_ENROLLED.name],
+  sources: [C.CONTENT_ANALYTICS.name, C.EPISODES.name, C.PARTICIPANT_WORKSHOP.name, C.WORKSHOP_ENROLLED.name, C.WORKSHOP_CONFIG.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, projectWorkshop, enrolmentOf,
+  load, project, projectWorkshop, enrolmentOf, workshopPlaysOf,
 });
