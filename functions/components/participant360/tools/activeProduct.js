@@ -27,6 +27,22 @@ const ORDER = { ongoing: 0, initiated: 1, not_started: 2, completed: 3 };
 const KNOWN_PRODUCT_STATUS = new Set(["not_started", "initiated", "ongoing", "completed", "cancelled"]);
 
 /** statusdate is a {status: Timestamp} map on most docs -> every key as ISO; a bare Timestamp -> null here. */
+/**
+ * D3 (#12065, 2026-12-03): products whose mode starts delivery at an event (Product Designer mode names). In this
+ * branch the process is event-led (the team connects at the event), not self-paced. Mirrors purchase.js EVENT_MODES.
+ */
+const EVENT_MODES = new Set(["Event Mode", "Installation Event Mode"]);
+
+/**
+ * D3: the latest completed product — same rule as journeyPlanning (latest statusdates.completed). A single-timestamp
+ * statusdate is the date of the current status, so it counts as the completion date only when statusdates is absent.
+ */
+function lastCompletedOf(products) {
+  const at = (p) => p.statusdates?.completed ?? (p.statusdates == null ? p.statusdate : null) ?? null;
+  const done = products.filter((p) => p.status === "completed").sort((a, b) => (at(b) || "").localeCompare(at(a) || ""))[0];
+  return done ? { participantproductid: done.participantproductid, productname: done.productname ?? null, deliverymode: done.deliverymode ?? null, completedAt: at(done) } : null;
+}
+
 function projectStatusDates(v) {
   if (v == null || typeof v !== "object" || typeof v.toDate === "function" || v instanceof Date || typeof v.seconds === "number") return null;
   const out = {};
@@ -174,16 +190,24 @@ function project(raw, opts = {}) {
   const nextAction = current ? current.nextAction : null;
   const inNow = products.filter((p) => p.inEventDeliveryNow);
   const listMissing = products.filter((p) => p.deliveryListMissing);
+  const lastCompletedProduct = lastCompletedOf(products);
+  const eventModeBranch = current ? EVENT_MODES.has(String(current.deliverymode ?? "")) : false;
   return envelope({
     now,
     summary: {
       headline: total
-        ? (current ? `Active product ${current.productname || current.participantproductid} (${current.channel || current.deliverymode || "?"}, ${current.status}${current.delivery.totalSteps ? `, step ${current.delivery.currentStep}/${current.delivery.totalSteps}` : ""}) — ${nextAction}` : (t.completed === total ? "All products completed" : `No active product (none with status ${ACTIVE_STATUSES.join(" | ")})`)) + ` · ${plural(total, "product")} by status: ${tallyText(statusBreakdown)}`
+        ? (current ? `Active product ${current.productname || current.participantproductid} (${current.channel || current.deliverymode || "?"}, ${current.status}${current.delivery.totalSteps ? `, step ${current.delivery.currentStep}/${current.delivery.totalSteps}` : ""}) — ${nextAction}` : (t.completed === total ? "All products completed" : `No active product (none with status ${ACTIVE_STATUSES.join(" | ")})`)
+          + (lastCompletedProduct ? ` · last completed ${lastCompletedProduct.productname || lastCompletedProduct.participantproductid}${lastCompletedProduct.completedAt ? ` on ${day(lastCompletedProduct.completedAt)}` : ""}` : "")) + ` · ${plural(total, "product")} by status: ${tallyText(statusBreakdown)}`
         + (listMissing.length ? ` · delivery list MISSING for ${listMissing.map((p) => p.productname || p.participantproductid).join(", ")} (no delivery steps or deliverables)` : "")
         : "No product enrollment on record for this profile.",
       statusBreakdown, activeStatuses: [...ACTIVE_STATUSES],
       currentParticipantproductid: current?.participantproductid ?? null, currentProductName: current?.productname ?? null,
-      currentDeliverymode: current?.deliverymode ?? null, currentChannel: current?.channel ?? null, currentChannelSource: current?.channelSource ?? null,
+      currentDeliverymode: current?.deliverymode ?? null,
+      // D3: current product's mode starts delivery at an event (Event Mode / Installation Event Mode)
+      eventModeBranch,
+      // D3: latest completed product (name + completion date) — the no-active-product branch needs it
+      lastCompletedProduct,
+      currentChannel: current?.channel ?? null, currentChannelSource: current?.channelSource ?? null,
       currentDeliveryListMissing: current ? current.deliveryListMissing : null, currentStatus: current?.status ?? null,
       currentStep: current?.delivery.currentStep ?? null, totalSteps: current?.delivery.totalSteps ?? null,
       nextAction, nextActionDetail: current?.nextActionDetail ?? null,
@@ -217,7 +241,7 @@ async function load(profileid, opts = {}) {
     // event requests: which event a deliverable belongs to (fileref) and its attendance (status)
     docsOf(C.EVENT_REQUEST, (c) => c.where("profileid", "==", profileid)).catch(() => []),
   ]);
-  if (!psps.length) return emptyEnvelope("No product enrollment on record for this profile.", parseOptions(opts).now);
+  if (!psps.length) return emptyEnvelope("No product enrollment on record for this profile.", parseOptions(opts).now, { eventModeBranch: false, lastCompletedProduct: null });
   // product names + event / queue docs of eventref (delivery dates) and of the linked requests
   const names = await getAllByRef([...psps.map((p) => p.productref), ...psps.map((p) => p.eventref), ...requests.map((r) => r.eventref)].filter(Boolean));
   return project({ pmd, psps, names, sequence, deliverables, requests }, opts);
@@ -225,9 +249,9 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "activeProduct",
-  description: "The product the participant is on right now (status ongoing, else initiated) and every other enrollment: product mode (deliverymode holds the mode name, e.g. Priority Mode), delivery channel of the current step (the type on the delivery step / deliverable: appointment, form, report, queue, event, fieldwork), deliveryListMissing when an activated product has no delivery steps or deliverables, raw status with every status date, a count of each status value found, step position in the delivery sequence, deliverables with the event request each belongs to (attendance from the request status; in that event delivery now = deliverable ongoing), dates (plan month, event dates from eventref, and effectiveDelivery = the one to use: event dates when approved for an event, else the plan month), and the next action — for event / queue products it follows the event (attend on <date> / at the event now / attendance not marked / attended — continue). NOT for journey/subscription (use purchase).",
+  description: "The product the participant is on right now (status ongoing, else initiated) and every other enrollment: product mode (deliverymode holds the mode name, e.g. Priority Mode), delivery channel of the current step (the type on the delivery step / deliverable: appointment, form, report, queue, event, fieldwork), deliveryListMissing when an activated product has no delivery steps or deliverables, raw status with every status date, a count of each status value found, step position in the delivery sequence, deliverables with the event request each belongs to (attendance from the request status; in that event delivery now = deliverable ongoing), dates (plan month, event dates from eventref, and effectiveDelivery = the one to use: event dates when approved for an event, else the plan month), and the next action — for event / queue products it follows the event (attend on <date> / at the event now / attendance not marked / attended — continue). eventModeBranch = the current product's mode is Event Mode or Installation Event Mode (delivery starts at an event); lastCompletedProduct = the latest completed product with its completion date (use it when there is no active product). NOT for journey/subscription (use purchase).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.PSP.name, C.DELIVERY_SEQUENCE.name, C.DELIVERABLES.name, C.PRODUCTS.name, C.EVENT_REQUEST.name, C.EVENT_COLLECTION.name, C.QUEUE_GENERATION.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, channelOf, ACTIVE_STATUSES,
+  load, project, channelOf, lastCompletedOf, ACTIVE_STATUSES, EVENT_MODES,
 });
