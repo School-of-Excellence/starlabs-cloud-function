@@ -198,6 +198,8 @@ const C = Object.freeze({
   PROCEDURES: { db: "default", name: "procedures" },
   EPISODES: { db: "default", name: "episodes" },
   PARTICIPANT_WORKSHOP: { db: "default", name: "participant workshop" },
+  // enrolment status lives here, not on participant workshop (Flutter workshopenrollment.dart:392-401, Angular enroll.component.ts:96)
+  WORKSHOP_ENROLLED: { db: "default", name: "workshop participant enrolled" },
   TIER_ACCESS: { db: "default", name: "tier access config" },
 
   // videoask / evolution
