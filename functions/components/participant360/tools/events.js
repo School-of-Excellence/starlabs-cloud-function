@@ -193,6 +193,14 @@ function productEventsOf(pe, names) {
 }
 
 /**
+ * E2 (#12030): her B!G cohorts (big cohorts whose participantidlist holds her), named, with the cohort event.
+ * Reported only: event zones use them (zoneOf); no rule gates Evolution Mapping videos by cohort or segment.
+ */
+function cohortsOf(cohorts, names = new Map()) {
+  return (cohorts || []).map((c) => ({ id: c.docid ?? c.id ?? null, name: c.name ?? null, eventid: refId(c.eventref), eventname: names.get(refPath(c.eventref))?.name ?? names.get(refPath(c.eventref))?.eventname ?? null }));
+}
+
+/**
  * Pure projection. raw = { pmd, requests[], names: Map, eticket[], invitations[], arenas[], zones[], scans[], psps[], deliverables[],
  *   participantZones[] (event participant zones), cohorts[] (big cohorts holding this participant) }
  */
@@ -254,6 +262,7 @@ function project(raw, opts = {}) {
         overNotCompleted: overNotCompleted.map((i) => ({ ...brief(i), ongoingAfterEvent: i.delivery.ongoingAfterEvent })),
         rule: "in now = deliverable linked to the request (deliverables.fileref) ongoing AND the event not ended; next = earliest linked, not completed, not ended event (never a past one); delivery date = the linked event's start / end",
       },
+      cohorts: cohortsOf(raw.cohorts, names), // E2: B!G cohorts holding her (big cohorts.participantidlist)
       productEvents, // participant metadata.productevent: events attended per product
       metadataMismatch: mismatch.map((i) => ({ requestid: i.requestid, eventname: i.eventname, status: i.status, attendedPerMetadata: i.attendedPerMetadata })),
     },
@@ -262,7 +271,7 @@ function project(raw, opts = {}) {
       requested: ts.requested || 0, approved: ts.approved || 0, rejected: ts.rejected || 0, cancelled: ts.cancelled || 0, revoked: ts.revoked || 0,
       going: all.filter((i) => i.isGoing).length, attended: ta.attended || 0, unattended: ta.unattended || 0, pending: ta.pending || 0,
       notMarked: ta.not_marked || 0, inEventDeliveryNow: inNow.length, eventDeliveriesOverNotCompleted: overNotCompleted.length,
-      invitations: (raw.invitations || []).length,
+      invitations: (raw.invitations || []).length, cohorts: (raw.cohorts || []).length,
     },
     items,
   });
@@ -282,7 +291,10 @@ async function load(profileid, opts = {}) {
     docsOf(C.EVENT_PARTICIPANT_ZONES, (c) => c.where("profileid", "==", profileid)).catch(() => []),
     docsOf(C.BIG_COHORTS, (c) => c.where("participantidlist", "array-contains", profileid)).catch(() => []),
   ]);
-  if (!requests.length && !invitations.length) return emptyEnvelope("No event participation on record for this profile.", parseOptions(opts).now);
+  if (!requests.length && !invitations.length) {
+    const cNames = cohorts.length ? await getAllByRef(cohorts.map((c) => c.eventref).filter(Boolean)).catch(() => new Map()) : new Map();
+    return emptyEnvelope("No event participation on record for this profile.", parseOptions(opts).now, { cohorts: cohortsOf(cohorts, cNames) }, { cohorts: cohorts.length });
+  }
   const eventRefs = requests.map((r) => r.eventref).filter(Boolean);
   const arenaPaths = requests.map((r) => (r.arenaeventid ? `arena events/${refId(r.arenaeventid)}` : null)).filter(Boolean);
   const peProducts = pmd?.productevent && typeof pmd.productevent === "object" ? Object.keys(pmd.productevent).map((id) => `products/${id}`) : [];
@@ -291,7 +303,7 @@ async function load(profileid, opts = {}) {
   const refChunks = [];
   for (let i = 0; i < uniqRefs.length; i += 30) refChunks.push(uniqRefs.slice(i, i + 30));
   const [names, zones] = await Promise.all([
-    getAllByRef([...eventRefs, ...requests.map((r) => r.productref), ...arenaPaths, ...peProducts]),
+    getAllByRef([...eventRefs, ...requests.map((r) => r.productref), ...arenaPaths, ...peProducts, ...cohorts.map((c) => c.eventref).filter(Boolean)]),
     Promise.all(refChunks.map((ch) => docsOf(C.EVENT_ZONES, (c) => c.where("eventref", "in", ch)).catch(() => []))).then((r) => r.flat()),
   ]);
   // event zones carry cohorts[] (not participants): her zone is the submitted one (event participant zones), else the
@@ -301,9 +313,9 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "events",
-  description: "All live-event and big-event participation: requested / approved / rejected / cancelled / revoked (product cancelled — never going or next), going, attendance from the request status only (attended | unattended, also attendance_state no_show; an approved event that has ended without it is 'approved, attendance not marked' — never say 'attended' then; attendedAt from the statuslog 'attended' mark), the product delivery each request belongs to (the deliverable whose fileref holds the request; in an event delivery NOW = that deliverable is ongoing AND the event has not ended) and the next event-based delivery with its date (the linked event's start / end; only an event that has not ended — summary.eventDelivery.overNotCompleted lists linked deliveries whose event is over but not completed), events attended per product (participant metadata.productevent), e-ticket, her zone at each event (zone.status submitted = assigned by the team in Zone Management; derived = from her B!G cohort, not submitted yet; conflict = her cohorts sit in several zones, the team must pick; not_in_any_zone; no_zones), B!G invitation and arena participation. Filter kind=live|big.",
+  description: "All live-event and big-event participation: requested / approved / rejected / cancelled / revoked (product cancelled — never going or next), going, attendance from the request status only (attended | unattended, also attendance_state no_show; an approved event that has ended without it is 'approved, attendance not marked' — never say 'attended' then; attendedAt from the statuslog 'attended' mark), the product delivery each request belongs to (the deliverable whose fileref holds the request; in an event delivery NOW = that deliverable is ongoing AND the event has not ended) and the next event-based delivery with its date (the linked event's start / end; only an event that has not ended — summary.eventDelivery.overNotCompleted lists linked deliveries whose event is over but not completed), events attended per product (participant metadata.productevent), e-ticket, her zone at each event (zone.status submitted = assigned by the team in Zone Management; derived = from her B!G cohort, not submitted yet; conflict = her cohorts sit in several zones, the team must pick; not_in_any_zone; no_zones), B!G invitation and arena participation; summary.cohorts = her B!G cohorts (name, cohort event) — no rule gates Evolution Mapping videos by cohort or segment. Filter kind=live|big.",
   input_schema: withFilter("kind", { type: "string", enum: ["live", "big"] }),
   sources: [C.PMD.name, C.EVENT_REQUEST.name, C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.EVENT_ZONES.name, C.EVENT_PARTICIPANT_ZONES.name, C.BIG_COHORTS.name, C.ETICKET.name, C.ETICKET_LOG.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.PSP.name, C.DELIVERABLES.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, eventKind, attendanceOf, deliveryOf, zoneOf,
+  load, project, eventKind, attendanceOf, deliveryOf, zoneOf, cohortsOf,
 });
