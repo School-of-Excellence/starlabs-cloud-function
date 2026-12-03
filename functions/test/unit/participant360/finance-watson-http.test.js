@@ -65,7 +65,7 @@ describe("endpoint fails -> fallback", () => {
   test("HTTP 500, no secret -> participant metadata, error named in the headline", async () => {
     boot({ reply: async () => ({ status: 500, data: "boom" }) });
     const d = await load();
-    expect(d.summary).toMatchObject({ totalsSource: "participant metadata", balance: 77002, installmentsRemaining: { value: 8, source: "estimate" },
+    expect(d.summary).toMatchObject({ totalsSource: "participant metadata", balance: 77002, installmentsRemaining: { value: 10, /* T9: balance × 1.18 / EMI */ source: "estimate" },
       watson: { via: "http", status: "error", error: "HTTP 500" } });
     expect(d.summary.headline).toMatch(/^Watson endpoint failed \(HTTP 500\)\. · /);
   });

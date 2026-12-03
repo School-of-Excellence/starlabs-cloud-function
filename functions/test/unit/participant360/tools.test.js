@@ -1061,7 +1061,7 @@ describe("finance: real Watson field names (as create-watson-profile writes them
     expect(d.items[0].payments[0]).toMatchObject({ id: "R1", amount: 18300, fee: 15508, gst: 2792, type: "emi", ptype: "schedule", applied: { schedule: 18300 } });
     expect(d.summary).toMatchObject({ totalPurchaseValue: 560500, totalPaid: 452600, balance: 107900, totalFee: 475000, totalGst: 85500, paidFee: 100254, paidGst: 18046, installmentAmount: 18300,
       financialstatus: "regular", currentPurchase: { id: "P_up", product: "CPM Continuity", purchasestatus: "active", role: "journey", program: { family: "CPM" }, fee: 475000, gst: 85500, gross: 560500, installmentstartmonth: "2026-06" } });
-    expect(d.summary.headline).toMatch(/^Purchase value ₹5,60,500 \(₹4,75,000 \+ ₹85,500 GST\), paid ₹4,52,600 \(₹1,00,254 \+ ₹18,046 GST\), balance ₹1,07,900 · EMI ongoing/);
+    expect(d.summary.headline).toMatch(/^Purchase value ₹5,60,500 \(₹4,75,000 \+ ₹85,500 GST\), paid ₹4,52,600 \(₹1,00,254 \+ ₹18,046 GST\), balance ₹1,07,900 excl. GST · EMI ongoing/);
     expect(d.summary.headline).toMatch(/current purchase CPM Continuity \(active, CPM\) · finance status regular · branch regular$/);
   });
   test("several purchases: unlinked payments are NOT copied into each; cancelled / upgrade / addons counted; StarLabs finance block", () => {

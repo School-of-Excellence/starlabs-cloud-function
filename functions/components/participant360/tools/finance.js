@@ -26,7 +26,12 @@
  *     stored; the Watson endpoint getParticipantFinance adds status (paid | overdue | upcoming | cancelled) and
  *     installmentno with Watson's own cumulative rule (computePaymentsSchedule).
  *   ParticipantPayments.cancelled = true -> not a payment (Watson excludes it everywhere); date is "YYYY-MM-DD".
- *   emi pause { participantid, date, … } -> summary.emiPauses.
+ *   emi pause { participantid, date, pausestatus } -> summary.emiPauses. pausestatus null / "" / "emipause" = an EMI
+ *     pause, any other value = an EMI skip (Watson service.js:624). No reason field is written.
+ * GST basis (T9, 2026-12-02): pp_totalpurchasevalue and pp_balance are EXCL. GST — onboarding writes
+ * pp_balance = totalpurchasevalue - ceil(initialpayment / 1.18) (create-watson-profile.component.ts:1452) — while an
+ * EMI / installment amount is a payment, INCL. GST. So EMIs left ≈ ceil(balance × 1.18 / EMI).
+ * No payment statement / receipt document can be produced here: summary.statementAvailable is false.
  * Older guessed names (totalPurchaseValue, purchaselabel, amount, installmentstartdate, …) stay as fallbacks.
  *
  * StarLabs side (always read, also when Watson is not configured): participant metadata.financialstatus,
@@ -221,13 +226,22 @@ function lastPaymentFromMap(lastIso, paymentmap) {
   return null;
 }
 
-/** EMIs left ≈ balance / current EMI, rounded up (an estimate: an uneven last instalment or extra payments shift it). */
+const GST_FACTOR = 1.18;
+/**
+ * EMIs left ≈ balance (excl. GST) × 1.18 / EMI (incl. GST), rounded up. An estimate: an uneven last instalment or
+ * extra payments shift it. The 1-paisa tolerance keeps float noise (e.g. 1.18 × 100 = 118.00000000000001) from adding one.
+ */
 function remainingEstimateOf(balance, emi) {
   if (balance == null || !(emi > 0)) return null;
-  return balance < FULLY_PAID_BELOW ? 0 : Math.ceil(balance / emi);
+  return balance < FULLY_PAID_BELOW ? 0 : Math.ceil((balance * GST_FACTOR) / emi - 1e-6);
 }
 
+/** Watson "emi pause" row -> kind emipause | emiskip, by Watson's own rule (service.js:624). */
+const pauseKindOf = (ps) => ([null, undefined, "", "emipause"].includes(ps) ? "emipause" : "emiskip");
+
 const EMI_PAUSE =/\b(stop|pause|hold|halt|defer|postpone|suspend|freeze|skip)\b[^.]{0,40}\b(emi|instal+ments?|payments?)\b|\b(emi|instal+ments?)\b[^.]{0,40}\b(stop|pause|hold|halt|defer|postpone|suspend|freeze|skip)/i;
+
+const EMI_RESCHEDULE = /\b(reschedul\w*|restructur\w*|re-schedul\w*)\b[^.]{0,40}\b(emi|instal+ments?|payments?|plan)\b|\b(emi|instal+ments?|payments?)\b[^.]{0,40}\b(reschedul\w*|restructur\w*|re-schedul\w*)/i;
 
 /** Team actions — REPORTED only (the finance team acts in Watson). */
 function teamActionsOf({ issueText, branch, status, nextEmi, balance }) {
@@ -235,6 +249,10 @@ function teamActionsOf({ issueText, branch, status, nextEmi, balance }) {
   if (issueText && EMI_PAUSE.test(issueText)) {
     acts.push({ action: "review_emi_pause", who: "finance team", subjectToApproval: true,
       detail: `Participant asks to stop / pause the EMI. Route to the finance team for review — a pause is subject to approval.${balance != null ? ` Balance ₹${Number(balance).toLocaleString("en-IN")}.` : ""}${nextEmi?.date ? ` Next EMI ${nextEmi.date.slice(0, 10)}.` : ""}` });
+  }
+  if (issueText && EMI_RESCHEDULE.test(issueText)) {
+    acts.push({ action: "review_emi_reschedule", who: "finance team", subjectToApproval: true,
+      detail: `Participant asks to reschedule / restructure the EMI. Route to the finance team — a new schedule is subject to approval.${balance != null ? ` Balance ₹${Number(balance).toLocaleString("en-IN")} excl. GST.` : ""}` });
   }
   if (branch === "not_covered") acts.push({ action: "finance_review_status", who: "finance team", detail: `Financial status "${status}" has no branch in the support process — confirm the reply with the finance team.` });
   if (nextEmi?.paymentstatus === "missed") acts.push({ action: "follow_up_missed_emi", who: "finance team", detail: `The scheduled EMI${nextEmi.date ? ` of ${nextEmi.date.slice(0, 10)}` : ""} is marked missed.` });
@@ -296,13 +314,13 @@ function project(raw, opts = {}) {
   const prodList = (xs) => (xs || []).map((p) => p.productname || p.productid).join(", ");
 
   const head = raw.participant
-    ? `Purchase value ${inr(totalValue)}${totalFee != null && totalGst != null ? ` (${inr(totalFee)} + ${inr(totalGst)} GST)` : ""}, paid ${inr(totalPaid)}${paidFee != null && paidGst != null ? ` (${inr(paidFee)} + ${inr(paidGst)} GST)` : ""}, balance ${inr(balance)}` +
+    ? `Purchase value ${inr(totalValue)}${totalFee != null && totalGst != null ? ` (${inr(totalFee)} + ${inr(totalGst)} GST)` : ""}, paid ${inr(totalPaid)}${paidFee != null && paidGst != null ? ` (${inr(paidFee)} + ${inr(paidGst)} GST)` : ""}, balance ${inr(balance)} excl. GST` +
       (w.pp_status ? ` · EMI ${w.pp_status} (${w.pp_frequency || "?"}, ${inr(num(w.pp_installmentamount))}, ${num(w.pp_installmentspaid)} paid / ${num(w.pp_installmentsdue)} due)` : " · no EMI plan") +
       (next ? ` · next due ${toDay(next.date)} ${inr(next.amount)}` : "") +
       (current ? ` · current purchase ${current.product || current.id} (${[current.purchasestatus || current.status, current.program?.family && current.program.family !== "other" ? current.program.family : null].filter(Boolean).join(", ")})` : "") +
       (financialstatus ? ` · finance status ${financialstatus}` : "")
     : `${raw.watsonNote || "No Watson finance record for this participant."}${financialstatus ? ` · finance status ${financialstatus} (participant metadata)` : ""}` +
-      (totalsSource ? ` · from participant metadata: value ${inr(totalValue)}, paid ${inr(totalPaid)}, balance ${inr(balance)}${fullyPaid ? " (fully paid)" : ""}` : "") +
+      (totalsSource ? ` · from participant metadata: value ${inr(totalValue)}, paid ${inr(totalPaid)}, balance ${inr(balance)} excl. GST${fullyPaid ? " (fully paid)" : ""}` : "") +
       (nextEmi ? ` · next EMI ${toDay(nextEmi.date)}${nextEmi.amount != null ? ` ${inr(nextEmi.amount)}` : ""}${nextEmi.paymentstatus ? ` (${nextEmi.paymentstatus})` : ""}` : "") +
       (installmentsRemainingEstimate != null ? ` · about ${installmentsRemainingEstimate} EMIs left (estimate)` : "") +
       (lastPaymentDate ? ` · last payment ${toDay(lastPaymentDate)}${lastPayment ? ` ${inr(lastPayment.amount)}` : ""}` : "");
@@ -326,7 +344,12 @@ function project(raw, opts = {}) {
       subscriptionstart: sl?.subscriptionstart ?? null, subscriptionend: sl?.subscriptionend ?? null,
       teamActions,
       // Watson "emi pause" rows (an approved pause of the EMI), newest first
-      emiPauses: newestFirst((raw.emipause || []).map((e) => ({ id: e.id ?? null, date: toIso(e.date), reason: e.reason ?? e.remarks ?? null })), "date"),
+      // pausestatus as stored; kind = emipause | emiskip (Watson service.js:624); reason is not written by Watson (kept if present)
+      emiPauses: newestFirst((raw.emipause || []).map((e) => ({ id: e.id ?? null, date: toIso(e.date), pausestatus: e.pausestatus ?? null, kind: pauseKindOf(e.pausestatus), reason: e.reason ?? e.remarks ?? null })), "date"),
+      // value and balance are excl. GST; EMI / installment amounts and receipts are incl. GST
+      amountsBasis: { totalPurchaseValue: "excl. GST", balance: "excl. GST", installmentAmount: "incl. GST", currentEmi: "incl. GST", payments: "incl. GST (receipt)" },
+      // no statement / receipt document is produced by this tool — the finance team issues it from Watson
+      statementAvailable: false,
       totalFee, totalGst, paidFee, paidGst,
       currentPurchase: current ? {
         id: current.id, product: current.product, purchasestatus: current.purchasestatus, purchasetype: current.purchasetype, purchasedate: current.purchasedate,
@@ -427,11 +450,11 @@ async function load(profileid, opts = {}, ctx = {}) {
 
 module.exports = Object.freeze({
   name: "finance",
-  description: "Purchases from Watson — fetched from the Watson HTTP endpoint (WATSON_FINANCE_URL, x-api-key WATSON_FINANCE_KEY), else participant metadata; summary.watson says what happened (status ok | not_found | not_configured | error) — (fee + GST = gross, product, purchase status active | upgrade | downgrade | addons | cancelled), payments (receipt with GST split), EMI plan (pp_*), balance, next due, plus participant metadata: financialstatus -> financialBranch (regular | locked | payment_completed | not_covered), totals and balance (value - paid; < 100 = fully paid, the app's rule) used when Watson has no record, the full next-EMI map (financedata incl. paymentstatus missed / extrapaid, lockedemi), consumed / active / available products and the subscription window; team actions (review_emi_pause when issueText asks to stop / pause the EMI, finance_review_status, follow_up_missed_emi) are reported only. NOT for what products are in the package (use purchase).",
+  description: "Purchases from Watson — fetched from the Watson HTTP endpoint (WATSON_FINANCE_URL, x-api-key WATSON_FINANCE_KEY), else participant metadata; summary.watson says what happened (status ok | not_found | not_configured | error) — (fee + GST = gross, product, purchase status active | upgrade | downgrade | addons | cancelled), payments (receipt with GST split), EMI plan (pp_*), balance, next due, plus participant metadata: financialstatus -> financialBranch (regular | locked | payment_completed | not_covered), totals and balance (value - paid; < 100 = fully paid, the app's rule) used when Watson has no record, the full next-EMI map (financedata incl. paymentstatus missed / extrapaid, lockedemi), consumed / active / available products and the subscription window; purchase value and balance are EXCL. GST (amountsBasis; EMIs-left estimate = balance × 1.18 / EMI), emi pauses with pausestatus (emipause | emiskip), statementAvailable false (no statement document from this tool); team actions (review_emi_pause when issueText asks to stop / pause the EMI, review_emi_reschedule when it asks to reschedule / restructure it, finance_review_status, follow_up_missed_emi) are reported only. NOT for what products are in the package (use purchase).",
   input_schema: Object.freeze({ ...PARTICIPANT_INPUT_SCHEMA, properties: { ...PARTICIPANT_INPUT_SCHEMA.properties,
     issueText: { type: "string", description: "The participant's own words. A request to stop / pause the EMI adds team action review_emi_pause (finance team, subject to approval)." } } }),
   sources: [C.PRODUCTS.name, C.W_PARTICIPANTS.name, C.W_PURCHASES.name, C.W_PAYMENTS.name, C.W_SCHEDULE.name, C.PMD.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
   load, loadRaw, loadWatson, project, findWatsonParticipant, ledgerOf, starlabsFinance, allocate, financialBranchOf, teamActionsOf, FULLY_PAID_BELOW, programOfLabel, roleOf,
-  lastPaymentFromMap, remainingEstimateOf,
+  lastPaymentFromMap, remainingEstimateOf, pauseKindOf, GST_FACTOR,
 });

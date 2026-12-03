@@ -107,11 +107,11 @@ describe("re-check #11942: no Watson -> nothing reported as 0 that is really unk
 });
 
 describe("reply line 'N EMIs remaining' + locked 'last payment amount' (#11942)", () => {
-  test("no Watson: remaining = ceil(balance / currentemi) as an estimate; last payment amount from paymentmap", () => {
+  test("no Watson: remaining = ceil(balance × 1.18 / currentemi) (T9: balance excl. GST, EMI incl. GST) as an estimate; last payment amount from paymentmap", () => {
     const s = noWatson(PMD()).summary;
-    expect(s).toMatchObject({ installmentsDue: null, installmentsRemainingEstimate: 8, installmentsRemaining: { value: 8, source: "estimate" },
+    expect(s).toMatchObject({ installmentsDue: null, installmentsRemainingEstimate: 10, installmentsRemaining: { value: 10, source: "estimate" },
       lastPaymentAmount: 9650, lastPayment: { amount: 9650, date: "2026-11-05", source: "participant metadata paymentmap" } });
-    expect(s.headline).toMatch(/about 8 EMIs left \(estimate\) · last payment 2026-11-05 ₹9,650/);
+    expect(s.headline).toMatch(/about 10 EMIs left \(estimate\) · last payment 2026-11-05 ₹9,650/);
   });
   test("paymentmap key is the IST day (IST midnight stored as 18:30 UTC the day before)", () => {
     const s = noWatson(PMD({ lastpaymentdate: ts("2026-11-04T18:30:00Z") })).summary;
