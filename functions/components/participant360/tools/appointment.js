@@ -17,6 +17,58 @@ const {
 toDay,
 } = require("../envelope");
 
+/**
+ * J1 (#12091): how the participant joins (mirrors the code, read-only):
+ *   - booking email (CF appointment.js:577): Journey Coach calls → the join page below; other appointments → the
+ *     host's personal Zoom link (`zoomurl`, copied from EISzoomcontact by appointmentbooked :555-568);
+ *   - join page /participantstudio (Angular list-openvidu-room): lists appointments with bookedby == profile_data
+ *     REFERENCE, cancelled == false, attended == false (stored, not missing), endtime still ahead (:187-220); the
+ *     "Join Meeting Now" button only on the FIRST listed one, from 5 minutes before start or while live (html :85-92);
+ *   - platform "openvidu" → /joinroom/{id} (LiveKit call in the browser); anything else / missing → the Zoom path,
+ *     which reads appointment.meta["bookingid"] that the page never sets (:181) → the button fails;
+ *   - the mobile app has no call join (no video SDK): a phone joins through the phone's web browser.
+ */
+const JOIN_PAGE = "https://breakthroughs.app/participantstudio";
+const JOIN_WINDOW_MIN = 5;
+const SOON_MIN = 60;
+const IST_MS = 330 * 60 * 1000;
+
+/** ISO / Timestamp → "YYYY-MM-DD HH:mm" in IST (the participant's clock). */
+function istTimeOf(v) {
+  const ms = typeof v === "number" ? v : toMs(v);
+  return ms == null ? null : new Date(ms + IST_MS).toISOString().slice(0, 16).replace("T", " ");
+}
+
+/** On the join page right now? (filters of list-openvidu-room loadAppointments) */
+function onJoinPage(a, now) {
+  return a.bookedby != null && typeof a.bookedby === "object" && a.cancelled === false && a.attended === false
+    && (toMs(a.endtime) ?? -Infinity) >= now.getTime();
+}
+
+function joinOf(a, item, firstOnPage) {
+  const platform = a.platform ?? null;
+  const path = platform === "openvidu" ? "livekit_room" : "zoom_path";
+  const listed = item._listed;
+  const hostZoomLinkSet = typeof a.zoomurl === "string" && a.zoomurl.trim() !== "";
+  const issues = [];
+  if (!listed) issues.push(a.bookedby == null || typeof a.bookedby !== "object" ? "not_on_join_page: bookedby is not a profile reference" : "not_on_join_page: cancelled / attended not stored as false");
+  else if (!firstOnPage) issues.push("not_first_on_join_page: the Join button shows only on the earliest listed appointment");
+  if (path === "zoom_path") issues.push("join_button_broken: platform is not openvidu, the join page's Zoom path fails (meta.bookingid)");
+  const works = listed && firstOnPage && path === "livekit_room";
+  return {
+    platform, joinPath: path, joinPage: JOIN_PAGE, listedOnJoinPage: listed, firstOnJoinPage: listed ? firstOnPage : false,
+    joinButtonFrom: item.starttime ? new Date(toMs(item.starttime) - JOIN_WINDOW_MIN * 60000).toISOString() : null,
+    joinButtonFromIst: item.starttime ? istTimeOf(toMs(item.starttime) - JOIN_WINDOW_MIN * 60000) : null,
+    emailedLink: item.journeycoach ? "join_page" : hostZoomLinkSet ? "host_zoom_link" : "none",
+    hostZoomLinkSet,
+    mobile: "phone web browser: log in at the join page, allow camera and microphone; the mobile app cannot join calls",
+    issues,
+    teamAction: works ? `share ${JOIN_PAGE} — Join Meeting Now appears ${JOIN_WINDOW_MIN} minutes before the start`
+      : hostZoomLinkSet ? "join page will not work for this appointment — ask the host to share their Zoom link (hostZoomLinkSet) or set platform to openvidu in Appointment Studio"
+        : "join page will not work and no host Zoom link — connect the host for an alternate link, or reschedule",
+  };
+}
+
 function deriveStatus(a, now) {
   if (a.cancelled === true) return "cancelled";
   if (a.attended === true) return "attended";
@@ -43,9 +95,14 @@ function projectAppointment(a, names, rooms, now) {
   });
   const start = toIso(a.starttime), end = toIso(a.endtime);
   const room = rooms.get(a.id) || null;
-  const video = a.zoomdata || a.zoomlink || a.zoomjoinurl
-    ? { provider: "zoom", roomid: a.zoomdata?.id ?? a.zoomdata?.meetingid ?? null }
-    : room ? { provider: room.livekit ? "livekit" : "openvidu", roomid: room.roomid ?? room.id } : null;
+  // J2: a room doc exists only once someone pressed Join; before that platform "openvidu" says the call is a room.
+  // zoomurl (the host's personal Zoom link, CF appointmentbooked) counts as Zoom like the older zoom fields.
+  const video = room ? { provider: room.livekit ? "livekit" : "openvidu", roomid: room.roomid ?? room.id, roomCreated: true }
+    : a.platform === "openvidu" ? { provider: "openvidu", roomid: null, roomCreated: false }
+      : a.zoomdata || a.zoomlink || a.zoomjoinurl || a.zoomurl
+        ? { provider: "zoom", roomid: a.zoomdata?.id ?? a.zoomdata?.meetingid ?? a.zoomid ?? null }
+        : null;
+  const startMs = toMs(a.starttime), endMs = toMs(a.endtime);
   return {
     appointmentid: a.id,
     appointment: refPath(a.appointment), appointmenttype: typeDoc ? typeDoc.name || typeDoc.title || null : null,
@@ -58,6 +115,12 @@ function projectAppointment(a, names, rooms, now) {
     attended: a.attended === true, cancelled: a.cancelled === true,
     journeycoach: a.journeycoach === true, onboarding: a.onboarding === true, callType: callTypeOf(a),
     status: deriveStatus(a, now), video,
+    // J2: times on the participant's clock, and how close the call is
+    startIst: istTimeOf(a.starttime), endIst: istTimeOf(a.endtime),
+    minutesToStart: startMs != null ? Math.round((startMs - now.getTime()) / 60000) : null,
+    startsSoon: startMs != null && startMs > now.getTime() && startMs - now.getTime() <= SOON_MIN * 60000 && a.cancelled !== true,
+    inProgress: startMs != null && endMs != null && startMs <= now.getTime() && now.getTime() <= endMs && a.cancelled !== true && a.attended !== true,
+    _listed: onJoinPage(a, now),
   };
 }
 
@@ -123,7 +186,11 @@ function project(raw, opts = {}) {
   const rooms = raw.rooms || new Map();
   const notes = notesOf(raw, raw.names || new Map());
   const reportByAppointment = new Map(notes.onboardingReports.filter((r) => r.appointmentid).map((r) => [r.appointmentid, r]));
+  const rawById = new Map((raw.appointments || []).map((a) => [a.id, a]));
   let all = (raw.appointments || []).map((a) => ({ ...projectAppointment(a, raw.names || new Map(), rooms, now), onboardingReport: reportByAppointment.get(a.id) ?? null }));
+  // J1: the join page lists by starttime; the Join button is on the first one only
+  const firstListed = [...all].filter((i) => i._listed).sort((a, b) => (a.starttime || "").localeCompare(b.starttime || ""))[0]?.appointmentid ?? null;
+  all = all.map(({ _listed, ...i }) => ({ ...i, join: i.status === "upcoming" || i.inProgress ? joinOf(rawById.get(i.appointmentid), { ...i, _listed }, i.appointmentid === firstListed) : null }));
   all = newestFirst(all, "starttime");
   let items = statusFilter ? all.filter((i) => i.status === statusFilter) : all;
   const total = items.length;
@@ -131,6 +198,7 @@ function project(raw, opts = {}) {
   const by = (s) => all.filter((i) => i.status === s);
   const upcoming = [...by("upcoming")].sort((a, b) => (a.starttime || "").localeCompare(b.starttime || ""));
   const next = upcoming[0] || null, lastAttended = by("attended")[0] || null;
+  const live = all.filter((i) => i.inProgress);
   const decided = by("attended").length + by("missed").length;
   // all is newest-first by starttime, so the first match is the most recent call (upcoming included)
   const jc = all.filter((i) => i.callType != null);
@@ -147,12 +215,16 @@ function project(raw, opts = {}) {
     summary: {
       headline: (all.length
         ? `${plural(all.length, "appointment")}: ${by("attended").length} attended, ${by("cancelled").length} cancelled, ${by("missed").length} missed, ${upcoming.length} upcoming` +
-          (next ? ` · next ${next.appointmenttype || "appointment"} on ${toDay(next.starttime)}${next.hosts[0]?.name ? " with " + next.hosts[0].name : ""}` : "") +
+          (live.length ? ` · IN PROGRESS now: ${live[0].appointmenttype || "appointment"} (${live[0].startIst}–${live[0].endIst?.slice(11)} IST, ${live[0].join.joinPath}${live[0].join.issues.length ? ", join issue" : ""})` : "") +
+          (next ? ` · next ${next.appointmenttype || "appointment"} on ${next.startIst ?? toDay(next.starttime)} IST${next.hosts[0]?.name ? " with " + next.hosts[0].name : ""}${next.startsSoon ? ` — STARTS IN ${next.minutesToStart} MIN` : ""} (${next.join.platform ?? "no platform"}: ${next.join.issues.length ? next.join.issues[0].split(":")[0] : "join page OK"})` : "") +
           (latestCall ? ` · latest Journey Coach call: ${latestCall.callType} on ${toDay(latestCall.starttime) ?? "?"} (${latestCall.status})${latestCall.hosts[0]?.name ? " with " + latestCall.hosts[0].name : ""}` : " · no Journey Coach call on record")
         : "No appointments on record for this profile.") + notesText,
       notes,
       latestJourneyCoachCall: callSummary(latestCall), latestOnboardingCall: callSummary(latestOnboarding), latestCoachingCall: callSummary(latestCoaching),
-      nextAppointmentId: next?.appointmentid ?? null, nextStarttime: next?.starttime ?? null, nextType: next?.appointmenttype ?? null, nextHost: next?.hosts[0]?.name ?? null,
+      nextAppointmentId: next?.appointmentid ?? null, nextStarttime: next?.starttime ?? null,
+      // J1 / J2: next call on the participant's clock and how to join it
+      nextStartIst: next?.startIst ?? null, nextMinutesToStart: next?.minutesToStart ?? null, nextStartsSoon: next?.startsSoon ?? false,
+      nextJoin: next?.join ?? null, inProgress: live.map((i) => ({ appointmentid: i.appointmentid, appointmenttype: i.appointmenttype, startIst: i.startIst, endIst: i.endIst, join: i.join })), nextType: next?.appointmenttype ?? null, nextHost: next?.hosts[0]?.name ?? null,
       lastAttendedAt: lastAttended?.starttime ?? null, lastAttendedType: lastAttended?.appointmenttype ?? null,
       attendanceRatePct: decided ? Math.round((by("attended").length / decided) * 100) : null,
     },
@@ -195,9 +267,9 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "appointment",
-  description: "All appointment history for the participant with status upcoming | attended | cancelled | missed (past, never marked = no status), hosts, type, product and video provider. Journey Coach calls are tagged callType onboarding | journey_coaching, with the latest of each in the summary. Call notes: summary.notes.onboardingReports (the onboarding report, its edit log and opportunities Continuity / Upgrade / Referral / Add-on, from the journey purchase; also on the onboarding appointment as items[].onboardingReport) and summary.notes.generalNotes (Journey Coach dashboard notes), with journeyChange.mentioned when a note mentions an upgrade / downgrade / journey change. Coaching calls store no notes of their own. Filter status=…",
+  description: "All appointment history for the participant with status upcoming | attended | cancelled | missed (past, never marked = no status), hosts, type, product and video provider. Times also in IST (startIst / endIst), minutesToStart, startsSoon (within 60 min), inProgress. For upcoming / in-progress calls `join`: platform (openvidu = LiveKit room in the browser; anything else = the Zoom path, whose Join button fails), the join page https://breakthroughs.app/participantstudio, whether the call is listed there and is the first one (the only one with the Join button, from 5 minutes before), what link the booking email carried (join page for Journey Coach calls, else the host's Zoom link), hostZoomLinkSet, how to join from a phone (web browser — the mobile app cannot join calls), issues and teamAction. Journey Coach calls are tagged callType onboarding | journey_coaching, with the latest of each in the summary. Call notes: summary.notes.onboardingReports (the onboarding report, its edit log and opportunities Continuity / Upgrade / Referral / Add-on, from the journey purchase; also on the onboarding appointment as items[].onboardingReport) and summary.notes.generalNotes (Journey Coach dashboard notes), with journeyChange.mentioned when a note mentions an upgrade / downgrade / journey change. Coaching calls store no notes of their own. Filter status=…",
   input_schema: withFilter("status", { type: "string", enum: ["upcoming", "attended", "cancelled", "missed"] }),
   sources: [C.APPOINTMENTS.name, C.APPOINTMENT_TYPE.name, C.PRODUCTS.name, C.PROFILE.name, C.OPENVIDU_ROOM.name, C.PJP.name, C.PMD.name, C.JOURNEY.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, deriveStatus, callTypeOf, notesOf,
+  load, project, istTimeOf, onJoinPage, deriveStatus, callTypeOf, notesOf,
 });
