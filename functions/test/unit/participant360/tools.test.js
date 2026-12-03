@@ -773,6 +773,8 @@ describe("purchase: eligibleProducts (journey add-ons / upgrades)", () => {
     ],
     products: [{ id: "ehc", product: "A&H Expanding Horizon Consultation" }, { id: "wish", name: "wish diagnostics" }],
   };
+  // D2 (#12065): products in this fixture carry no delivery fields -> every fact null / empty
+  const NO_FACTS = { mode: null, startsAtEvent: null, deliveryplanning: null, selfbooking: null, unlimited: null, deliverytypeIds: [] };
   const psps = [
     { id: "pp1", productref: ref("products/wish"), status: "completed" },
     { id: "pp2", productref: ref("products/wish"), status: "initiated" },
@@ -784,13 +786,14 @@ describe("purchase: eligibleProducts (journey add-ons / upgrades)", () => {
       basisJourney: { journeyid: "big", name: "BiG", source: "activejourney" },
       configured: true,
       addons: [
-        { name: "A&H Expanding Horizon Consultation", productid: "ehc", alreadyHeld: false, status: null },
-        { name: "WiSH  Diagnostics", productid: "wish", alreadyHeld: true, status: "initiated" }, // case / spacing ignored; best status wins
-        { name: "Typo Product", productid: null, alreadyHeld: false, status: null },
+        { name: "A&H Expanding Horizon Consultation", productid: "ehc", alreadyHeld: false, status: null, product: NO_FACTS },
+        { name: "WiSH  Diagnostics", productid: "wish", alreadyHeld: true, status: "initiated", product: NO_FACTS }, // case / spacing ignored; best status wins
+        { name: "Typo Product", productid: null, alreadyHeld: false, status: null, product: null },
       ],
       upgrades: [{ name: "Legacy Journey", journeyid: "lyl", isCurrentJourney: false }, { name: "Nope", journeyid: null, isCurrentJourney: false }],
       notYetHeld: ["A&H Expanding Horizon Consultation", "Typo Product"],
       unmatchedNames: ["Typo Product", "Nope"],
+      goalAndDurationInData: false, // D2 (#12065)
     });
     expect(d.summary.headline).toMatch(/ · can add: A&H Expanding Horizon Consultation, Typo Product$/);
   });

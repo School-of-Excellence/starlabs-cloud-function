@@ -177,6 +177,23 @@ function headline(active, past, unlinked, totalJourneys, shown) {
 const norm = (s) => String(s ?? "").trim().replace(/\s+/g, " ").toLowerCase();
 const docName = (d) => (d ? d.product || d.journey || d.name || d.title || null : null);
 const STATUS_RANK = { ongoing: 0, initiated: 1, completed: 2 };
+const EVENT_MODES = new Set(["Event Mode", "Installation Event Mode"]);
+
+/**
+ * D2 (#12065): what the products doc says about HOW an add-on is delivered (Product Designer add-product,
+ * dialog-add-product.component.ts:262-283): starting mode, deliveryplanning, selfbooking, unlimited, and the event
+ * delivery types (stored only for Event Mode). The product has NO goal / category / description and NO expected
+ * delivery time, so whether it fits a career goal or a deadline is not in the data.
+ */
+function productFactsOf(p) {
+  if (!p) return null;
+  const types = Array.isArray(p.deliverytype) ? p.deliverytype.map((t) => refId(t)).filter(Boolean) : [];
+  return {
+    mode: p.mode ?? null, startsAtEvent: p.mode != null ? EVENT_MODES.has(String(p.mode)) : null,
+    deliveryplanning: p.deliveryplanning ?? null, selfbooking: typeof p.selfbooking === "boolean" ? p.selfbooking : null,
+    unlimited: typeof p.unlimited === "boolean" ? p.unlimited : null, deliverytypeIds: types,
+  };
+}
 
 /**
  * eligibleProducts — the ONLY eligibility data the system stores: the basis journey's `addonproducts[]`
@@ -200,7 +217,7 @@ function eligibleProductsOf(pmd, activeJourneyId, catalog, psps) {
     if (!p) unmatched.push(name);
     const held = p ? (psps || []).filter((e) => refId(e.productref) === p.id) : [];
     const best = held.map((e) => e.status ?? null).sort((a, b) => (STATUS_RANK[a] ?? 3) - (STATUS_RANK[b] ?? 3))[0];
-    return { name, productid: p ? p.id : null, alreadyHeld: held.length > 0, status: held.length ? best ?? null : null };
+    return { name, productid: p ? p.id : null, alreadyHeld: held.length > 0, status: held.length ? best ?? null : null, product: productFactsOf(p) };
   });
   const upgrades = upgradeNames.map((name) => {
     const j = byJourneyName.get(norm(name)) || null;
@@ -214,6 +231,8 @@ function eligibleProductsOf(pmd, activeJourneyId, catalog, psps) {
     addons, upgrades,
     notYetHeld: addons.filter((x) => !x.alreadyHeld).map((x) => x.name),
     unmatchedNames: unmatched,
+    // D2: per add-on `product` = delivery facts only; nothing in the data says which add-on fits a goal or a deadline
+    goalAndDurationInData: false,
   };
 }
 
@@ -341,10 +360,10 @@ async function load(profileid, opts = {}, ctx = {}) {
 
 module.exports = Object.freeze({
   name: "purchase",
-  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. Each product also carries its dates on the shared rule: planMonth (tentativestart), deliveryDate (eventref), planMatchesEvent and effectiveDelivery (event dates when approved for an event, else the plan month); summary.participant / eiflixRestricted (customerstatus !== active). summary.onboardingLocked / onboarding = is the APP locked in the journey onboarding screens (app rule: exactly one journey purchase, journeystatus null or initiated, orientationstatus not completed / cancelled, journeyonboardingdetail configured for the journey — conditions and failed listed; only the in-app button completes it); each journey carries orientationstatus. summary.journeyFamily = the program (journey.atcmodel: B!G | LYL | uP! | CPM | … of activejourney, else the active purchase, else lastcompletedjourney). summary.programCheck = why they look / hear B!G: every B!G marker (B!G active / last journey, B!G purchase, B!G cohort, B!G invitations, arena participation, B!G-titled emails / push) with what it does, the sales record (salesleads, allow-listed fields only): soldProgram (new / upgrade / downgrade, approved / pending / rejected, applied or not), salesVsSystem match | mismatch | unknown, downgradeRequests (pending = not rejected, not applied), the Watson (finance) program: watsonProgram (current live journey purchase from the Watson endpoint, program from its label), watsonVsSystem / watsonVsSales and programsCompared { system, sales, watson, allAgree }, and verdict big_journey_assigned | non_big_with_big_markers | no_big_markers | unknown_program with nextStep — use for 'I am X, not B!G, but I get B!G messages / my journey shows B!G'. NOT for amounts paid or EMI (use finance), WhatsApp (use communication) or the delivery steps of the running product (use activeProduct).",
+  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. Each add-on carries `product` = its delivery facts (mode, startsAtEvent for Event / Installation Event Mode, deliveryplanning, selfbooking, unlimited, deliverytypeIds); products store no goal and no delivery time (goalAndDurationInData false), so fit to a career goal or a deadline is a team judgment. Each product also carries its dates on the shared rule: planMonth (tentativestart), deliveryDate (eventref), planMatchesEvent and effectiveDelivery (event dates when approved for an event, else the plan month); summary.participant / eiflixRestricted (customerstatus !== active). summary.onboardingLocked / onboarding = is the APP locked in the journey onboarding screens (app rule: exactly one journey purchase, journeystatus null or initiated, orientationstatus not completed / cancelled, journeyonboardingdetail configured for the journey — conditions and failed listed; only the in-app button completes it); each journey carries orientationstatus. summary.journeyFamily = the program (journey.atcmodel: B!G | LYL | uP! | CPM | … of activejourney, else the active purchase, else lastcompletedjourney). summary.programCheck = why they look / hear B!G: every B!G marker (B!G active / last journey, B!G purchase, B!G cohort, B!G invitations, arena participation, B!G-titled emails / push) with what it does, the sales record (salesleads, allow-listed fields only): soldProgram (new / upgrade / downgrade, approved / pending / rejected, applied or not), salesVsSystem match | mismatch | unknown, downgradeRequests (pending = not rejected, not applied), the Watson (finance) program: watsonProgram (current live journey purchase from the Watson endpoint, program from its label), watsonVsSystem / watsonVsSales and programsCompared { system, sales, watson, allAgree }, and verdict big_journey_assigned | non_big_with_big_markers | no_big_markers | unknown_program with nextStep — use for 'I am X, not B!G, but I get B!G messages / my journey shows B!G'. NOT for amounts paid or EMI (use finance), WhatsApp (use communication) or the delivery steps of the running product (use activeProduct).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name, C.SALES_LEADS.name, C.EVENT_COLLECTION.name, C.QUEUE_GENERATION.name,
     C.BIG_COHORTS.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.ARENA_EVENTS.name, C.EMAIL_ARCHIVE.name, C.NOTIFICATION_RECORD.name, C.JOURNEY_ONBOARDING_DETAIL.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
-  load, project, onboardingLockOf, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, familyOfDoc, JOURNEY_FAMILIES, ATCMODEL_FAMILY,
+  load, project, productFactsOf, onboardingLockOf, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, familyOfDoc, JOURNEY_FAMILIES, ATCMODEL_FAMILY,
 });
