@@ -331,7 +331,7 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "journeyPlanning",
-  description: "The participant's journey plan month by month: products planned to start (tentativestart) with status, delivery progress and whether they started on plan, plus the content planned per month (Solar Voice, EiFlix, general content, workshops) with who last edited the plan and when. Summary: planStatus current | expired | none, last completed product, next planned product, active product.",
+  description: "The participant's journey plan month by month: products planned to start (tentativestart) with status, delivery progress and whether they started on plan, plus the content planned per month (Solar Voice, EiFlix, general content, workshops) with who last edited the plan and when; per entry the completion recorded on the plan (completedcontent; finished playlist under completed (app) or completedplaylist (coach) -> playlistCompleted) next to live progress from content analytics. Headline days are IST. Summary: planStatus current | expired | none, last completed product, next planned product, active product.",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PSP.name, C.PARTICIPANT_PLANNING.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.EPISODES.name, C.SOLAR_VOICE_AUDIOS.name, C.DELIVERY_SEQUENCE.name, C.PRODUCT_TO_SEQUENCE.name, C.PRODUCTS.name, C.PACKAGE.name, C.PROFILE.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
