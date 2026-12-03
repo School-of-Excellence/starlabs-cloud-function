@@ -7,7 +7,7 @@ const path = require("path");
 const idx = require("../../../components/participant360");
 const { envelope } = require("../../../components/participant360/envelope");
 
-const EXPECTED = ["purchase", "finance", "activeProduct", "journeyPlanning", "forms", "appointment", "queue", "events", "calendar", "communication", "recommendation", "eiflixAccess", "contentLookup", "content", "workshop", "workshopVideos", "mode", "roles", "videoAsk", "evolutionMapping", "systemBilling", "profileAuthentication", "crashes"];
+const EXPECTED = ["purchase", "finance", "activeProduct", "journeyPlanning", "forms", "appointment", "queue", "events", "calendar", "communication", "recommendation", "eiflixAccess", "contentLookup", "content", "workshop", "workshopVideos", "workshopIncidents", "mode", "roles", "videoAsk", "evolutionMapping", "systemBilling", "profileAuthentication", "crashes"];
 
 describe("participant360 registry", () => {
   test("never loads a real Firebase package: every firebase require resolves to the in-memory mock", () => {
@@ -18,7 +18,7 @@ describe("participant360 registry", () => {
     expect(require("../../../components/participant360/collection").admin.__fake).toBe(true);
   });
 
-  test("23 tools, name == filename, each has description/input_schema/sources/handler", () => {
+  test("24 tools, name == filename, each has description/input_schema/sources/handler", () => {
     expect(idx.TOOLS.map((t) => t.name)).toEqual(EXPECTED);
     const files = fs.readdirSync(path.join(__dirname, "../../../components/participant360/tools")).map((f) => f.replace(/\.js$/, "")).sort();
     expect(files).toEqual([...EXPECTED].sort());
@@ -33,12 +33,12 @@ describe("participant360 registry", () => {
 
   test("toolDefinitions() is Messages-API shaped and includes resolve", () => {
     const defs = idx.toolDefinitions();
-    expect(defs.length).toBe(24); // resolve + 23 tools
+    expect(defs.length).toBe(25); // resolve + 24 tools
     expect(defs[0].name).toBe("resolve");
     for (const d of defs) expect(Object.keys(d).sort()).toEqual(["description", "input_schema", "name"]);
   });
 
-  test("routerToolDefinition(): one tool, tool enum of 23, participantid required, filters merged", () => {
+  test("routerToolDefinition(): one tool, tool enum of 24, participantid required, filters merged", () => {
     const d = idx.routerToolDefinition();
     expect(d.name).toBe("participant360");
     expect(typeof d.description).toBe("string");

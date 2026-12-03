@@ -34,6 +34,7 @@ const TOOLS = Object.freeze([
   require("./tools/content"),
   require("./tools/workshop"),
   require("./tools/workshopVideos"),
+  require("./tools/workshopIncidents"),
   require("./tools/mode"),
   require("./tools/roles"),
   require("./tools/videoAsk"),
