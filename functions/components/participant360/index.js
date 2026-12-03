@@ -32,6 +32,7 @@ const TOOLS = Object.freeze([
   require("./tools/eiflixAccess"),
   require("./tools/contentLookup"),
   require("./tools/content"),
+  require("./tools/workshop"),
   require("./tools/mode"),
   require("./tools/roles"),
   require("./tools/videoAsk"),
@@ -50,8 +51,8 @@ function toolDefinitions() {
 
 /**
  * Single-router tool definition: ONE Messages-API tool named "participant360" that takes { tool, participantid }
- * and dispatches to the 21 readers. Use this when the agent should see one tool instead of twenty-one;
- * runRouterTool() executes it. (toolDefinitions() remains the 21-separate-tools form.)
+ * and dispatches to the 22 readers. Use this when the agent should see one tool instead of twenty-two;
+ * runRouterTool() executes it. (toolDefinitions() remains the 22-separate-tools form.)
  */
 function routerToolDefinition() {
   const names = TOOLS.map((t) => t.name);
