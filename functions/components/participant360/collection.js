@@ -209,6 +209,8 @@ const C = Object.freeze({
   ARENA_VIDEOASK: { db: "default", name: "arenavideoask" },
   LIVE_EVOLUTION: { db: "default", name: "liveevolutionmapping" },
   EVOLUTION_VIDEO: { db: "default", name: "evolutionmappingvideo" },
+  // the team's recordings per participant (eventref, type, uploadedby); EM videos are picked from here
+  PARTICIPANT_VIDEOS: { db: "default", name: "participant videos" },
   AEL_LEVELS: { db: "default", name: "accelerated evolution level" },
   PARTICIPANT_AEL: { db: "default", name: "participant AEL" },
   WISHLIST_LOG: { db: "default", name: "evolutionwishlistlog" },

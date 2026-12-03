@@ -36,10 +36,10 @@
  * (doc id = profileid) · evolutionmappingvideo (her uploaded videos) · accelerated evolution level · participant AEL ·
  * evolutionwishlistlog · queue_token + queue stage log (stage names and times only — token level, never ATC).
  */
-const { C, docsOf, docById, stripHidden } = require("../collection");
+const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
   PARTICIPANT_INPUT_SCHEMA, envelope, emptyEnvelope, parseOptions,
-  toIso, toMs, refId, plural, newestFirst, normalizeStatus,
+  toIso, toMs, refId, refPath, plural, newestFirst, normalizeStatus,
 } = require("../envelope");
 const { IST_OFFSET_MS } = require("../delivery");
 
@@ -156,6 +156,102 @@ function teamActionsOf(access, stage, liveVideos, uploaded, page = null) {
 }
 
 /**
+ * E1 (#12030): the live list exactly as the participant page shows it. The page numbers videolist by position
+ * (i + 1) and labels #1 "POST VIDEO", every other "PRE VIDEO" (participant-evolution-mapping.component.html:68-73),
+ * with no title. Each entry is checked against where it came from:
+ *   - evolutionmappingvideo stores the DIRECT Dropbox link (evolutiom-mapping-add convertDropboxUrl :146-153) and
+ *     make live pushes that url; participant videos (the source recording, eventref / type / uploadedby) stores the
+ *     link as typed — matched through directUrl().
+ *   - an empty url comes from a remarks-only save (evolution-mapping-new :548-565, videourl '') or a bulk row with no
+ *     url (evolutiom-mapping-add :331-343); a url of another profile from a wrong link / bulk row.
+ * A wrong link stored ONLY under her profile cannot be detected from data (someone has to watch it), nor a dead link.
+ */
+const URL_RE = /^https?:\/\//i;
+function directUrl(url) {
+  if (typeof url !== "string" || !url.includes("dropbox.com")) return url;
+  return url.replace("www.dropbox.com", "dl.dropboxusercontent.com").replace(/[?&]dl=\d/, "").replace(/[?&]raw=\d/, "") + (url.includes("?") ? "&" : "?") + "raw=1";
+}
+const keyOf = (u) => (typeof u === "string" && u.trim() ? directUrl(u.trim()) : null);
+const STATUS_ORDER = ["empty_url", "not_a_url", "belongs_to_other_profile", "duplicate_in_list", "deleted", "not_her_upload"];
+const HOW_TO_PLACE = "In Live Evolution Mapping (edit her record): delete the wrong entry, add her correct video (Evolution Mapping > add, from her participant videos), make it live with the Live toggle ON — it is added at the END of the list — then drag it to this position (saves the order). Making live restarts the 48 hours.";
+
+/**
+ * raw: list (videolist, page order), profileid, videos[] (her evolutionmappingvideo), participantVideos[] (hers),
+ * emOwners[] / pvOwners[] (evolutionmappingvideo / participant videos rows with a url in her list, any profile),
+ * names: Map("profile_data/<id>" | "event collection/<id>" -> doc)
+ */
+function serialsOf(raw) {
+  const list = Array.isArray(raw.list) ? raw.list : [];
+  const me = raw.profileid ?? null;
+  const names = raw.names || new Map();
+  const mine = new Map(); for (const v of raw.videos || []) { const k = keyOf(v.videourl); if (k && !mine.has(k)) mine.set(k, v); }
+  const myPv = new Map(); for (const p of raw.participantVideos || []) { const k = keyOf(p.videourl); if (k && !myPv.has(k)) myPv.set(k, p); }
+  const owners = [...(raw.emOwners || []).map((d) => ({ ...d, source: C.EVOLUTION_VIDEO.name, gone: d.deleted === true })),
+    ...(raw.pvOwners || []).map((d) => ({ ...d, source: C.PARTICIPANT_VIDEOS.name, gone: d.delete === true }))];
+  const byId = new Map((raw.videos || []).filter((v) => v.id).map((v) => [v.id, v]));
+  const seen = new Set();
+  return list.map((entry, i) => {
+    // older docs hold evolutionmappingvideo ids / refs instead of urls: resolve them to her video's url
+    const idHit = typeof entry === "string" ? byId.get(entry) : entry && typeof entry === "object" ? byId.get(refId(entry)) : null;
+    const url = idHit ? idHit.videourl ?? null : typeof entry === "string" ? entry : entry == null ? null : String(refPath(entry) ?? entry);
+    const k = keyOf(url);
+    const em = k ? mine.get(k) || null : null;
+    const pv = k ? myPv.get(k) || null : null;
+    const others = k ? owners.filter((o) => !o.gone && o.profileid && o.profileid !== me && keyOf(o.videourl) === k) : [];
+    const otherIds = [...new Set(others.map((o) => o.profileid))];
+    const issues = [];
+    if (!k) issues.push("empty_url");
+    else if (!URL_RE.test(url.trim())) issues.push("not_a_url");
+    if (otherIds.length) issues.push("belongs_to_other_profile");
+    if (k && seen.has(k)) issues.push("duplicate_in_list");
+    if (em?.deleted === true) issues.push("deleted");
+    if (k && !em && !pv) issues.push("not_her_upload");
+    if (k) seen.add(k);
+    const status = STATUS_ORDER.find((s) => issues.includes(s)) || "ok";
+    const evPath = refPath(pv?.eventref);
+    return {
+      serial: i + 1, label: i === 0 ? "POST VIDEO" : "PRE VIDEO", videourl: url ?? null, status, issues,
+      title: em?.title ?? pv?.title ?? null,
+      owners: otherIds.map((id) => ({ profileid: id, name: names.get(`profile_data/${id}`)?.name ?? null, sources: [...new Set(others.filter((o) => o.profileid === id).map((o) => o.source))] })),
+      source: pv ? { participantVideoId: pv.id ?? null, eventid: refId(pv.eventref), eventname: evPath ? names.get(evPath)?.name ?? null : null, type: pv.type ?? null,
+        recordeddate: toIso(pv.recordeddate), uploadedon: toIso(pv.uploadedon), uploadedby: pv.uploadedby ?? null } : null,
+      evolutionVideoId: em?.id ?? null,
+    };
+  });
+}
+
+const PROBLEM_TEXT = {
+  empty_url: "empty (no link) — shows as a blank player",
+  not_a_url: "not a link",
+  belongs_to_other_profile: "another participant's video",
+  duplicate_in_list: "same video as an earlier serial",
+  deleted: "deleted video",
+  not_her_upload: "not among her uploaded videos — check it",
+};
+
+/** Team actions for serial problems (reported only). */
+function serialActionsOf(serials) {
+  const acts = [];
+  for (const s of serials.filter((x) => x.status !== "ok")) {
+    const who = s.owners.map((o) => o.name || o.profileid).join(", ");
+    const ev = s.source?.eventname ? ` (event ${s.source.eventname})` : "";
+    if (s.status === "empty_url") {
+      acts.push({ action: "remove_empty_entry", who: "team", where: WHERE_MAKE_LIVE, serial: s.serial, detail: `Serial ${s.serial} has no link. Delete the entry.` });
+      acts.push({ action: "add_video_link", who: "team", where: "Evolution Mapping > add", serial: s.serial, detail: `Add her ${s.label} video for serial ${s.serial}. ${HOW_TO_PLACE}` });
+    } else if (s.status === "not_a_url") {
+      acts.push({ action: "add_video_link", who: "team", where: "Evolution Mapping > add", serial: s.serial, detail: `Serial ${s.serial} is not a link ("${String(s.videourl).slice(0, 40)}"). Replace it with her video link. ${HOW_TO_PLACE}` });
+    } else if (s.status === "belongs_to_other_profile" || s.status === "not_her_upload") {
+      acts.push({ action: "replace_video", who: "team", where: WHERE_MAKE_LIVE, serial: s.serial, detail: s.status === "belongs_to_other_profile"
+        ? `Serial ${s.serial} (${s.label})${ev} is ${who}'s video. Replace it with hers. ${HOW_TO_PLACE}`
+        : `Serial ${s.serial} (${s.label}) is not among her uploaded videos — watch it; if it is not hers, replace it. ${HOW_TO_PLACE}` });
+    } else if (s.status === "duplicate_in_list") {
+      acts.push({ action: "check_video_list", who: "team", where: WHERE_MAKE_LIVE, serial: s.serial, detail: `Serial ${s.serial} repeats an earlier video. Delete it, or replace it with the missing one. ${HOW_TO_PLACE}` });
+    }
+  }
+  return acts;
+}
+
+/**
  * Pure projection. raw = { pmd, live (liveevolutionmapping/{profileid} | null), mappings[] (older shape, by profileid),
  *   videos[] (evolutionmappingvideo), levels[], ael[], wishlist[], tokens[], stageLogs[] }
  */
@@ -182,6 +278,11 @@ function project(raw, opts = {}) {
   const notInLiveList = uploaded.filter((v) => !liveVideos.some((l) => l.id === v.id));
   const page = pageOf(access, stage);
   const teamActions = teamActionsOf(access, stage, liveVideos, uploaded, page);
+  // E1 (#12030): serial-by-serial checks of the list the page shows
+  const serials = serialsOf({ list: liveRecord?.videolist, profileid: raw.profileid ?? raw.live?.profileid ?? pmd.profileid ?? null,
+    videos: raw.videos, participantVideos: raw.participantVideos, emOwners: raw.emOwners, pvOwners: raw.pvOwners, names: raw.names });
+  const listProblems = serials.filter((x) => x.status !== "ok").map((x) => ({ serial: x.serial, label: x.label, status: x.status, issues: x.issues, owners: x.owners, eventname: x.source?.eventname ?? null }));
+  teamActions.push(...serialActionsOf(serials));
   // data checks (#12009): CF-stamped docs never get profileid; deleted videos left in the live list
   const deletedVideosStillLive = liveVideos.filter((v) => v.deleted).map((v) => ({ id: v.id, title: v.title }));
   const liveDocMissingProfileid = !!raw.live && (raw.live.profileid == null || raw.live.profileid === "");
@@ -212,6 +313,7 @@ function project(raw, opts = {}) {
   const headline = `${accessText} · ${stageText}${stage.currentStage ? ` · current stage "${stage.currentStage}"` : ""}` +
     (uploaded.length ? ` · ${plural(uploaded.length, "video")} uploaded${notInLiveList.length && liveVideos.length ? `, ${notInLiveList.length} not in the live list` : ""}` : " · no videos uploaded") +
     (access.state === "available" && !page.wouldShow ? ` · the participant page will NOT show them: ${page.blockers.join("; ")}` : "") +
+    (listProblems.length ? ` · list problems: ${listProblems.map((x) => `#${x.serial} ${PROBLEM_TEXT[x.status]}${x.owners.length ? ` (${x.owners.map((o) => o.name || o.profileid).join(", ")})` : ""}`).join("; ")}` : "") +
     (deletedVideosStillLive.length ? ` · ${deletedVideosStillLive.length} deleted video${deletedVideosStillLive.length === 1 ? "" : "s"} still in the live list` : "") +
     ` · AEL level ${currentael ?? "?"}${curName ? ` (${curName})` : ""}` +
     (teamActions.length ? ` · team actions: ${teamActions.map((a) => a.action).join(", ")}` : "");
@@ -229,6 +331,8 @@ function project(raw, opts = {}) {
       scopeEnhancement: stage, // { scopeEnhancementCompleted, …CompletedAt, currentStage, inEvolutionMappingStage, evolutionMappingStageEnteredAt }
       page, // { wouldShow, blockers[], where, rule } — the Angular participant web page, not the Flutter app
       dataChecks: { liveDocMissingProfileid, deletedVideosStillLive },
+      serials, // the live list as the page numbers it: serial, label, videourl, status, issues, owners, source (event, type, uploader)
+      listProblems,
       liveVideos: liveVideos.map((v) => ({ id: v.id, title: v.title, videourl: v.videourl, deleted: v.deleted === true })),
       videosNotInLiveList: notInLiveList.map((v) => ({ id: v.id, title: v.title })),
       teamActions,
@@ -236,7 +340,7 @@ function project(raw, opts = {}) {
       liveMappingId: liveRecord?.id ?? null, liveMappingTitle: liveRecord?.title ?? null,
       lastVideoAt: newestFirst(videos, "created")[0]?.created ?? null, lastWishlistAt: wishlist[0]?.date ?? null,
     },
-    counts: { total, mappings: mappings.length, videos: uploaded.length, videosDeleted: videos.filter((v) => v.deleted).length, liveVideos: liveVideos.length, videosNotInLiveList: notInLiveList.length,
+    counts: { total, serials: serials.length, listProblems: listProblems.length, mappings: mappings.length, videos: uploaded.length, videosDeleted: videos.filter((v) => v.deleted).length, liveVideos: liveVideos.length, videosNotInLiveList: notInLiveList.length,
       aelLevels: levels.length, aelAchieved: levels.filter((l) => l.achieved).length, wishlist: wishlist.length },
     items,
   });
@@ -254,14 +358,26 @@ async function load(profileid, opts = {}) {
     docsOf(C.QUEUE_TOKEN, (c) => c.where("profile_id", "==", profileid)).catch(() => []),
     docsOf(C.QUEUE_STAGE_LOG, (c) => c.where("profile_id", "==", profileid)).catch(() => []),
   ]);
-  return project({ pmd, live, mappings, videos, levels, ael, wishlist, tokens, stageLogs }, opts);
+  // E1: her source recordings + every evolutionmappingvideo / participant videos row that uses a url in her live list
+  const liveRec = live || mappings[0] || null;
+  const urls = [...new Set((Array.isArray(liveRec?.videolist) ? liveRec.videolist : []).filter((u) => typeof u === "string" && u.trim()))].slice(0, 60);
+  const participantVideos = await docsOf(C.PARTICIPANT_VIDEOS, (c) => c.where("profileid", "==", profileid)).catch(() => []);
+  const keys = new Set(urls.map(keyOf));
+  const pvUrls = participantVideos.filter((p) => keys.has(keyOf(p.videourl))).map((p) => p.videourl);
+  const chunks = (a) => { const out = []; for (let i = 0; i < a.length; i += 30) out.push(a.slice(i, i + 30)); return out; };
+  const byUrl = (entry, list) => Promise.all(chunks(list).map((ch) => docsOf(entry, (c) => c.where("videourl", "in", ch)).catch(() => []))).then((r) => r.flat());
+  const [emOwners, pvOwners] = await Promise.all([byUrl(C.EVOLUTION_VIDEO, urls), byUrl(C.PARTICIPANT_VIDEOS, [...new Set([...urls, ...pvUrls])])]);
+  const otherIds = [...new Set([...emOwners, ...pvOwners].map((d) => d.profileid).filter((p) => p && p !== profileid))].slice(0, 50);
+  const evRefs = [...new Set(participantVideos.map((p) => refPath(p.eventref)).filter(Boolean))].slice(0, 50);
+  const names = otherIds.length || evRefs.length ? await getAllByRef([...otherIds.map((id) => `profile_data/${id}`), ...evRefs]).catch(() => new Map()) : new Map();
+  return project({ pmd, live, mappings, videos, levels, ael, wishlist, tokens, stageLogs, profileid, participantVideos, emOwners, pvOwners, names }, opts);
 }
 
 module.exports = Object.freeze({
   name: "evolutionMapping",
-  description: "Evolution Mapping videos for the participant: summary.access — can she watch them NOW: state available | window_expired | disabled | live_not_saved (videos listed but live saved empty: Make mode hides the Live toggle — switch Live on in edit) | not_made_live | never_enabled, enabledAt and windowEndsAt (48 hours from liveevolutionmapping.lastupdated, also in IST), hoursLeft; the videos in her live list with titles and uploaded videos missing from it; summary.scopeEnhancement — Scope Enhancement completed and when, current queue stage, whether she is in \"In Evolution Mapping Activity\"; summary.page — would the Angular participant web page show them (the videos are a web page, not the Flutter app: token stagestatus Approved + tokenstatus Active in the stage, blockers listed); summary.dataChecks — liveDocMissingProfileid, deletedVideosStillLive; team actions (re_enable / make_live / switch_live_on in Live Evolution Mapping — making live with the toggle on restarts the 48 hours; upload_videos; check_video_list; check_queue_token). lastupdated is stamped by the queue only when her token moves to \"In Evolution Mapping Activity\" on a link-type stage; live true comes only from the Live toggle. Videos are NOT enabled 48 hours after Scope Enhancement: the 48 hours is the viewing window. Also the AEL ladder and evolution wishlist. WhatsApp em_* messages: use communication.",
+  description: "Evolution Mapping videos for the participant: summary.access — can she watch them NOW: state available | window_expired | disabled | live_not_saved (videos listed but live saved empty: Make mode hides the Live toggle — switch Live on in edit) | not_made_live | never_enabled, enabledAt and windowEndsAt (48 hours from liveevolutionmapping.lastupdated, also in IST), hoursLeft; the videos in her live list with titles and uploaded videos missing from it; summary.scopeEnhancement — Scope Enhancement completed and when, current queue stage, whether she is in \"In Evolution Mapping Activity\"; summary.page — would the Angular participant web page show them (the videos are a web page, not the Flutter app: token stagestatus Approved + tokenstatus Active in the stage, blockers listed); summary.dataChecks — liveDocMissingProfileid, deletedVideosStillLive; team actions (re_enable / make_live / switch_live_on in Live Evolution Mapping — making live with the toggle on restarts the 48 hours; upload_videos; check_video_list; check_queue_token). lastupdated is stamped by the queue only when her token moves to \"In Evolution Mapping Activity\" on a link-type stage; live true comes only from the Live toggle. Videos are NOT enabled 48 hours after Scope Enhancement: the 48 hours is the viewing window. summary.serials — her live list exactly as the participant page numbers it (serial, POST/PRE label, url, status ok | empty_url | not_a_url | belongs_to_other_profile (owner name) | duplicate_in_list | deleted | not_her_upload, source recording: event, type, uploader) and summary.listProblems, with team actions replace_video / add_video_link / remove_empty_entry per serial (a new live video is added at the END: drag it into place). A wrong link stored only under her profile, or a dead link, cannot be detected from data. Also the AEL ladder and evolution wishlist. WhatsApp em_* messages: use communication.",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.PMD.name, C.LIVE_EVOLUTION.name, C.EVOLUTION_VIDEO.name, C.AEL_LEVELS.name, C.PARTICIPANT_AEL.name, C.WISHLIST_LOG.name, C.QUEUE_TOKEN.name, C.QUEUE_STAGE_LOG.name],
+  sources: [C.PMD.name, C.LIVE_EVOLUTION.name, C.EVOLUTION_VIDEO.name, C.AEL_LEVELS.name, C.PARTICIPANT_AEL.name, C.WISHLIST_LOG.name, C.QUEUE_TOKEN.name, C.QUEUE_STAGE_LOG.name, C.PARTICIPANT_VIDEOS.name, C.PROFILE.name, C.EVENT_COLLECTION.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, accessOf, stageFactsOf, WINDOW_HOURS, EM_STAGE,
+  load, project, accessOf, stageFactsOf, serialsOf, directUrl, WINDOW_HOURS, EM_STAGE,
 });
