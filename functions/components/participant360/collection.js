@@ -189,6 +189,7 @@ const C = Object.freeze({
   EMAIL_LOGS: { db: "default", name: "email logs" },
   EMAIL_ARCHIVE: { db: "default", name: "email archive" },
   WATI_ARCHIVE: { db: "default", name: "wati archive" }, // one doc per WhatsApp send/broadcast: profileid[], numbers, numbermap, sent[] / failed[], communicationhold[]
+  SUBSCRIPTION_EXTEND_LOG: { db: "default", name: "subscription extend log" }, // N1: copy of the participantjourneyproduct BEFORE an extension + extendreason (Angular Participant Intelligence)
   SUPPORTDESK: { db: "default", name: "supportdesk" }, // supportdesk/{uid}/messages — "Broadcast in Breakthroughs" (in-app chat)
   NOTIFICATION_RECORD: { db: "default", name: "notificationrecord" },
   NOTIFICATIONS: { db: "default", name: "notifications" }, // notifications/{uid}/logs/{id}

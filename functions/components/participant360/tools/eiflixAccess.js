@@ -230,6 +230,17 @@ function project(raw, opts = {}) {
   // what the app still opens for a non-active participant: free series and live (app-visible) recommended playlists
   const freeSeries = seriesItems.filter((s) => s.free);
   const visiblePlaylists = playlistItems.filter((p) => p.appVisible);
+  // N2 (#11956): what she can open NOW, as the app decides (episode.dart:101-108): a series in a recommended playlist
+  // the app shows, or a free series, opens for anyone; a tier series opens ONLY when customerstatus is "active".
+  const visibleIds = new Set(visiblePlaylists.map((p) => p.playlistid).filter(Boolean));
+  const recommendedSeries = new Set(livePlaylists.filter((p) => visibleIds.has(p.id)).flatMap((p) => (Array.isArray(p.list) ? p.list : []).map(refId)).filter(Boolean));
+  for (const s of seriesItems) {
+    s.inLivePlaylist = recommendedSeries.has(s.seriesid);
+    s.watchableNow = s.free || s.inLivePlaylist || (!restricted && s.accessBy === "tier");
+    s.lockedWhileRestricted = restricted && s.accessBy === "tier" && !s.free && !s.inLivePlaylist;
+  }
+  const watchable = seriesItems.filter((s) => s.watchableNow), lockedNow = seriesItems.filter((s) => s.lockedWhileRestricted);
+  if (restricted) head[2] = `${lockedNow.length} tier series LOCKED while not active (never list them as available) · watchable now: ${watchable.length} (free or in a live recommended playlist)`;
   const stillOpen = [freeSeries.length ? `${freeSeries.length} free series` : null, visiblePlaylists.length ? plural(visiblePlaylists.length, "live recommended playlist") : null].filter(Boolean);
   if (restricted) head.unshift(`EiFlix RESTRICTED — participant ${status.customerstatus}, last journey ${basisName || status.lastcompletedjourney || "none"}; restart the journey to regain access` +
     (stillOpen.length ? ` (still open in the app: ${stillOpen.join(", ")})` : ""));
@@ -248,6 +259,8 @@ function project(raw, opts = {}) {
       lockedTiers: locked.map((t) => ({ tierid: t.tierid, name: t.name, eligibilitymessage: t.eligibilitymessage })),
       eligibleSeriesNames: eligible.map((s) => s.name),
       freeSeriesNames: freeSeries.map((s) => s.name), // open to everyone, also while restricted
+      // N2: list only these to the participant; lockedWhileRestricted = her tier series she cannot open until active again
+      watchableNowNames: watchable.map((s) => s.name), lockedWhileRestrictedNames: lockedNow.map((s) => s.name),
       openWhileRestricted: restricted ? { freeSeries: freeSeries.map((s) => s.name), livePlaylists: visiblePlaylists.map((p) => p.title || p.playlistid) } : null,
       seriesInProgress: inProg.map((s) => ({ name: s.name, watched: s.watchedEpisodes, completed: s.completedEpisodes, total: s.totalEpisodes, averageProgressPct: s.averageProgressPct, nextEpisode: s.nextEpisode })),
       allTimeCompletedSeries: raw.allTime ? {
@@ -318,7 +331,7 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "eiflixAccess",
-  description: "What EiFlix content the participant can watch and why: current tier vs the tier the rules give (mismatch flag), every tier rule evaluated for them (big level / consumed products), locked tiers with their eligibility message, every eligible series with episodes watched / completed / not started (accessBy tier, or free = series.type free, open to everyone in the app also while restricted — summary.freeSeriesNames / openWhileRestricted), raw viewing rows, and recommended playlists with expiry (isExpired, daysLeft by IST day) and whether the app shows them (playlistsShownInApp / playlistsHiddenByAppDateWindow). A correct_tier action warns that saving a tier rule re-runs everyone without B!G levels. Read-only — never changes the tier.",
+  description: "What EiFlix content the participant can watch and why: current tier vs the tier the rules give (mismatch flag), every tier rule evaluated for them (big level / consumed products), locked tiers with their eligibility message, every eligible series with episodes watched / completed / not started (accessBy tier, or free = series.type free, open to everyone in the app also while restricted — summary.freeSeriesNames / openWhileRestricted), raw viewing rows, and recommended playlists with expiry (isExpired, daysLeft by IST day) and whether the app shows them (playlistsShownInApp / playlistsHiddenByAppDateWindow). A correct_tier action warns that saving a tier rule re-runs everyone without B!G levels. N2: each series has watchableNow (free, or in a recommended playlist the app shows, or a held tier while customerstatus is active) and lockedWhileRestricted; summary.watchableNowNames is the ONLY list to give a non-active participant — never list lockedWhileRestrictedNames as available. Read-only — never changes the tier.",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
   sources: [C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.SERIES.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.EPISODES.name, C.RECOMMENDED_PLAYLIST.name, C.JOURNEY.name, C.PRODUCTS.name, C.BIG_LEVEL.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),

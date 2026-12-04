@@ -8,6 +8,16 @@
  * journeystatus vocabulary (CF): initiated | ongoing | completed. Product status (participantsproduct, as the CF writes
  * it): null -> not_started | initiated (activated, delivery not started) | ongoing | completed. "ready" is a DELIVERABLE
  * status, never a product status. Any other value is counted under `other` so it stays visible.
+ *
+ * N1 (#11956, 2026-12-04): summary.extension — can / did the team extend app access?
+ *   - CF subscriptionend_JourneystatusUpdate (participantmetadata.js:1051-1075, daily 00:05 IST) marks an initiated /
+ *     ongoing journey "completed" once subscriptionend passes -> customerstatus leaves "active" -> EiFlix tier content
+ *     is locked (episode.dart:91-108); recommended playlists and free series stay open.
+ *   - The only extension screen: Angular Participant Intelligence -> "Extend subscription"
+ *     (participant-intelligence.component.ts:1838-1853): adds N months to subscriptionend (or sets a date), sets
+ *     journeystatus "ongoing", writes extendreason, and copies the doc as it was into `subscription extend log`.
+ *   - It makes her "active" again only under the customerstatus rule (participantmetadata.js:363-374): exactly one
+ *     live journey and NO completed / cancelled journey — otherwise customerstatus stays "none" and EiFlix stays locked.
  */
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
@@ -99,6 +109,39 @@ function approvalOf(pjp, names) {
   if (!lead) return { status: "sales_lead_missing", initialpaymentapproved: null };
   const v = lead.initialpaymentapproved;
   return { status: v === true ? "approved" : v === false ? "pending" : "not_set", initialpaymentapproved: typeof v === "boolean" ? v : null };
+}
+
+/** N1: the journey an extension would apply to, whether one was applied, and whether it would make her active. */
+function extensionOf(pjps, logs, pmd, now) {
+  const rows = (pjps || []).filter((j) => normalizeStatus(j.journeystatus) !== "cancelled" && j.subscriptionend);
+  if (!rows.length) return null;
+  const endMs = (j) => new Date(toIso(j.subscriptionend)).getTime();
+  const live = rows.filter((j) => ACTIVE_JOURNEY_STATUS.has(normalizeStatus(j.journeystatus)));
+  const target = (live.length ? live : rows).slice().sort((a, b) => endMs(b) - endMs(a))[0];
+  const end = toIso(target.subscriptionend), expired = endMs(target) < now.getTime();
+  const status = normalizeStatus(target.journeystatus);
+  const mine = (logs || []).filter((l) => (l.docid ?? l.participantjourneyproductid) === target.id);
+  const others = (pjps || []).filter((j) => j.id !== target.id);
+  const blocking = others.filter((j) => ["completed", "cancelled"].includes(normalizeStatus(j.journeystatus))).length;
+  const otherLive = others.filter((j) => ACTIVE_JOURNEY_STATUS.has(normalizeStatus(j.journeystatus))).length;
+  const wouldBeActive = blocking === 0 && otherLive === 0;
+  const active = pmd?.customerstatus === "active";
+  const applied = !!target.extendreason || mine.length > 0;
+  const why = wouldBeActive ? null : `she has ${blocking} other completed / cancelled and ${otherLive} other live journey(s), so customerstatus stays "none" after an extension and EiFlix tier content stays locked`;
+  let teamAction;
+  if (!expired && active) teamAction = `subscription runs until ${toDay(end)} and she is active — no extension needed for app access; check the specific series / playlist instead`;
+  else if (applied && active) teamAction = `extension applied (reason: ${target.extendreason ?? "see log"}) — access active until ${toDay(end)}`;
+  else teamAction = `extension needs approval; apply it in Participant Intelligence → Extend subscription (adds months to the end date, sets the journey ongoing); tell her only after customerstatus shows active` + (why ? ` — WARNING: ${why}` : "");
+  return {
+    participantjourneyproductid: target.id, journeyref: refPath(target.journeyref), journeystatus: status, subscriptionend: end, expired,
+    completedAfterEnd: expired && status === "completed", // the daily expiry job marks it completed (inferred from timing)
+    customerstatus: pmd?.customerstatus ?? null,
+    applied, extendreason: target.extendreason ?? null,
+    previousEnds: mine.map((l) => toIso(l.subscriptionend)).filter(Boolean).sort(), // the log has no date of its own
+    wouldBeActiveAfterExtension: wouldBeActive, notActiveReason: why,
+    where: "Angular Participant Intelligence → Extend subscription",
+    teamAction,
+  };
 }
 
 function projectJourney(pjp, enrollments, names, pmd, linked, now) {
@@ -283,6 +326,11 @@ function project(raw, opts = {}) {
   head += ` · ${pc.headlinePart}`;
   // #11713: the app's onboarding lock, from ALL her journey purchase docs (not the since / limit window)
   const onboarding = onboardingLockOf(raw.pjps, raw.onboardingConfigs);
+  // N1: extension path (summary.extension)
+  const extension = extensionOf(raw.pjps, raw.extendLogs, pmd, now);
+  if (extension && (extension.expired || status.isActive === false)) {
+    head += ` · subscription ${extension.expired ? `ended ${toDay(extension.subscriptionend)}` : `until ${toDay(extension.subscriptionend)}`}; extension ${extension.applied ? `applied (${extension.extendreason ?? "logged"})` : "none on record"}${extension.wouldBeActiveAfterExtension ? "" : " — an extension would NOT make her active"}`;
+  }
   if (onboarding.locked) head += ` · APP LOCKED in journey onboarding (orientationstatus ${onboarding.orientationstatus ?? "not set"}) — she sees only the onboarding screens until she completes them in the app`;
   if (eligible.basisJourney) {
     head += !eligible.configured ? ` · no add-ons / upgrades configured for ${eligible.basisJourney.name || eligible.basisJourney.journeyid}`
@@ -301,6 +349,7 @@ function project(raw, opts = {}) {
       customerstatus: pmd?.customerstatus ?? null, onboarded: a ? a.onboarded : null,
       orientationstatus: a ? a.orientationstatus : null,
       onboardingLocked: onboarding.locked, onboarding,
+      extension, // N1: can / did the team extend app access (Participant Intelligence → Extend subscription)
       // same rule as eiflixAccess / contentLookup: customerstatus !== "active" -> not active, EiFlix restricted
       participant: status, eiflixRestricted: status.isActive === false,
       planEventMismatch: mismatch.map((p) => ({ participantproductid: p.participantproductid, productname: p.productname, status: p.status, planMonth: p.planMonth, eventMonth: p.eventMonth, eventname: p.deliveryDate?.eventname ?? null })),
@@ -326,11 +375,12 @@ function project(raw, opts = {}) {
 const EMPTY = "No journey purchase on record for this profile.";
 
 async function load(profileid, opts = {}, ctx = {}) {
-  const [pmd, pjps, psps, big] = await Promise.all([
+  const [pmd, pjps, psps, big, extendLogs] = await Promise.all([
     docById(C.PMD, profileid),
     docsOf(C.PJP, (c) => c.where("profileid", "==", profileid)),
     docsOf(C.PSP, (c) => c.where("profileid", "==", profileid)),
     loadBigRaw(profileid, ctx.participant?.uid || null, ctx.participant || null),
+    docsOf(C.SUBSCRIPTION_EXTEND_LOG, (c) => c.where("profileid", "==", profileid)).catch(() => []), // N1
   ]);
   if (!pjps.length && !psps.length) {
     // no purchase, but participant metadata / sales leads / B!G markers can still say which program and why B!G
@@ -355,15 +405,15 @@ async function load(profileid, opts = {}, ctx = {}) {
     docsOf(C.PRODUCTS).catch(() => []),
     single ? docsOf(C.JOURNEY_ONBOARDING_DETAIL, (c) => c.where("journeyref", "==", single.journeyref)).catch(() => undefined) : undefined,
   ]);
-  return project({ pmd, pjps, psps, names, catalog: { journeys, products }, big, onboardingConfigs }, opts);
+  return project({ pmd, pjps, psps, names, catalog: { journeys, products }, big, onboardingConfigs, extendLogs }, opts);
 }
 
 module.exports = Object.freeze({
   name: "purchase",
-  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. Each add-on carries `product` = its delivery facts (mode, startsAtEvent for Event / Installation Event Mode, deliveryplanning, selfbooking, unlimited, deliverytypeIds); products store no goal and no delivery time (goalAndDurationInData false), so fit to a career goal or a deadline is a team judgment. Each product also carries its dates on the shared rule: planMonth (tentativestart), deliveryDate (eventref), planMatchesEvent and effectiveDelivery (event dates when approved for an event, else the plan month); summary.participant / eiflixRestricted (customerstatus !== active). summary.onboardingLocked / onboarding = is the APP locked in the journey onboarding screens (app rule: exactly one journey purchase, journeystatus null or initiated, orientationstatus not completed / cancelled, journeyonboardingdetail configured for the journey — conditions and failed listed; only the in-app button completes it); each journey carries orientationstatus. summary.journeyFamily = the program (journey.atcmodel: B!G | LYL | uP! | CPM | … of activejourney, else the active purchase, else lastcompletedjourney). summary.programCheck = why they look / hear B!G: every B!G marker (B!G active / last journey, B!G purchase, B!G cohort, B!G invitations, arena participation, B!G-titled emails / push) with what it does, the sales record (salesleads, allow-listed fields only): soldProgram (new / upgrade / downgrade, approved / pending / rejected, applied or not), salesVsSystem match | mismatch | unknown, downgradeRequests (pending = not rejected, not applied), the Watson (finance) program: watsonProgram (current live journey purchase from the Watson endpoint, program from its label), watsonVsSystem / watsonVsSales and programsCompared { system, sales, watson, allAgree }, and verdict big_journey_assigned | non_big_with_big_markers | no_big_markers | unknown_program with nextStep — use for 'I am X, not B!G, but I get B!G messages / my journey shows B!G'. NOT for amounts paid or EMI (use finance), WhatsApp (use communication) or the delivery steps of the running product (use activeProduct).",
+  description: "Every journey the participant bought (active first): subscription window and status, package, and the products in it with enrollment status (not_started | initiated | ongoing | completed; anything else counted as other). Also summary.eligibleProducts: the add-ons and journey upgrades configured on their journey (journey.addonproducts / journeyupgrades — no eligibility rules exist), which ones they already hold and which they can still add. Each add-on carries `product` = its delivery facts (mode, startsAtEvent for Event / Installation Event Mode, deliveryplanning, selfbooking, unlimited, deliverytypeIds); products store no goal and no delivery time (goalAndDurationInData false), so fit to a career goal or a deadline is a team judgment. Each product also carries its dates on the shared rule: planMonth (tentativestart), deliveryDate (eventref), planMatchesEvent and effectiveDelivery (event dates when approved for an event, else the plan month); summary.participant / eiflixRestricted (customerstatus !== active). summary.onboardingLocked / onboarding = is the APP locked in the journey onboarding screens (app rule: exactly one journey purchase, journeystatus null or initiated, orientationstatus not completed / cancelled, journeyonboardingdetail configured for the journey — conditions and failed listed; only the in-app button completes it); each journey carries orientationstatus. summary.journeyFamily = the program (journey.atcmodel: B!G | LYL | uP! | CPM | … of activejourney, else the active purchase, else lastcompletedjourney). summary.programCheck = why they look / hear B!G: every B!G marker (B!G active / last journey, B!G purchase, B!G cohort, B!G invitations, arena participation, B!G-titled emails / push) with what it does, the sales record (salesleads, allow-listed fields only): soldProgram (new / upgrade / downgrade, approved / pending / rejected, applied or not), salesVsSystem match | mismatch | unknown, downgradeRequests (pending = not rejected, not applied), the Watson (finance) program: watsonProgram (current live journey purchase from the Watson endpoint, program from its label), watsonVsSystem / watsonVsSales and programsCompared { system, sales, watson, allAgree }, and verdict big_journey_assigned | non_big_with_big_markers | no_big_markers | unknown_program with nextStep — use for 'I am X, not B!G, but I get B!G messages / my journey shows B!G'. NOT for amounts paid or EMI (use finance), WhatsApp (use communication) or the delivery steps of the running product (use activeProduct). N1: summary.extension — the journey an app-access extension applies to, its subscription end, whether an extension was applied (extendreason / subscription extend log), whether it would make her active again (customerstatus rule: one live journey, no completed / cancelled ones) and the teamAction (Participant Intelligence → Extend subscription; never confirm an extension before customerstatus shows active).",
   input_schema: PARTICIPANT_INPUT_SCHEMA,
-  sources: [C.PMD.name, C.PJP.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name, C.SALES_LEADS.name, C.EVENT_COLLECTION.name, C.QUEUE_GENERATION.name,
+  sources: [C.PMD.name, C.PJP.name, C.SUBSCRIPTION_EXTEND_LOG.name, C.PSP.name, C.JOURNEY.name, C.PRODUCTS.name, C.PACKAGE.name, C.SALES_LEADS.name, C.EVENT_COLLECTION.name, C.QUEUE_GENERATION.name,
     C.BIG_COHORTS.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.ARENA_EVENTS.name, C.EMAIL_ARCHIVE.name, C.NOTIFICATION_RECORD.name, C.JOURNEY_ONBOARDING_DETAIL.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
-  load, project, productFactsOf, onboardingLockOf, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, familyOfDoc, JOURNEY_FAMILIES, ATCMODEL_FAMILY,
+  load, project, extensionOf, productFactsOf, onboardingLockOf, ACTIVE_JOURNEY_STATUS, eligibleProductsOf, journeyFamilyOf, familyOfDoc, JOURNEY_FAMILIES, ATCMODEL_FAMILY,
 });
