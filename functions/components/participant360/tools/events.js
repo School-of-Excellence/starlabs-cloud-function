@@ -49,13 +49,32 @@ toDay,
  *     requests cannot be approved there and stay "requested".
  * Tier and mode are NOT eligibility criteria in the event config (journey, cohort, customer status, consumption only).
  */
+/**
+ * K2: what the participant ASKED for and from where (Flutter writes):
+ *   - Master Calendar (mastercalendar.dart :825-888) saves ctatype "confirmparticipation", or "addon" / "upgrade" /
+ *     "continuity" from the locked-event sheet (:3214-3450), and initiatedfrom "app";
+ *   - EventPlanning (eventPlanning.dart :1391-1447) saves neither ctatype nor initiatedfrom nor participantproductid.
+ * Neither the Product Funnel nor any Cloud Function reads ctatype — the funnel re-derives the bucket from eligibility.
+ */
+const CTA = { confirmparticipation: "participation", addon: "addon", upgrade: "upgrade", continuity: "continuity" };
+function requestOriginOf(r) {
+  const cta = r.ctatype != null ? String(r.ctatype).trim().toLowerCase() : null;
+  const requestedAs = cta ? CTA[cta] ?? cta : null;
+  const missingFields = ["ctatype", "initiatedfrom", "participantproductid"].filter((k) => r[k] == null || r[k] === "");
+  const screen = cta ? "Master Calendar" + (["addon", "upgrade", "continuity"].includes(requestedAs) ? " (locked event: " + requestedAs + ")" : "")
+    : r.initiatedfrom ? null : "probably EventPlanning (no ctatype / initiatedfrom)";
+  return { ctatype: r.ctatype ?? null, requestedAs, initiatedfrom: r.initiatedfrom ?? null, screen, missingFields,
+    note: "ctatype is not read by the Product Funnel or any Cloud Function — the team sees the eligibility bucket, not what she asked for" };
+}
+
 const DAY_MS = 86_400_000;
 const NO_TIER_MODE = "tier and mode are not eligibility criteria in the event config (journey, cohort, active / non active, product consumption only)";
 
 function approvalOf(r, part, who, now) {
   const created = toMs(r.doccreateddate);
   const daysPending = created != null ? Math.max(0, Math.floor((now.getTime() - created) / DAY_MS)) : null;
-  const base = { daysPending, raisedAt: toIso(r.doccreateddate), arenaeventid: refId(r.arenaeventid) ?? null, partTitle: part?.title ?? null, criteriaNote: NO_TIER_MODE };
+  const requestedAs = requestOriginOf(r).requestedAs;
+  const base = { daysPending, raisedAt: toIso(r.doccreateddate), arenaeventid: refId(r.arenaeventid) ?? null, partTitle: part?.title ?? null, criteriaNote: NO_TIER_MODE, requestedAs };
   if (r.status !== "requested") return { ...base, onApprovalScreen: false, approvable: false, eligibility: null, inActiveQueue: null, ownsProduct: null, blocker: "status_spelling", teamAction: `status is "${r.status}", not "requested" — the Product Funnel does not list it; the team must fix the request status` };
   if (!r.arenaeventid) return { ...base, onApprovalScreen: false, approvable: false, eligibility: null, inActiveQueue: null, ownsProduct: null, blocker: "no_arenaeventid", teamAction: "request has no event part (arenaeventid) — it never appears on the Product Funnel; the events team must link or approve it by hand" };
   if (!part) return { ...base, onApprovalScreen: false, approvable: false, eligibility: null, inActiveQueue: null, ownsProduct: null, blocker: "part_missing", teamAction: "the event part this request points to does not exist — the events team must check the event" };
@@ -69,7 +88,9 @@ function approvalOf(r, part, who, now) {
     : inQueue ? "already active in this event's queue — the Product Funnel leaves the request out of every bucket; check the queue token with the events team"
       : el.verdict === "eligible" ? "eligible but does not hold the part's product (not started) — cannot be approved until the product is assigned"
         : `${el.verdict.replace("_", " ")} — cannot be approved on the Product Funnel as configured (${el.reasons.join("; ")}); the team explains how to become eligible`;
-  return { ...base, onApprovalScreen: true, approvable, eligibility: { verdict: el.verdict, reasons: el.reasons, checks: el.checks, configured: el.config.configured }, inActiveQueue: inQueue, ownsProduct: owns, blocker, teamAction };
+  // K2: she asked as addon / upgrade / continuity — does the eligibility verdict agree?
+  const askedMatchesVerdict = ["addon", "upgrade", "continuity"].includes(requestedAs) ? requestedAs === el.verdict : null;
+  return { ...base, askedMatchesVerdict, onApprovalScreen: true, approvable, eligibility: { verdict: el.verdict, reasons: el.reasons, checks: el.checks, configured: el.config.configured }, inActiveQueue: inQueue, ownsProduct: owns, blocker, teamAction };
 }
 
 const NORM = { requested: "requested", request: "requested", pending: "requested", approved: "approved", approve: "approved", accepted: "approved", attended: "approved", unattended: "approved", rejected: "rejected", reject: "rejected", declined: "rejected", cancelled: "cancelled", canceled: "cancelled", revoked: "revoked" };
@@ -211,7 +232,9 @@ function projectRequest(r, ctx, now) {
     isGoing: norm === "approved" && attendance === "pending",
     statusDates: r.eventdate && typeof r.eventdate === "object" ? Object.fromEntries(Object.entries(r.eventdate).map(([k, v]) => [k, toIso(v)])) : null,
     delivery: { ...delivery, deliveryDate: delivery.linked ? { start, end } : null },
-    doccreateddate: toIso(r.doccreateddate), initiatedfrom: r.initiatedfrom ?? null, deliveryref: refPath(r.deliveryRef ?? r.deliveryref),
+    doccreateddate: toIso(r.doccreateddate), initiatedfrom: r.initiatedfrom ?? null,
+    requestOrigin: requestOriginOf(r), // K2: what she asked for (ctatype) and from which screen
+    deliveryref: refPath(r.deliveryRef ?? r.deliveryref),
     eticket: { eligible: et ? et.eligible !== false : false, issued: et ? et.issued === true || !!et.qr || !!et.ticketid : false, qr: et ? et.qr ?? et.ticketid ?? null : null },
     zone, // her zone at this event: submitted by the team, else derived from her cohorts (see zoneOf)
     invitation: inv ? { status: inv.status ?? null, expirydate: toIso(inv.expirydate), created: toIso(inv.created) } : null,
@@ -279,6 +302,7 @@ function project(raw, opts = {}) {
   const day = (iso) => toDay(iso) ?? "?"; // IST day
   const pending = all.filter((i) => i.approval).map((i) => ({ requestid: i.requestid, eventname: i.eventname, partTitle: i.approval.partTitle, start_date: i.start_date,
     raisedAt: i.approval.raisedAt, daysPending: i.approval.daysPending, onApprovalScreen: i.approval.onApprovalScreen, verdict: i.approval.eligibility?.verdict ?? null,
+    requestedAs: i.approval.requestedAs, askedMatchesVerdict: i.approval.askedMatchesVerdict ?? null, screen: i.requestOrigin.screen, missingFields: i.requestOrigin.missingFields,
     approvable: i.approval.approvable, blocker: i.approval.blocker, teamAction: i.approval.teamAction }));
   return envelope({
     now,
@@ -289,7 +313,7 @@ function project(raw, opts = {}) {
           (nextDelivery ? ` · next event delivery: ${nextDelivery.eventname || nextDelivery.eventref} ${day(nextDelivery.start_date)}–${day(nextDelivery.end_date)}` : openLinked.length ? " · no upcoming event delivery" : "") +
           (overNotCompleted.length ? ` · ${overNotCompleted.length} event ${overNotCompleted.length === 1 ? "delivery" : "deliveries"} over, deliverable not completed: ${overNotCompleted.map((i) => `${i.eventname || i.eventref} ended ${day(i.end_date)} (${i.attendanceLabel})`).join(", ")}` : "") +
           (notMarked.length ? ` · ${notMarked.length} approved, attendance not marked — do not say "attended"` : "") +
-          (pending.length ? ` · PENDING: ${pending.map((p) => `${p.eventname || p.requestid}${p.partTitle && p.partTitle !== p.eventname ? ` / ${p.partTitle}` : ""} ${p.daysPending ?? "?"}d — ${p.approvable ? "eligible, approvable" : `NOT approvable (${p.blocker})`}`).join(", ")}` : "")
+          (pending.length ? ` · PENDING: ${pending.map((p) => `${p.eventname || p.requestid}${p.partTitle && p.partTitle !== p.eventname ? ` / ${p.partTitle}` : ""} ${p.daysPending ?? "?"}d${p.requestedAs && p.requestedAs !== "participation" ? ` (asked as ${p.requestedAs})` : ""} — ${p.approvable ? "eligible, approvable" : `NOT approvable (${p.blocker})`}`).join(", ")}` : "")
         : "No event participation on record for this profile.",
       nextEventId: next ? refId(next.eventref) : null, nextEventName: next?.eventname ?? null, nextEventKind: next?.eventKind ?? null, nextEventStart: next?.start_date ?? null, nextEventStatus: next?.status_norm ?? null,
       nextEventZone: next?.zone ?? null, // { status: submitted | derived | conflict | not_in_any_zone | no_zones, zonename, … }
@@ -362,7 +386,7 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "events",
-  description: "All live-event and big-event participation: requested / approved / rejected / cancelled / revoked (product cancelled — never going or next), going, attendance from the request status only (attended | unattended, also attendance_state no_show; an approved event that has ended without it is 'approved, attendance not marked' — never say 'attended' then; attendedAt from the statuslog 'attended' mark), the product delivery each request belongs to (the deliverable whose fileref holds the request; in an event delivery NOW = that deliverable is ongoing AND the event has not ended) and the next event-based delivery with its date (the linked event's start / end; only an event that has not ended — summary.eventDelivery.overNotCompleted lists linked deliveries whose event is over but not completed), events attended per product (participant metadata.productevent), e-ticket, her zone at each event (zone.status submitted = assigned by the team in Zone Management; derived = from her B!G cohort, not submitted yet; conflict = her cohorts sit in several zones, the team must pick; not_in_any_zone; no_zones), B!G invitation and arena participation; for every pending (requested) request `approval` + summary.pendingRequests: daysPending, whether the team sees it on the Product Funnel (needs arenaeventid and status exactly 'requested'), the part's eligibility verdict (eligible / upgrade / addon / continuity / not_eligible + reasons), inActiveQueue, ownsProduct, approvable (eligible, holds the product, not in the queue — only these can be approved), blocker and teamAction; tier and mode are not eligibility criteria; summary.cohorts = her B!G cohorts (name, cohort event) — no rule gates Evolution Mapping videos by cohort or segment. Filter kind=live|big.",
+  description: "All live-event and big-event participation: requested / approved / rejected / cancelled / revoked (product cancelled — never going or next), going, attendance from the request status only (attended | unattended, also attendance_state no_show; an approved event that has ended without it is 'approved, attendance not marked' — never say 'attended' then; attendedAt from the statuslog 'attended' mark), the product delivery each request belongs to (the deliverable whose fileref holds the request; in an event delivery NOW = that deliverable is ongoing AND the event has not ended) and the next event-based delivery with its date (the linked event's start / end; only an event that has not ended — summary.eventDelivery.overNotCompleted lists linked deliveries whose event is over but not completed), events attended per product (participant metadata.productevent), e-ticket, her zone at each event (zone.status submitted = assigned by the team in Zone Management; derived = from her B!G cohort, not submitted yet; conflict = her cohorts sit in several zones, the team must pick; not_in_any_zone; no_zones), B!G invitation and arena participation; for every pending (requested) request `approval` + summary.pendingRequests: daysPending, whether the team sees it on the Product Funnel (needs arenaeventid and status exactly 'requested'), the part's eligibility verdict (eligible / upgrade / addon / continuity / not_eligible + reasons), inActiveQueue, ownsProduct, approvable (eligible, holds the product, not in the queue — only these can be approved), blocker and teamAction; tier and mode are not eligibility criteria; summary.cohorts = her B!G cohorts (name, cohort event) — no rule gates Evolution Mapping videos by cohort or segment. K2: each request has requestOrigin {ctatype, requestedAs participation | addon | upgrade | continuity (what she asked for on the Master Calendar), initiatedfrom, screen, missingFields} — the Product Funnel never reads ctatype; pending requests carry requestedAs and askedMatchesVerdict. Filter kind=live|big.",
   input_schema: withFilter("kind", { type: "string", enum: ["live", "big"] }),
   sources: [C.PMD.name, C.EVENT_REQUEST.name, C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.EVENT_ZONES.name, C.EVENT_PARTICIPANT_ZONES.name, C.BIG_COHORTS.name, C.ETICKET.name, C.ETICKET_LOG.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.PSP.name, C.DELIVERABLES.name, C.QUEUE_TOKEN.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
