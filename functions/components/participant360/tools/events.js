@@ -29,6 +29,8 @@
  *  - attendedAt = the latest statuslog entry with status "attended" (updatedon, approve screen), else eventdate.attended.
  */
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
+const { evaluatePart } = require("../eventEligibility");
+const { loadParticipant } = require("./calendar");
 const {
   withFilter, envelope, emptyEnvelope, parseOptions,
   toIso, toMs, daysUntil, refId, refPath, normalizeStatus, plural, newestFirst, sinceFilter, tally, tallyText,
@@ -36,6 +38,40 @@ toDay,
 } = require("../envelope");
 
 // raw `status` also carries the attendance outcome (attended | unattended); both normalise to status_norm "approved".
+/**
+ * K1 (#12108): can the team approve a pending request right now? Mirrors the Angular Product Funnel
+ * (Events/event-participation-confirmations/product-funnel.component.ts), the only approval screen:
+ *   - lists requests by arenaeventid == the part's docid and status exactly "requested" (:527-528, :582) — a request
+ *     without arenaeventid (or with another spelling of the status) is never shown to the team;
+ *   - approvable only when isEligible (participantBucket === "eligibile" AND not active in the event's queue, :639)
+ *     AND the participant holds the part's product not started (participantproductid from owners, :1004);
+ *   - participantBucket (:719-760) = eventEligibility.evaluatePart. upgrade / addon / continuity / not_eligible
+ *     requests cannot be approved there and stay "requested".
+ * Tier and mode are NOT eligibility criteria in the event config (journey, cohort, customer status, consumption only).
+ */
+const DAY_MS = 86_400_000;
+const NO_TIER_MODE = "tier and mode are not eligibility criteria in the event config (journey, cohort, active / non active, product consumption only)";
+
+function approvalOf(r, part, who, now) {
+  const created = toMs(r.doccreateddate);
+  const daysPending = created != null ? Math.max(0, Math.floor((now.getTime() - created) / DAY_MS)) : null;
+  const base = { daysPending, raisedAt: toIso(r.doccreateddate), arenaeventid: refId(r.arenaeventid) ?? null, partTitle: part?.title ?? null, criteriaNote: NO_TIER_MODE };
+  if (r.status !== "requested") return { ...base, onApprovalScreen: false, approvable: false, eligibility: null, inActiveQueue: null, ownsProduct: null, blocker: "status_spelling", teamAction: `status is "${r.status}", not "requested" — the Product Funnel does not list it; the team must fix the request status` };
+  if (!r.arenaeventid) return { ...base, onApprovalScreen: false, approvable: false, eligibility: null, inActiveQueue: null, ownsProduct: null, blocker: "no_arenaeventid", teamAction: "request has no event part (arenaeventid) — it never appears on the Product Funnel; the events team must link or approve it by hand" };
+  if (!part) return { ...base, onApprovalScreen: false, approvable: false, eligibility: null, inActiveQueue: null, ownsProduct: null, blocker: "part_missing", teamAction: "the event part this request points to does not exist — the events team must check the event" };
+  if (!who) return { ...base, onApprovalScreen: true, approvable: null, eligibility: null, inActiveQueue: null, ownsProduct: null, blocker: "unknown", teamAction: "eligibility could not be computed" };
+  const inQueue = who.activeEventIds?.has(refId(part.eventref)) ?? false;
+  const el = evaluatePart(part, { ...who, activeInQueue: inQueue });
+  const owns = el.checks?.isOwner ?? false;
+  const approvable = el.verdict === "eligible" && !inQueue && owns;
+  const blocker = approvable ? null : inQueue ? "in_active_queue" : el.verdict !== "eligible" ? el.verdict : "no_product";
+  const teamAction = approvable ? "eligible and approvable — approve on the Product Funnel (event participation confirmations → this part), then share the confirmation and event dates"
+    : inQueue ? "already active in this event's queue — the Product Funnel leaves the request out of every bucket; check the queue token with the events team"
+      : el.verdict === "eligible" ? "eligible but does not hold the part's product (not started) — cannot be approved until the product is assigned"
+        : `${el.verdict.replace("_", " ")} — cannot be approved on the Product Funnel as configured (${el.reasons.join("; ")}); the team explains how to become eligible`;
+  return { ...base, onApprovalScreen: true, approvable, eligibility: { verdict: el.verdict, reasons: el.reasons, checks: el.checks, configured: el.config.configured }, inActiveQueue: inQueue, ownsProduct: owns, blocker, teamAction };
+}
+
 const NORM = { requested: "requested", request: "requested", pending: "requested", approved: "approved", approve: "approved", accepted: "approved", attended: "approved", unattended: "approved", rejected: "rejected", reject: "rejected", declined: "rejected", cancelled: "cancelled", canceled: "cancelled", revoked: "revoked" };
 // not going and never "next": rejected / cancelled requests and revoked ones (product-funnel: product cancelled)
 const CLOSED = new Set(["rejected", "cancelled", "revoked"]);
@@ -179,6 +215,8 @@ function projectRequest(r, ctx, now) {
     eticket: { eligible: et ? et.eligible !== false : false, issued: et ? et.issued === true || !!et.qr || !!et.ticketid : false, qr: et ? et.qr ?? et.ticketid ?? null : null },
     zone, // her zone at this event: submitted by the team, else derived from her cohorts (see zoneOf)
     invitation: inv ? { status: inv.status ?? null, expirydate: toIso(inv.expirydate), created: toIso(inv.created) } : null,
+    // K1: pending requests — can the team approve it now (Product Funnel rules)?
+    approval: norm === "requested" ? approvalOf(r, ae, ctx.who, now) : null,
     arena: ar ? { queueid: refId(ar.queueid), pairingmode: ar.pairingmode ?? null, stagerole: Array.isArray(ar.stagerole) ? ar.stagerole : [], status: ar.status ?? null, liveassignmentstatus: ar.liveassignmentstatus ?? null } : null,
   };
 }
@@ -211,7 +249,7 @@ function project(raw, opts = {}) {
   const myCohortIds = new Set((raw.cohorts || []).flatMap((c) => [c.docid, c.id]).filter(Boolean).map(String));
   const ctx = { names, eticket: raw.eticket || [], invitations: raw.invitations || [], arenas: raw.arenas || [], zones: raw.zones || [],
     scans: raw.scans || [], psps: raw.psps || [], deliverables: raw.deliverables || [], productevent: raw.pmd?.productevent,
-    participantZones: raw.participantZones || [], myCohortIds };
+    participantZones: raw.participantZones || [], myCohortIds, who: raw.participant || null };
   const all = newestFirst((raw.requests || []).map((r) => projectRequest(r, ctx, now)), "start_date");
   let items = kindFilter ? all.filter((i) => i.eventKind === kindFilter) : all;
   const total = items.length;
@@ -239,6 +277,9 @@ function project(raw, opts = {}) {
   const mismatch = all.filter((i) => (i.attendance === "attended") !== (i.attendedPerMetadata === true) && i.attendedPerMetadata != null);
 
   const day = (iso) => toDay(iso) ?? "?"; // IST day
+  const pending = all.filter((i) => i.approval).map((i) => ({ requestid: i.requestid, eventname: i.eventname, partTitle: i.approval.partTitle, start_date: i.start_date,
+    raisedAt: i.approval.raisedAt, daysPending: i.approval.daysPending, onApprovalScreen: i.approval.onApprovalScreen, verdict: i.approval.eligibility?.verdict ?? null,
+    approvable: i.approval.approvable, blocker: i.approval.blocker, teamAction: i.approval.teamAction }));
   return envelope({
     now,
     summary: {
@@ -247,7 +288,8 @@ function project(raw, opts = {}) {
           (inNow.length ? ` · IN EVENT DELIVERY NOW: ${inNow.map((i) => i.eventname || i.eventref).join(", ")}` : "") +
           (nextDelivery ? ` · next event delivery: ${nextDelivery.eventname || nextDelivery.eventref} ${day(nextDelivery.start_date)}–${day(nextDelivery.end_date)}` : openLinked.length ? " · no upcoming event delivery" : "") +
           (overNotCompleted.length ? ` · ${overNotCompleted.length} event ${overNotCompleted.length === 1 ? "delivery" : "deliveries"} over, deliverable not completed: ${overNotCompleted.map((i) => `${i.eventname || i.eventref} ended ${day(i.end_date)} (${i.attendanceLabel})`).join(", ")}` : "") +
-          (notMarked.length ? ` · ${notMarked.length} approved, attendance not marked — do not say "attended"` : "")
+          (notMarked.length ? ` · ${notMarked.length} approved, attendance not marked — do not say "attended"` : "") +
+          (pending.length ? ` · PENDING: ${pending.map((p) => `${p.eventname || p.requestid}${p.partTitle && p.partTitle !== p.eventname ? ` / ${p.partTitle}` : ""} ${p.daysPending ?? "?"}d — ${p.approvable ? "eligible, approvable" : `NOT approvable (${p.blocker})`}`).join(", ")}` : "")
         : "No event participation on record for this profile.",
       nextEventId: next ? refId(next.eventref) : null, nextEventName: next?.eventname ?? null, nextEventKind: next?.eventKind ?? null, nextEventStart: next?.start_date ?? null, nextEventStatus: next?.status_norm ?? null,
       nextEventZone: next?.zone ?? null, // { status: submitted | derived | conflict | not_in_any_zone | no_zones, zonename, … }
@@ -265,6 +307,8 @@ function project(raw, opts = {}) {
       cohorts: cohortsOf(raw.cohorts, names), // E2: B!G cohorts holding her (big cohorts.participantidlist)
       productEvents, // participant metadata.productevent: events attended per product
       metadataMismatch: mismatch.map((i) => ({ requestid: i.requestid, eventname: i.eventname, status: i.status, attendedPerMetadata: i.attendedPerMetadata })),
+      // K1: pending requests and whether the team can approve them now; tier / mode are not criteria
+      pendingRequests: pending, eligibilityCriteriaNote: NO_TIER_MODE,
     },
     counts: {
       total, live: all.filter((i) => i.eventKind === "live").length, big: all.filter((i) => i.eventKind === "big").length,
@@ -272,6 +316,7 @@ function project(raw, opts = {}) {
       going: all.filter((i) => i.isGoing).length, attended: ta.attended || 0, unattended: ta.unattended || 0, pending: ta.pending || 0,
       notMarked: ta.not_marked || 0, inEventDeliveryNow: inNow.length, eventDeliveriesOverNotCompleted: overNotCompleted.length,
       invitations: (raw.invitations || []).length, cohorts: (raw.cohorts || []).length,
+      pendingRequests: pending.length, pendingApprovable: pending.filter((p) => p.approvable).length,
     },
     items,
   });
@@ -302,20 +347,24 @@ async function load(profileid, opts = {}) {
   const uniqRefs = [...new Map(eventRefs.map((r) => [refPath(r) ?? String(r), r])).values()];
   const refChunks = [];
   for (let i = 0; i < uniqRefs.length; i += 30) refChunks.push(uniqRefs.slice(i, i + 30));
+  const partDocsNeeded = requests.some((r) => NORM[normalizeStatus(r.status)] === "requested");
   const [names, zones] = await Promise.all([
     getAllByRef([...eventRefs, ...requests.map((r) => r.productref), ...arenaPaths, ...peProducts, ...cohorts.map((c) => c.eventref).filter(Boolean)]),
     Promise.all(refChunks.map((ch) => docsOf(C.EVENT_ZONES, (c) => c.where("eventref", "in", ch)).catch(() => []))).then((r) => r.flat()),
   ]);
   // event zones carry cohorts[] (not participants): her zone is the submitted one (event participant zones), else the
   // zone whose cohorts[] holds one of her B!G cohorts — zoneOf()
-  return project({ pmd, requests, names, eticket, invitations, arenas, zones, scans, psps, deliverables, participantZones, cohorts }, opts);
+  // K1: the eligibility rule needs metadata, products, queue tokens and the configured cohorts' members (calendar's loader)
+  const participant = partDocsNeeded
+    ? await loadParticipant(profileid, arenaPaths.map((p) => names.get(p)).filter(Boolean)).catch(() => null) : null;
+  return project({ pmd, requests, names, eticket, invitations, arenas, zones, scans, psps, deliverables, participantZones, cohorts, participant }, opts);
 }
 
 module.exports = Object.freeze({
   name: "events",
-  description: "All live-event and big-event participation: requested / approved / rejected / cancelled / revoked (product cancelled — never going or next), going, attendance from the request status only (attended | unattended, also attendance_state no_show; an approved event that has ended without it is 'approved, attendance not marked' — never say 'attended' then; attendedAt from the statuslog 'attended' mark), the product delivery each request belongs to (the deliverable whose fileref holds the request; in an event delivery NOW = that deliverable is ongoing AND the event has not ended) and the next event-based delivery with its date (the linked event's start / end; only an event that has not ended — summary.eventDelivery.overNotCompleted lists linked deliveries whose event is over but not completed), events attended per product (participant metadata.productevent), e-ticket, her zone at each event (zone.status submitted = assigned by the team in Zone Management; derived = from her B!G cohort, not submitted yet; conflict = her cohorts sit in several zones, the team must pick; not_in_any_zone; no_zones), B!G invitation and arena participation; summary.cohorts = her B!G cohorts (name, cohort event) — no rule gates Evolution Mapping videos by cohort or segment. Filter kind=live|big.",
+  description: "All live-event and big-event participation: requested / approved / rejected / cancelled / revoked (product cancelled — never going or next), going, attendance from the request status only (attended | unattended, also attendance_state no_show; an approved event that has ended without it is 'approved, attendance not marked' — never say 'attended' then; attendedAt from the statuslog 'attended' mark), the product delivery each request belongs to (the deliverable whose fileref holds the request; in an event delivery NOW = that deliverable is ongoing AND the event has not ended) and the next event-based delivery with its date (the linked event's start / end; only an event that has not ended — summary.eventDelivery.overNotCompleted lists linked deliveries whose event is over but not completed), events attended per product (participant metadata.productevent), e-ticket, her zone at each event (zone.status submitted = assigned by the team in Zone Management; derived = from her B!G cohort, not submitted yet; conflict = her cohorts sit in several zones, the team must pick; not_in_any_zone; no_zones), B!G invitation and arena participation; for every pending (requested) request `approval` + summary.pendingRequests: daysPending, whether the team sees it on the Product Funnel (needs arenaeventid and status exactly 'requested'), the part's eligibility verdict (eligible / upgrade / addon / continuity / not_eligible + reasons), inActiveQueue, ownsProduct, approvable (eligible, holds the product, not in the queue — only these can be approved), blocker and teamAction; tier and mode are not eligibility criteria; summary.cohorts = her B!G cohorts (name, cohort event) — no rule gates Evolution Mapping videos by cohort or segment. Filter kind=live|big.",
   input_schema: withFilter("kind", { type: "string", enum: ["live", "big"] }),
-  sources: [C.PMD.name, C.EVENT_REQUEST.name, C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.EVENT_ZONES.name, C.EVENT_PARTICIPANT_ZONES.name, C.BIG_COHORTS.name, C.ETICKET.name, C.ETICKET_LOG.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.PSP.name, C.DELIVERABLES.name],
+  sources: [C.PMD.name, C.EVENT_REQUEST.name, C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.EVENT_ZONES.name, C.EVENT_PARTICIPANT_ZONES.name, C.BIG_COHORTS.name, C.ETICKET.name, C.ETICKET_LOG.name, C.BIG_INVITATION.name, C.ARENA_PARTICIPANT.name, C.PSP.name, C.DELIVERABLES.name, C.QUEUE_TOKEN.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
   load, project, eventKind, attendanceOf, deliveryOf, zoneOf, cohortsOf,
 });

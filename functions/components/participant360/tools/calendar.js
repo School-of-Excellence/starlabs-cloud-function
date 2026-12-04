@@ -212,5 +212,5 @@ module.exports = Object.freeze({
   }),
   sources: [C.EVENT_COLLECTION.name, C.ARENA_EVENTS.name, C.WORKSHOP_CALENDAR.name, C.QUEUE_GENERATION.name, C.NEW_USER_TAGS.name, C.PRODUCTS.name, C.PROFILE.name, C.PMD.name, C.PSP.name, C.BIG_COHORTS.name, C.QUEUE_TOKEN.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, KINDS, untilMsOf,
+  load, project, KINDS, untilMsOf, loadParticipant,
 });
