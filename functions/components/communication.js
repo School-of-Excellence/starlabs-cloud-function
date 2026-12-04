@@ -4991,8 +4991,10 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
     }
   });
 
-  // A&H affiliate (2026-12-04): a workshop form filled by a user who signed up through an affiliate link is sent to
-  // SalesCRM (POST /v1/forms, the CRM's "EiFlix-funnel" key). Production only: the key is the live CRM's.
+  // Forms sent to SalesCRM (POST /v1/forms, the CRM's "EiFlix-funnel" key). Production only: the key is the live CRM's.
+  //  1. A form whose formid is in classify/formstocrm `formsid`: sent for EVERY user, workshop form or not.
+  //  2. A workshop form (workshopref set) of a user who signed up through an A&H affiliate link: profileid in
+  //     new_user_data, whose `affiliate` map has a code (2026-12-04).
   const SALESCRM_EIFLIX_FORMS_KEY = defineSecret("SALESCRM_EIFLIX_FORMS_KEY");
   const SALESCRM_FORMS_URL = "https://us-central1-salesleadcrm.cloudfunctions.net/crmApi/v1/forms";
 
@@ -5005,22 +5007,36 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
     return String(value);
   }
 
-  async function sendAffiliateFormToCrm(docid, data) {
+  async function sendFormToCrm(docid, data) {
     if (!commonService.production) return;
-    // 1. The user's profile id is in new_user_data.
     const profileid = data["profileid"];
     if (!profileid) return;
-    const userSnap = await admin.firestore().collection("new_user_data").doc(profileid).get();
-    if (!userSnap.exists) return;
-    const user = userSnap.data();
-    // 2. The user came from an affiliate: the `affiliate` map has the code.
-    const affiliate = user["affiliate"];
-    if (!affiliate || typeof affiliate !== "object" || !affiliate["code"]) return;
-    // 3. Send the form.
+    const db = admin.firestore();
+    let profile = null;
+    let why = null;
+    // 1. The formid is in classify/formstocrm `formsid`: every user (profile_data, else new_user_data).
+    const list = await db.collection("classify").doc("formstocrm").get();
+    const formsid = list.exists && Array.isArray(list.data()["formsid"]) ? list.data()["formsid"].map((id) => String(id).trim()) : [];
+    if (data["formid"] != null && formsid.includes(String(data["formid"]).trim())) {
+      profile = await getProfileData(profileid);
+      why = "formstocrm";
+    } else if (data["workshopref"] != null) {
+      // 2. A workshop form: the profile id is in new_user_data and its `affiliate` map has the code.
+      const userSnap = await db.collection("new_user_data").doc(profileid).get();
+      const affiliate = userSnap.exists ? userSnap.data()["affiliate"] : null;
+      if (affiliate && typeof affiliate === "object" && affiliate["code"]) {
+        profile = userSnap.data();
+        why = affiliate["code"];
+      }
+    }
+    if (!profile) return;
+    // profile_data has `number` + `countrycode`, new_user_data `phonenumber` + `countryCode`.
+    const number = profile["number"] ?? profile["phonenumber"];
+    const code = String(profile["countrycode"] || profile["countryCode"] || "+91").trim();
     const body = {
-      email: user["email"] || null,
-      name: user["name"] || null,
-      phone: user["phonenumber"] ? `${user["countryCode"] || "+91"} ${user["phonenumber"]}` : null,
+      email: profile["email"] || null,
+      name: profile["name"] || null,
+      phone: number ? `${code.startsWith("+") ? code : `+${code}`} ${String(number).trim()}` : null,
       formname: data["formname"] || null,
       formid: data["formid"] != null ? String(data["formid"]) : null,
       submissionid: docid,
@@ -5034,20 +5050,21 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
       timeout: 15000,
       validateStatus: () => true,
     });
-    console.log(`sendAffiliateFormToCrm: form ${docid} (${affiliate["code"]}) -> SalesCRM ${res.status}`, JSON.stringify(res.data).slice(0, 500));
+    console.log(`sendFormToCrm: form ${docid} (${why}) -> SalesCRM ${res.status}`, JSON.stringify(res.data).slice(0, 500));
   }
 
   exports.workshopFormsSubmission = onDocumentCreated({document: "formsByClient/{docid}", database: "firestore-forms", secrets: [SALESCRM_EIFLIX_FORMS_KEY]}, async (document) => {
     var snapshot = document.data;
     var data = snapshot.data();
+    // SalesCRM first: a form listed in classify/formstocrm goes there even when it is not a workshop form.
+    try {
+      await sendFormToCrm(snapshot.id, data);
+    } catch (e) {
+      console.error("sendFormToCrm failed:", e.message);
+    }
     if (data["workshopref"] == null) {
       console.log("workshopref is null or doesn't exist, skipping function execution");
       return;
-    }
-    try {
-      await sendAffiliateFormToCrm(snapshot.id, data);
-    } catch (e) {
-      console.error("sendAffiliateFormToCrm failed:", e.message);
     }
     var docid = data["docid"];
     var formname = data["formname"];
