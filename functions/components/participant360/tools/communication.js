@@ -10,6 +10,12 @@
  *   notificationrecord — push audit; profileid[] array-contains                     -> matched on profileid
  *   notifications/{uid}/logs — in-app inbox, subcollection keyed by Firebase uid    -> matched on uid
  *   FCM_token          — devices (profile_ref == profile_data/{profileid})
+ *   wati archive       — C1: one doc per WhatsApp send (profileid[] array-contains): her status from sent[] / failed[] /
+ *                        communicationhold[] (numbers stored WITHOUT country code; numbermap number -> profileid)
+ *   supportdesk/{uid}/messages — C2: "Broadcast in Breakthroughs" (Angular participants-analytics / participant-intelligence)
+ *   clientissue/{ticket}/messages — C2: support chat replies on her tickets (clientid = profileid)
+ *   email archive by address — C3: rows with no profileid (sign-up OTP: profileid [null]) matched on emailid[]
+ *   coverage           — C4: known sends that are NOT recorded anywhere (so "nothing on record" is never "nothing sent")
  * Statuses beyond sent/failed (delivered / read / opened / clicked) exist only where a provider
  * webhook writes them back; they are read if present and never invented.
  */
@@ -20,6 +26,27 @@ const {
   toIso, refId, normalizeStatus, plural, newestFirst, sinceFilter, tally, tallyText,
 toDay,
 } = require("../envelope");
+
+/**
+ * C4 (2026-12-04): sends found in the Angular + Cloud Functions code that leave no record this tool can read
+ * (read-only code survey). Listed so a reply never says "nothing was sent" when the send simply isn't recorded.
+ */
+const COVERAGE = Object.freeze({
+  notRecorded: Object.freeze([
+    { what: "workshop progress messages (workshop / engagement / new-user dashboards, recommended playlists, participant intelligence)", channel: "email + whatsapp", where: "CF workshopprogressmessage(v2): direct Postmark, raw WATI call, no archive" },
+    { what: "workshop Q&A push", channel: "push", where: "CF workshopQandA: direct FCM, no notificationrecord / inbox" },
+    { what: "welcome email after sign-up verification", channel: "email", where: "CF verifyEmailOTPNewUsers: direct Postmark (archive call commented out)" },
+    { what: "studio chat push (dynamic studio)", channel: "push", where: "Angular sendPushMessage: legacy FCM API from the browser, no record (API retired — likely not delivered)" },
+    { what: "evolution wishlist email to family contacts", channel: "email", where: "CF evolutionFamilyWishlistOnWrite: direct Postmark" },
+    { what: "manual messages by staff (wa.me / mailto links, copied Zoom links, copied phone / email)", channel: "whatsapp / email", where: "outside the system" },
+  ]),
+  partlyRecorded: Object.freeze([
+    { what: "workshop enrolment, workshop auto-messages, EiFlix ads, welcome WhatsApp", channel: "whatsapp", where: "raw call to the eventwati WATI server — only in wati logs if that server's webhook is set" },
+    { what: "B!G assignment updates", channel: "whatsapp", where: "CF updateBigParticipantsAssignment: raw WATI call, no archive" },
+  ]),
+  notSentAtAll: Object.freeze(["e-ticket approval (no trigger on arena e-ticket)"]),
+  note: "absence of a message here is not proof it was not sent when the topic is in notRecorded / partlyRecorded",
+});
 
 const first = (...vals) => vals.find((v) => v != null && v !== "") ?? null;
 const digits = (s) => String(s || "").replace(/\D/g, "");
@@ -67,7 +94,7 @@ function projectEmail(d, events = []) {
     kind: "email", id: d.id, title: first(d.subject, d.broadcastname, d.templatename, d.templateid), message: null,
     broadcastname: first(d.broadcastname), emailid: first(d.emailid, d.email, d.to, d.Recipient), sentAt: toIso(first(d.date, d.sentAt, d.created, d.time, d.ReceivedAt)),
     status, statusAt, templateid: first(d.templateid, d.postmarktemplateid), events: mine.length,
-    createdby: d.createdby ?? null, attachments: Array.isArray(d.attachments) ? d.attachments.map((a) => (typeof a === "string" ? a : a?.name ?? a?.filename ?? null)).filter(Boolean) : [],
+    matchedBy: d._matchedBy ?? "profileid", createdby: d.createdby ?? null, attachments: Array.isArray(d.attachments) ? d.attachments.map((a) => (typeof a === "string" ? a : a?.name ?? a?.filename ?? null)).filter(Boolean) : [],
   };
 }
 
@@ -105,6 +132,47 @@ function projectInApp(d) {
   };
 }
 
+/** C1: her status in one wati archive doc (held / sent / failed / pending / unknown). */
+function watiArchiveStatus(d, profileid, phone) {
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  if (arr(d.communicationhold).map(String).includes(profileid)) return "held";
+  const map = d.numbermap && typeof d.numbermap === "object" ? d.numbermap : {};
+  const mine = new Set(Object.keys(map).filter((n) => refId(map[n]) === profileid || map[n] === profileid).map(digits));
+  if (phone) for (const n of arr(d.numbers)) { const x = digits(n); if (x.length >= 8 && (phone === x || phone.endsWith(x))) mine.add(x); }
+  const hit = (list) => arr(list).some((n) => { const x = digits(n); return x && [...mine].some((m) => m && (x === m || x.endsWith(m) || m.endsWith(x))); });
+  if (hit(d.failed)) return "failed";
+  if (hit(d.sent)) return "sent";
+  const st = normalizeStatus(d.status);
+  if (["created", "queued", "scheduled"].includes(st)) return "pending";
+  if (st === "sent" && !Array.isArray(d.sent) && !Array.isArray(d.failed)) return "sent"; // automated helper: sent at create
+  return "unknown";
+}
+
+function projectWatiArchive(d, profileid, phone) {
+  return {
+    kind: "whatsapp", source: "wati archive", id: d.id, title: first(d.watitemplateid, d.templateData?.elementName, d.broadcastname), message: null,
+    broadcastname: first(d.broadcastname), sentAt: toIso(first(d.sentAt, d.date, d.queuedAt)), status: watiArchiveStatus(d, profileid, phone),
+    archiveStatus: d.status ?? null, statusAt: null, workshopTitle: d.workshopTitle ?? null, type: d.type ?? null, landingpage: null,
+  };
+}
+
+/** C2: a "Broadcast in Breakthroughs" message (supportdesk/{uid}/messages) sent by staff. */
+function projectSupportDesk(d) {
+  const read = Array.isArray(d.read_by) && d.read_by.includes("user");
+  return {
+    kind: "inApp", source: "supportdesk", id: d.id, title: "Breakthroughs message", message: d.message ?? null,
+    sentAt: toIso(first(d.time, d.date)), status: read ? "seen" : "unseen", statusAt: null, buttonlink: d.buttonlink ?? null, landingpage: null,
+  };
+}
+
+/** C2: a staff reply in a support ticket chat (clientissue/{ticket}/messages). */
+function projectTicketMessage(m, ticket) {
+  return {
+    kind: "supportChat", source: "clientissue messages", id: m.id, title: `Ticket ${ticket.issueno ?? ticket.id}`, message: m.message ?? null,
+    sentAt: toIso(first(m.time, m.date)), status: "sent", statusAt: null, ticketid: ticket.id, issueno: ticket.issueno ?? null, landingpage: null,
+  };
+}
+
 function projectDevice(d) {
   return { FCM_id: d.FCM_id ? String(d.FCM_id).slice(0, 8) + "…" : null, device_os: d.device_os ?? null, active: d.active === true, last_modified: toIso(d.last_modified) };
 }
@@ -115,9 +183,13 @@ function project(raw, opts = {}) {
   const channel = opts.channel ? String(opts.channel) : null;
   const events = raw.emailEvents || [];
   const emails = (raw.emailArchive || []).length ? raw.emailArchive.map((d) => projectEmail(d, events)) : (raw.email || []).length ? raw.email.map((d) => projectEmail(d, events)) : emailsFromEvents(events);
+  const phone = digits(raw.phone);
   const all = newestFirst([
-    ...(raw.wati || []).map(projectWati), ...emails,
+    ...(raw.wati || []).map((d) => ({ ...projectWati(d), source: "wati logs" })), ...(raw.watiArchive || []).map((d) => projectWatiArchive(d, raw.profileid, phone)),
+    ...emails,
     ...(raw.push || []).map((d) => projectPush(d, raw.profileid)), ...(raw.inApp || []).map(projectInApp),
+    ...(raw.supportDesk || []).map(projectSupportDesk),
+    ...(raw.ticketMessages || []).map(({ m, t }) => projectTicketMessage(m, t)),
   ], "sentAt");
   let items = channel ? all.filter((i) => i.kind === channel) : all;
   const total = items.length;
@@ -133,12 +205,18 @@ function project(raw, opts = {}) {
         : "No communication on record for this profile.",
       lastSentAt: all[0]?.sentAt ?? null, lastChannel: all[0]?.kind ?? null, lastTitle: all[0]?.title ?? null, lastFailedAt: lastFailed?.sentAt ?? null,
       activeDevices: devices.filter((d) => d.active).length, devices,
+      // C1: wati logs = provider webhook events (by phone), wati archive = the send itself (by profileid) — same send can show in both
+      whatsappSources: { watiLogs: all.filter((i) => i.source === "wati logs").length, watiArchive: all.filter((i) => i.source === "wati archive").length },
+      // C3: emails found only by address (no profileid on the archive row, e.g. sign-up OTP)
+      emailsMatchedByAddress: emails.filter((e) => e.matchedBy === "email").length,
+      coverage: COVERAGE,
     },
     counts: {
       total, whatsapp: byKind.whatsapp || 0, email: byKind.email || 0, push: byKind.push || 0, inApp: byKind.inApp || 0,
       sent: all.filter((i) => i.status !== "failed").length, delivered: byStatus.delivered || 0, read: byStatus.read || 0, opened: byStatus.opened || 0, clicked: byStatus.clicked || 0,
       // in-app: seen + unseen (seen was not counted before, so the status counts did not add up)
       failed: byStatus.failed || 0, seen: byStatus.seen || 0, unseen: byStatus.unseen || 0,
+      supportChat: byKind.supportChat || 0, held: byStatus.held || 0, pending: byStatus.pending || 0,
     },
     items,
   });
@@ -148,7 +226,9 @@ async function load(profileid, opts = {}, ctx = {}) {
   const p = ctx.participant || {};
   const phone = digits(p.phone);
   const profileRef = col(C.PROFILE).doc(profileid);
-  const [wati, emailData, push, devices, inApp] = await Promise.all([
+  const safe = (q) => q.catch(() => []);
+  const emails = p.email ? [...new Set([String(p.email), String(p.email).toLowerCase()])] : [];
+  const [wati, emailData, push, devices, inApp, watiArchive, supportDesk, tickets, archiveByEmail] = await Promise.all([
     phone ? Promise.all([
       docsOf(C.WATI_LOGS, (c) => c.where("waId", "==", phone)),
       docsOf(C.WATI_LOGS, (c) => c.where("number", "==", phone)),
@@ -164,17 +244,36 @@ async function load(profileid, opts = {}, ctx = {}) {
       p.uid ? docsOf(C.FCM_TOKEN, (c) => c.where("uid", "==", p.uid)) : [],
     ]).then(([a, b]) => { const s = new Set(); return [...a, ...b].filter((x) => (s.has(x.id) ? false : s.add(x.id))); }),
     p.uid ? col(C.NOTIFICATIONS).doc(p.uid).collection("logs").orderBy("date", "desc").limit(200).get().then((s) => s.docs.map((d) => ({ id: d.id, ...d.data() }))).catch(() => []) : [],
+    // C1: the sends themselves (profileid[]), newest first, capped
+    safe(docsOf(C.WATI_ARCHIVE, (c) => c.where("profileid", "array-contains", profileid).orderBy("date", "desc").limit(200))
+      .catch(() => docsOf(C.WATI_ARCHIVE, (c) => c.where("profileid", "array-contains", profileid).limit(200)))),
+    // C2: Breakthroughs broadcasts in her support desk chat (staff messages only)
+    p.uid ? col(C.SUPPORTDESK).doc(p.uid).collection("messages").orderBy("time", "desc").limit(200).get()
+      .then((s) => s.docs.map((d) => ({ id: d.id, ...d.data() })).filter((m) => m.sender_uid !== p.uid)).catch(() => []) : [],
+    // C2: her support tickets (clientid as string or profile ref)
+    Promise.all([safe(docsOf(C.CLIENT_ISSUE, (c) => c.where("clientid", "==", profileid))), safe(docsOf(C.CLIENT_ISSUE, (c) => c.where("clientid", "==", profileRef)))])
+      .then(([a, b]) => [...new Map([...a, ...b].map((t) => [t.id, t])).values()]),
+    // C3: email archive rows by address (rows without her profileid)
+    Promise.all(emails.map((e) => safe(docsOf(C.EMAIL_ARCHIVE, (c) => c.where("emailid", "array-contains", e))))).then((r) => r.flat()),
   ]);
-  const { archive: emailArchive, events: emailEvents } = emailData;
-  if (!wati.length && !emailArchive.length && !emailEvents.length && !push.length && !inApp.length) return emptyEnvelope("No communication on record for this profile.", parseOptions(opts).now, { activeDevices: devices.filter((d) => d.active).length, devices: devices.map(projectDevice) });
-  return project({ wati, emailArchive, emailEvents, push, inApp, devices, profileid }, opts);
+  const recentTickets = [...tickets].sort((a, b) => String(toIso(b.reporteddate) || "").localeCompare(String(toIso(a.reporteddate) || ""))).slice(0, 20);
+  const ticketMessages = (await Promise.all(recentTickets.map((t) => col(C.CLIENT_ISSUE).doc(t.id).collection("messages").orderBy("time", "desc").limit(50).get()
+    .then((s) => s.docs.map((d) => ({ m: { id: d.id, ...d.data() }, t }))).catch(() => []))))
+    .flat().filter(({ m }) => m.sender_profileid !== profileid);
+  const { archive: byPid, events: emailEvents } = emailData;
+  const seen = new Set(byPid.map((d) => d.id));
+  const emailArchive = [...byPid, ...archiveByEmail.filter((d) => (seen.has(d.id) ? false : seen.add(d.id))).map((d) => ({ ...d, _matchedBy: "email" }))];
+  if (!wati.length && !watiArchive.length && !emailArchive.length && !emailEvents.length && !push.length && !inApp.length && !supportDesk.length && !ticketMessages.length) {
+    return emptyEnvelope("No communication on record for this profile (some sends are never recorded — see summary.coverage).", parseOptions(opts).now, { activeDevices: devices.filter((d) => d.active).length, devices: devices.map(projectDevice), coverage: COVERAGE });
+  }
+  return project({ wati, watiArchive, emailArchive, emailEvents, push, inApp, supportDesk, ticketMessages, devices, profileid, phone }, opts);
 }
 
 module.exports = Object.freeze({
   name: "communication",
-  description: "Every WhatsApp (WATI), email, push notification and in-app message sent to the participant with status (sent | delivered | read | opened | clicked | failed; in-app seen | unseen) and registered devices. Filter channel=whatsapp|email|push|inApp.",
-  input_schema: withFilter("channel", { type: "string", enum: ["whatsapp", "email", "push", "inApp"] }),
-  sources: [C.WATI_LOGS.name, C.EMAIL_ARCHIVE.name, C.EMAIL_LOGS.name, C.NOTIFICATION_RECORD.name, C.NOTIFICATIONS.name, C.FCM_TOKEN.name],
+  description: "Every WhatsApp (WATI), email, push notification, in-app message and support chat reply sent to the participant with status (sent | delivered | read | opened | clicked | failed | held (delivery on hold) | pending (queued / scheduled); in-app seen | unseen) and registered devices. WhatsApp from both wati logs (provider events by phone) and wati archive (the send itself, by profileid — same send can appear in both; item.source says which); in-app includes Breakthroughs broadcasts (supportdesk); supportChat = staff replies on her support tickets; emails also matched by address (sign-up OTP rows have no profileid, item.matchedBy). summary.coverage lists sends that are NEVER recorded (workshop progress messages, workshop Q&A push, welcome email, studio chat push, wishlist email, manual staff messages) and partly recorded ones — never say 'nothing was sent' about those topics. Filter channel=whatsapp|email|push|inApp|supportChat.",
+  input_schema: withFilter("channel", { type: "string", enum: ["whatsapp", "email", "push", "inApp", "supportChat"] }),
+  sources: [C.WATI_LOGS.name, C.WATI_ARCHIVE.name, C.EMAIL_ARCHIVE.name, C.EMAIL_LOGS.name, C.NOTIFICATION_RECORD.name, C.NOTIFICATIONS.name, C.SUPPORTDESK.name, C.CLIENT_ISSUE.name, C.FCM_TOKEN.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }, ctx),
-  load, project,
+  load, project, watiArchiveStatus, COVERAGE,
 });

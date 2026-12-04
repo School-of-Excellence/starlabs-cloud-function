@@ -188,6 +188,8 @@ const C = Object.freeze({
   WATI_LOGS: { db: "default", name: "wati logs" },
   EMAIL_LOGS: { db: "default", name: "email logs" },
   EMAIL_ARCHIVE: { db: "default", name: "email archive" },
+  WATI_ARCHIVE: { db: "default", name: "wati archive" }, // one doc per WhatsApp send/broadcast: profileid[], numbers, numbermap, sent[] / failed[], communicationhold[]
+  SUPPORTDESK: { db: "default", name: "supportdesk" }, // supportdesk/{uid}/messages — "Broadcast in Breakthroughs" (in-app chat)
   NOTIFICATION_RECORD: { db: "default", name: "notificationrecord" },
   NOTIFICATIONS: { db: "default", name: "notifications" }, // notifications/{uid}/logs/{id}
 
