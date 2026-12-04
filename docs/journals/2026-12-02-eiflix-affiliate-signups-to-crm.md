@@ -108,6 +108,19 @@ without `affiliate.crm`.
 **4. Re-buying the same workshop reuses the orderid.** The second payment updates the same CRM order (new
 `paymentid` and amount). Whether that earns again is the CRM's rule, not ours.
 
+## Workshop forms → SalesCRM (2026-12-04)
+
+In `workshopFormsSubmission` (`components/communication.js`), right after its `workshopref` check:
+`sendAffiliateFormToCrm` → if `new_user_data/{profileid}` exists and its `affiliate` map has a `code`, POST
+`https://us-central1-salesleadcrm.cloudfunctions.net/crmApi/v1/forms` with
+`{ email, name, phone, formname, formid, submissionid: <formsByClient doc id>, answers: [{ question: fieldname, answer }] }`
+and the CRM's "EiFlix-funnel" key (secret `SALESCRM_EIFLIX_FORMS_KEY`, set in `fir-sample-aae4a` only). Production
+only (`commonService.production`). One try, result logged (`sendAffiliateFormToCrm: form <id> (AH-…) -> SalesCRM <status>`);
+a CRM error never stops the Slack message. Deploy: `firebase deploy --only functions:workshopFormsSubmission --project
+fir-sample-aae4a`. **Every functions deploy of this codebase now needs that secret in the target project**, so set it
+(a placeholder is fine) in `starlabs-test` before deploying anything there. Local test:
+`functions/test/unit/workshop-forms-affiliate-crm.test.js` (7, gitignored).
+
 ## Files
 
 - **New:** `functions/components/eiflix-affiliate-crm.js` (both triggers, the body builders, the sender).

@@ -4991,12 +4991,63 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
     }
   });
 
-  exports.workshopFormsSubmission = onDocumentCreated({document: "formsByClient/{docid}", database: "firestore-forms"}, async (document) => {
+  // A&H affiliate (2026-12-04): a workshop form filled by a user who signed up through an affiliate link is sent to
+  // SalesCRM (POST /v1/forms, the CRM's "EiFlix-funnel" key). Production only: the key is the live CRM's.
+  const SALESCRM_EIFLIX_FORMS_KEY = defineSecret("SALESCRM_EIFLIX_FORMS_KEY");
+  const SALESCRM_FORMS_URL = "https://us-central1-salesleadcrm.cloudfunctions.net/crmApi/v1/forms";
+
+  // An answer as text. A date (Timestamp) is the day picked: the app stores local midnight, so +12 h in UTC is that day.
+  function crmAnswerText(value) {
+    if (value === undefined || value === null || value === "") return null;
+    if (typeof value.toDate === "function") return new Date(value.toDate().getTime() + 12 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    if (Array.isArray(value)) return value.map(crmAnswerText).filter((v) => v !== null).join(", ") || null;
+    if (typeof value === "object") return Object.entries(value).map(([k, v]) => `${k.trim()}: ${crmAnswerText(v) ?? ""}`).join(", ") || null;
+    return String(value);
+  }
+
+  async function sendAffiliateFormToCrm(docid, data) {
+    if (!commonService.production) return;
+    // 1. The user's profile id is in new_user_data.
+    const profileid = data["profileid"];
+    if (!profileid) return;
+    const userSnap = await admin.firestore().collection("new_user_data").doc(profileid).get();
+    if (!userSnap.exists) return;
+    const user = userSnap.data();
+    // 2. The user came from an affiliate: the `affiliate` map has the code.
+    const affiliate = user["affiliate"];
+    if (!affiliate || typeof affiliate !== "object" || !affiliate["code"]) return;
+    // 3. Send the form.
+    const body = {
+      email: user["email"] || null,
+      name: user["name"] || null,
+      phone: user["phonenumber"] ? `${user["countryCode"] || "+91"} ${user["phonenumber"]}` : null,
+      formname: data["formname"] || null,
+      formid: data["formid"] != null ? String(data["formid"]) : null,
+      submissionid: docid,
+      answers: (Array.isArray(data["formarray"]) ? data["formarray"] : [])
+        .filter((f) => f && f["fieldname"])
+        .map((f) => ({ question: String(f["fieldname"]).trim(), answer: crmAnswerText(f["value"]) }))
+        .slice(0, 100), // the CRM takes at most 100 answers
+    };
+    const res = await axios.post(SALESCRM_FORMS_URL, body, {
+      headers: { "Authorization": `Bearer ${SALESCRM_EIFLIX_FORMS_KEY.value()}`, "Content-Type": "application/json" },
+      timeout: 15000,
+      validateStatus: () => true,
+    });
+    console.log(`sendAffiliateFormToCrm: form ${docid} (${affiliate["code"]}) -> SalesCRM ${res.status}`, JSON.stringify(res.data).slice(0, 500));
+  }
+
+  exports.workshopFormsSubmission = onDocumentCreated({document: "formsByClient/{docid}", database: "firestore-forms", secrets: [SALESCRM_EIFLIX_FORMS_KEY]}, async (document) => {
     var snapshot = document.data;
     var data = snapshot.data();
     if (data["workshopref"] == null) {
       console.log("workshopref is null or doesn't exist, skipping function execution");
       return;
+    }
+    try {
+      await sendAffiliateFormToCrm(snapshot.id, data);
+    } catch (e) {
+      console.error("sendAffiliateFormToCrm failed:", e.message);
     }
     var docid = data["docid"];
     var formname = data["formname"];
