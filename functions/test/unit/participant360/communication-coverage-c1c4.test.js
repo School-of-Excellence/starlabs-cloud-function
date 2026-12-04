@@ -57,7 +57,7 @@ describe("C4 coverage", () => {
 });
 
 describe("load (fake Firestore): C1 + C2 + C3", () => {
-  test("archive by profileid, OTP email by address (no OTP leaked), supportdesk + ticket replies (own messages dropped)", async () => {
+  test("archive by profileid, OTP email by address (no OTP leaked), supportdesk + ticket replies (own messages kept as inbound — C5)", async () => {
     const seed = {
       "wati archive": { w1: arch({ sent: ["919876543210"] }), w2: arch({ profileid: ["Q"] }) },
       "email archive": {
@@ -72,7 +72,8 @@ describe("load (fake Firestore): C1 + C2 + C3", () => {
     installFirebaseMocks({ dbs: { default: makeFirestore(seed) } });
     const d = (await CM().load("P", { now: NOW }, { participant: { phone: "919876543210", email: "asha@x.com", uid: "U1" } })).data;
     const ids = d.items.map((i) => i.id).sort();
-    expect(ids).toEqual(["e1", "m1", "otp", "s1", "w1"]);
+    expect(ids).toEqual(["e1", "m1", "m2", "otp", "s1", "s2", "w1"]); // C5: her own messages kept as inbound
+    expect(d.items.filter((i) => i.direction === "inbound").map((i) => i.id).sort()).toEqual(["m2", "s2"]);
     expect(d.items.find((i) => i.id === "otp").matchedBy).toBe("email");
     expect(d.summary.emailsMatchedByAddress).toBe(1);
     expect(JSON.stringify(d)).not.toContain("482913");
