@@ -655,7 +655,7 @@ describe("contentLookup.project", () => {
   const MEGA = { id: "s_mega", _path: "series/s_mega", seriesName: "Mega Consultation Masterclass - July 2026", tier: [ref("tier/T_BIG")], sequence: [ref("episodes/e1"), ref("episodes/e2"), ref("episodes/e9")] };
   const CPM = { id: "s_cpm", _path: "series/s_cpm", seriesName: "CPM Jan'19", tier: [ref("tier/T_UP")], sequence: [ref("episodes/e5")] };
   const M1 = { id: "m1", _path: "buffermix archive/m1", title: "July 2026 - Mega Consultation Masterclass", eiflix: [ref("series/s_mega")], solarvoice: [], generalcontent: [], profileid: ["X", "Y"], expiredate: ts("2026-12-05T00:00:00Z") };
-  const docs = new Map([["series/s_mega", MEGA], ["series/s_cpm", CPM], ["episodes/e1", { title: "Ep1", duration: 600, videoUrl: "u1" }], ["episodes/e2", { title: "Ep2", videoUrl: "" }], ["episodes/e9", null], ["episodes/e5", { title: "Ep5", videoUrl: "u5" }]]);
+  const docs = new Map([["series/s_mega", MEGA], ["series/s_cpm", CPM], ["episodes/e1", { title: "Ep1", duration: 600, videoUrl: "u1", responsepublitio: { id: "p1" } }], ["episodes/e2", { title: "Ep2", videoUrl: "" }], ["episodes/e9", null], ["episodes/e5", { title: "Ep5", videoUrl: "u5", responsepublitio: { id: "p5" } }]]);
   const base = (over = {}) => ({ profileid: "P", pmd: { activejourney: "ftm", consumedproducts: ["cpm"], tier: ["T_UP"] }, rules, tiers, bigLevels: [], series: [MEGA, CPM], masters: [M1], myPlaylists: [], docs,
     analytics: [{ videoid: "e1", totaltimespend: 600, logdate: ts("2026-09-01T00:00:00Z") }], ...over });
 
@@ -668,9 +668,9 @@ describe("contentLookup.project", () => {
     expect(s).toMatchObject({ eligibleNow: false, eligibleWithExpectedTier: false, progress: { totalItems: 3, watched: 1, completed: 1, pct: 33 },
       howToUnlock: [{ ruleid: "r_big", tiername: "BiG", by: "biglevel", met: false }],
       inPlaylists: [{ masterid: "m1", assigned: false, hasCopy: false, deleted: false, isExpired: false, daysLeft: 80 }] });
-    expect(s.configIssues.map((i) => i.code)).toEqual(["episode_no_video", "episode_missing"]);
+    expect(s.configIssues.map((i) => i.code)).toEqual(["episode_no_playable_url", "episode_missing"]); // P1: e2 has nothing the app can play
     expect(d.items[0]).toMatchObject({ assigned: false, participantCopies: 0, assignedCount: 2, contents: { eiflix: [{ path: "series/s_mega", name: MEGA.seriesName, exists: true }] }, configIssues: [] });
-    expect(d.summary.teamActions.map((a) => [a.action, a.id ?? null, a.code ?? null])).toEqual([["grant_playlist", "m1", null], ["fix_content_config", "s_mega", "episode_no_video"], ["fix_content_config", "s_mega", "episode_missing"]]);
+    expect(d.summary.teamActions.map((a) => [a.action, a.id ?? null, a.code ?? null])).toEqual([["grant_playlist", "m1", null], ["fix_content_config", "s_mega", "episode_no_playable_url"], ["fix_content_config", "s_mega", "episode_missing"]]);
     expect(d.summary.headline).toBe(`"${Q}": 2 matches — best masterPlaylist "July 2026 - Mega Consultation Masterclass" · access locked · unlocked by BiG · team actions: grant_playlist, fix_content_config`);
     // #11646: an existing curated playlist cannot take a new participant (copies are made only on create) -> new playlist
     const grant = d.summary.teamActions.find((a) => a.action === "grant_playlist");

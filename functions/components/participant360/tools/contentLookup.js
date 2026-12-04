@@ -26,6 +26,11 @@
  *     "exclusive" series need no tier, so series_no_tier is not raised for them.
  *   - restricted_inactive applies to tier access only: the app keeps a live recommended playlist and free series open
  *     for a non-active participant.
+ *
+ * P1 (#11975, 2026-12-04): episode hosting, the way the EiFlix player picks the URL (episodePlayer.dart:505-512 — same
+ * rule as workshop lessons, workshopVideos.playbackOf): responsepublitio -> Publitio HLS (.m3u8), else the episode
+ * `url` (plain file), else nothing. series.playback counts them; configIssues episode_no_playable_url (nothing to play)
+ * and episode_not_hls (plain-file fallback, can buffer). `videoUrl` is the upload source, not what the app plays.
  */
 const { C, docsOf, docById, getAllByRef, stripHidden } = require("../collection");
 const {
@@ -36,6 +41,7 @@ const {
 // statusOf (participant status + the inactive restriction rule) is shared with eiflixAccess
 const { validityOf, appViewOf } = require("./recommendation");
 const P = require("../progress");
+const { playbackOf } = require("./workshopVideos");
 // replies use the IST day the admin picked, never the UTC ISO slice (validityOf / istDayOf)
 const { istDayOf } = require("../delivery");
 const { evaluateTiers, statusOf, TIER_FIX_WHERE, TIER_FIX_HOW } = require("./eiflixAccess");
@@ -89,10 +95,29 @@ function seriesIssues(s, docs, tiers) {
   if (!seq.length) issues.push({ code: "series_no_episodes", detail: "Series has no episodes." });
   for (const id of seq) {
     const e = docs.get(`episodes/${id}`);
-    if (e === null) issues.push({ code: "episode_missing", detail: `Episode ${id} in the series does not exist.` });
-    else if (e && !e.videoUrl) issues.push({ code: "episode_no_video", detail: `Episode ${e.title || id} has no video URL.` });
+    if (e === null) { issues.push({ code: "episode_missing", detail: `Episode ${id} in the series does not exist.` }); continue; }
+    if (!e) continue;
+    // P1: what the app plays (not videoUrl, which is only the upload source)
+    const pb = playbackOf(e);
+    if (pb.playsAs === "none") issues.push({ code: "episode_no_playable_url", episodeid: id, detail: `Episode ${e.title || id} has no Publitio HLS and no url — the app has nothing to play${pb.sourceFileSet ? " (source file uploaded: re-convert to HLS)" : " (no source file either)"}.` });
+    else if (pb.playsAs === "mp4_fallback") issues.push({ code: "episode_not_hls", episodeid: id, detail: `Episode ${e.title || id} is not converted to HLS — the app plays the plain file, which can buffer${pb.hlsRetry === "skipped" ? " (the HLS retry job skips it: convertedtohls is not false)" : ""}.` });
   }
   return issues;
+}
+
+/** P1: per-series hosting counts over its episodes (fetched docs only). */
+function playbackSummaryOf(s, docs) {
+  const out = { episodes: 0, hls: 0, mp4Fallback: 0, none: 0, missing: 0, notFetched: 0 };
+  for (const id of (Array.isArray(s.sequence) ? s.sequence : []).map(refId).filter(Boolean)) {
+    out.episodes++;
+    const e = docs.get(`episodes/${id}`);
+    if (e === null) { out.missing++; continue; }
+    if (e === undefined) { out.notFetched++; continue; }
+    const k = playbackOf(e).playsAs;
+    if (k === "hls") out.hls++; else if (k === "mp4_fallback") out.mp4Fallback++; else out.none++;
+  }
+  out.verdict = !out.episodes ? "no_episodes" : out.none + out.missing === out.episodes ? "nothing_plays" : out.none + out.missing > 0 ? "some_episodes_broken" : out.mp4Fallback > 0 ? "some_not_hls" : out.notFetched ? "unknown" : "all_hls";
+  return out;
 }
 
 /**
@@ -184,6 +209,7 @@ function project(raw, opts = {}) {
       eligibleWithExpectedTier: unlockedBy.some((u) => u.expected),
       unlockedBy, howToUnlock, inPlaylists: playlistsContaining(sPath),
       progress: progressOf(leavesOf("eiflix", sPath, docs), ctx), completedAllTime: completedSeries.has(s.id),
+      playback: playbackSummaryOf(s, docs), // P1: how its episodes are hosted (what the app plays)
       configIssues: seriesIssues(s, docs, tiers),
     };
   });
@@ -297,6 +323,8 @@ function project(raw, opts = {}) {
         (access === "free_series" ? ` · free series "${byFree[0].name}" — open to everyone in the app` : "") +
         (restricted ? ` (would be ${accessIfActive} if active) · participant ${status.customerstatus ?? "not active"}, last journey ${status.lastcompletedjourney ?? "none"} — restart the journey to regain access` : "") +
         (access === "locked" && seriesItems[0] ? ` · unlocked by ${seriesItems[0].unlockedBy.map((u) => u.name).join(", ") || "no tier"}` : "") +
+        (best.kind === "series" && best.playback && !["all_hls", "unknown"].includes(best.playback.verdict)
+          ? ` · hosting: ${best.playback.verdict.replace(/_/g, " ")} (${best.playback.none + best.playback.missing} of ${best.playback.episodes} episodes cannot play, ${best.playback.mp4Fallback} not HLS)` : "") +
         (teamActions.length ? ` · team actions: ${[...new Set(teamActions.map((a) => a.action))].join(", ")}` : "");
 
   const items = all.slice(0, limit);
@@ -363,9 +391,9 @@ async function load(profileid, opts = {}) {
 
 module.exports = Object.freeze({
   name: "contentLookup",
-  description: "Find EiFlix content BY NAME for a participant (contentName=…): every matching series (any tier) and curated playlist (master playlists by title or containing the series, and the participant's own copies). Says whether they can watch it IN THE APP (via_playlist_active = a copy the app shows: not deleted, dated within the last 2 months, expiry day not passed | free_series = series.type free, open to everyone | eligible_by_tier | assigned_not_copied | via_playlist_hidden_old_date = not expired but dated over 2 months ago so the app does not load it (recreate, extending does not help) | via_playlist_expired | locked | not_found; restricted_inactive when the participant is not active and access would come from a tier or an expired / missing playlist — a live playlist and free series stay open — with accessIfActive), expiresOnIst / lastDayIst (the app shows it through the picked day; the 2-month window can end first), which tier unlocks it and the rules to reach it, progress, expiry, and content setup problems (series without tier — not raised for free / exclusive series — or episodes, missing episodes, deleted or expired playlists, assignment not copied to the participant). Team actions are reported, never performed.",
+  description: "Find EiFlix content BY NAME for a participant (contentName=…): every matching series (any tier) and curated playlist (master playlists by title or containing the series, and the participant's own copies). Says whether they can watch it IN THE APP (via_playlist_active = a copy the app shows: not deleted, dated within the last 2 months, expiry day not passed | free_series = series.type free, open to everyone | eligible_by_tier | assigned_not_copied | via_playlist_hidden_old_date = not expired but dated over 2 months ago so the app does not load it (recreate, extending does not help) | via_playlist_expired | locked | not_found; restricted_inactive when the participant is not active and access would come from a tier or an expired / missing playlist — a live playlist and free series stay open — with accessIfActive), expiresOnIst / lastDayIst (the app shows it through the picked day; the 2-month window can end first), which tier unlocks it and the rules to reach it, progress, expiry, and content setup problems (series without tier — not raised for free / exclusive series — or episodes, missing episodes, deleted or expired playlists, assignment not copied to the participant). P1: each series has playback {episodes, hls, mp4Fallback, none, missing, verdict all_hls | some_not_hls | some_episodes_broken | nothing_plays} — what the EiFlix player can actually play (Publitio HLS, else the plain url); configIssues episode_no_playable_url / episode_not_hls. Use it to tell one broken video from an access block. Team actions are reported, never performed.",
   input_schema: withFilter("contentName", { type: "string", description: "Name (or part of it) of the series or playlist the participant asked for" }),
   sources: [C.SERIES.name, C.BUFFERMIX.name, C.RECOMMENDED_PLAYLIST.name, C.PMD.name, C.TIER_ACCESS.name, C.TIER.name, C.BIG_AGGREGATE_LEVEL.name, C.CONTENT_ANALYTICS.name, C.PARTICIPANT_CONTENT_ANALYTICS.name, C.SOLAR_VOICE_AUDIOS.name, C.EPISODES.name, C.SOLAR_VOICE_PLAYLIST.name, C.CONTENT_URLS.name, C.PRODUCTS.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, matchScore, seriesIssues, masterIssues, missingCopyTypes, statusOf,
+  load, project, matchScore, seriesIssues, playbackSummaryOf, masterIssues, missingCopyTypes, statusOf,
 });

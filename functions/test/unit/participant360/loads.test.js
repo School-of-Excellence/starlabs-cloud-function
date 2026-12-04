@@ -327,7 +327,7 @@ describe("tool.load() against the golden seed", () => {
     const d = okData(await tool("contentLookup").load(PID, { ...opts, contentName: "July 2026 Mega Consultation Masterclass" }));
     expect(d.summary).toMatchObject({ access: "via_playlist_active", expiresOn: "2026-12-05T00:00:00.000Z", unlockTiers: [{ tierid: "T9", name: "BiG", held: false }] });
     expect(d.items.find((i) => i.kind === "series")).toMatchObject({ id: "s9", eligibleNow: false, progress: { totalItems: 2, watched: 1 } });
-    expect(d.items.find((i) => i.kind === "series").configIssues.map((i) => i.code)).toEqual(["episode_no_video", "episode_missing"]); // golden ep1 has no videoUrl; epGone doesn't exist
+    expect(d.items.find((i) => i.kind === "series").configIssues.map((i) => i.code)).toEqual(["episode_no_playable_url", "episode_missing"]); // P1: golden ep1 has no Publitio id and no url; epGone doesn't exist
     expect(d.items.find((i) => i.kind === "masterPlaylist")).toMatchObject({ id: "m1", assigned: true, participantCopies: 1 });
   });
   test("contentLookup: no contentName -> empty envelope", async () => {

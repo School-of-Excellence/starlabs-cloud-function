@@ -26,6 +26,11 @@
  *
  * Privacy: no Crashlytics user fields, logs or breadcrumb params are read; installation ids are shortened; the
  * ticket's email / mobile / name and device names are never returned; personal-looking custom keys are dropped.
+ *
+ * P2 (#11975, 2026-12-04): the ticket's attachments. The app uploads screenshots / recordings to Storage and adds
+ * them to `files[]` { filename, filetype, fileurl, mediatype, filethumbnail } on the ticket doc and its first message
+ * (AppServices.uploadMedia :2007-2135, chatWidget.storeMediaToDatabase). The upload runs later from the phone, so a
+ * missing entry can also mean it never finished. Only counts and types are returned — never the file URL or name.
  */
 const B = require("../bigquery");
 const { C, col, docsOf } = require("../collection");
@@ -343,6 +348,7 @@ function project(raw, opts = {}) {
       (onOldBuild ? " · on an old build" : "")
     : `No crashes or app errors found for this participant since ${day(raw.sinceIso)}.`) +
     (match ? ` · complaint match: ${match.verdict}` : "") +
+    (match?.ticket?.attachments?.count ? ` · ticket has ${match.ticket.attachments.count} attachment(s) — read the error there` : match?.ticket?.attachments ? " · ticket has no attachment" : "") +
     (notes.length ? ` · ${notes.join(" · ")}` : "");
 
   return envelope({
@@ -365,6 +371,20 @@ function project(raw, opts = {}) {
   });
 }
 
+/** P2: attachments on the ticket — counts and types only (no URL / file name). */
+function attachmentsOf(t) {
+  const files = (Array.isArray(t?.files) ? t.files : []).filter((f) => f && typeof f === "object");
+  const kind = (f) => String(f.mediatype || "").toLowerCase() || (/^(png|jpe?g|gif|webp|heic)$/i.test(String(f.filetype || "")) ? "image" : /^(mp4|mov|3gp|mkv|webm)$/i.test(String(f.filetype || "")) ? "video" : "other");
+  const kinds = files.map(kind);
+  const images = kinds.filter((k) => k === "image").length, videos = kinds.filter((k) => k === "video").length;
+  return {
+    count: files.length, images, videos, other: files.length - images - videos,
+    teamAction: files.length
+      ? `open the ticket's ${files.length === 1 ? "attachment" : `${files.length} attachments`} (${images} image, ${videos} video) to read the error — the AI cannot see images; quote the error before diagnosing`
+      : "no attachment on the ticket (or its upload from the phone never finished) — ask for the exact error text and the video name",
+  };
+}
+
 /** clientissue ticket of THIS participant -> complaint fields. Never returns email / mobile / name. */
 async function loadTicket(profileid, ticketNo) {
   const n = Number(ticketNo);
@@ -372,7 +392,7 @@ async function loadTicket(profileid, ticketNo) {
   const t = tickets.find((x) => [x.clientid, x.reportedBy, x.issueReportedBy].map((v) => refId(v) ?? v).includes(profileid));
   if (!t) return { error: tickets.length ? `ticket ${ticketNo} was not raised by this participant — ignored` : `ticket ${ticketNo} not found` };
   return { reportedAt: toIso(t.reporteddate), issueText: t.issue ?? null,
-    ticket: { issueno: t.issueno ?? null, category: t.category ?? null, subcategory: t.subcategory ?? null, status: t.status?.status ?? null, reportedAt: toIso(t.reporteddate) } };
+    ticket: { issueno: t.issueno ?? null, category: t.category ?? null, subcategory: t.subcategory ?? null, status: t.status?.status ?? null, reportedAt: toIso(t.reporteddate), attachments: attachmentsOf(t) } };
 }
 
 async function load(profileid, opts = {}) {
@@ -444,5 +464,5 @@ module.exports = Object.freeze({
   input_schema: INPUT_SCHEMA,
   sources: ["BigQuery: Crashlytics export (CRASHLYTICS_TABLES)", C.APP_EXCEPTION_LOG.name, C.FCM_TOKEN.name, C.CLIENT_ISSUE.name],
   handler: (input, ctx = {}) => load(input.profileid, { ...input, now: ctx.now }),
-  load, project, crashSql, shareSql, newestBuildSql, matchComplaint, symptomsOf, errorTypesOf, projectDevice, fingerprintMatch, attribute,
+  load, project, attachmentsOf, crashSql, shareSql, newestBuildSql, matchComplaint, symptomsOf, errorTypesOf, projectDevice, fingerprintMatch, attribute,
 });
