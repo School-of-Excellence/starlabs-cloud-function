@@ -184,6 +184,13 @@
       "codebase": "default"
     },
     {
+      "name": "claimWorkshopCallPopup",
+      "type": "onCall",
+      "file": "components/workshop.js",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
       "name": "clearParticipantReady",
       "type": "onRequest",
       "file": "components/queuesystem.js",
@@ -345,6 +352,13 @@
       "type": "onDocumentCreated",
       "file": "components/eiflix-affiliate-crm.js",
       "triggerPath": "new_user_data/{docid}",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
+      "name": "eiflixStoreInstalls",
+      "type": "onSchedule",
+      "file": "components/workshop.js",
       "emulatorLoaded": false,
       "codebase": "default"
     },
