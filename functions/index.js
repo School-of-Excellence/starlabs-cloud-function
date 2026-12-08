@@ -247,6 +247,8 @@ exports.verifyWorkshopPayment      = workshop.verifyWorkshopPayment
 exports.reconcileWorkshopPayment   = workshop.reconcileWorkshopPayment
 //workshop communication
 exports.workshopenrolledwatti = workshop.workshopenrolledwatti
+exports.claimWorkshopCallPopup = workshop.claimWorkshopCallPopup // onCall - zoom call recording popup button: WhatsApp once per person
+exports.eiflixStoreInstalls = workshop.eiflixStoreInstalls // schedule 21:30 IST - Play + App Store installs -> eiflixinstalls/{yyyy-MM-dd}
 exports.workshopprogressmessage = communication.workshopprogressmessage
 exports.workshopprogressmessagev2 = communication.workshopprogressmessagev2
 exports.workshopconfiguration = workshop.workshopconfiguration

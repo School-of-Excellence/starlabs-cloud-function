@@ -3804,3 +3804,929 @@ function eiflixTouchpointSlackMessages(people, heading, subheading, fields = TOU
   });
 }
 exports.eiflixTouchpointSlackMessages = eiflixTouchpointSlackMessages;
+
+// ── Zoom-call recording popup ─────────────────────────────────────────────
+//
+// A completed zoom call's recording can show a popup at a set second: the
+// call's set in `workshopconfiguration.challenges[]` carries `showpopup`,
+// `showpopupat` (seconds into the recording) and `popup` {title, description,
+// buttonname, link, ...}. The app shows it and opens `popup.link` when the
+// button is tapped, then calls `claimWorkshopCallPopup`. The FIRST tap marks
+// the call claimed in the person's own copy of the workshop — `claimed: true`
+// on that zoomcall set in `participant workshop/{id}.challenges[]` — and sends
+// the popup's messages; any later tap finds it claimed and sends nothing.
+// Send results are not stored (Cloud Functions logs only; the email's
+// `email archive` row says whether Postmark sent it).
+//
+// The app only says WHICH call was claimed. What is sent, and to whom, is read
+// here from the workshop and the profile, so the WATI key never leaves the
+// server and nobody can send their own text or pick another number/address.
+//
+// Channels (CALL_POPUP_CHANNELS), each sent when the popup sets it up:
+//  - whatsapp: `popup.watitemplate` + `popup.watimessage`, sent to WATI here.
+//  - email: `popup.emailtemplate` (an `email templates` doc id) +
+//    `popup.emailmessage`, handed to the `email archive` sender
+//    (communication.sendBatchEmailTest sends it through Postmark).
+//
+// Offer "Enable send message" (same function): an `offer` activity in a set's
+// `challenges[]` carries `sendmessage` (bool) and `offermessage` {watitemplate,
+// watimessage, emailtemplate, emailmessage} — the popup's four channel keys.
+// The app calls with `activityChallengeId` (the offer) next to `challengeId`
+// (its set) when the person taps the offer. Once per person = `claimed: true`
+// on the offer activity in their own copy (claimOfferMessageOnce). Unlike the
+// popup, nothing is claimed while the toggle is off or no channel is set up.
+// Without `activityChallengeId` the call is the popup's, as before.
+
+/** Platforms the app may report (kept on the email's archive row); anything else is ''. */
+const CALL_POPUP_PLATFORMS = ["eiflixweb", "eiflixapp"];
+
+/** WATI's label for these sends. */
+const CALL_POPUP_WATI_BROADCAST = "Workshop Call Popup";
+
+/** The popup email's sender and its Postmark tag (`broadcastname`). */
+const CALL_POPUP_EMAIL_FROM = "starlabs@excellenceinstallation.com";
+const CALL_POPUP_EMAIL_BROADCAST = "Workshop Call Popup";
+
+/**
+ * What a send is, so popup and offer sends can be told apart: `log` starts the
+ * Cloud Functions log lines, `watiBroadcast` is WATI's label, `emailBroadcast`
+ * the email's Postmark tag (`broadcastname`), `archiveType` the `email archive`
+ * row's `type`. The senders default to the popup's.
+ */
+const CALL_POPUP_KIND = {
+  log: "claimWorkshopCallPopup:",
+  watiBroadcast: CALL_POPUP_WATI_BROADCAST,
+  emailBroadcast: CALL_POPUP_EMAIL_BROADCAST,
+  archiveType: "workshopcallpopup",
+};
+const OFFER_MESSAGE_KIND = {
+  log: "claimWorkshopCallPopup: offer",
+  watiBroadcast: "Workshop Offer Message",
+  emailBroadcast: "Workshop Offer Message",
+  archiveType: "workshopoffermessage",
+};
+
+
+/**
+ * Whether the signed-in caller ([auth] of the onCall request) is the owner of
+ * [profile] (a `profile_data` / `new_user_data` doc). The profile → uid bridge
+ * is `user_ref`, then `firebaseuserref`, then `uid`; the apps themselves find
+ * the profile by the sign-in email, so a matching email counts too.
+ */
+function callerOwnsProfile(auth, profile) {
+  if (!auth || !auth.uid || !profile) {
+    return false;
+  }
+  const uid = auth.uid;
+  for (const key of ["user_ref", "firebaseuserref"]) {
+    const ref = profile[key];
+    if (ref && typeof ref === "object" && ref.id === uid) {
+      return true;
+    }
+    if (typeof ref === "string" && ref.split("/").pop() === uid) {
+      return true;
+    }
+  }
+  if (profile.uid === uid) {
+    return true;
+  }
+  const tokenEmail = String((auth.token && auth.token.email) || "").trim().toLowerCase();
+  const profileEmail = String(profile.email || "").trim().toLowerCase();
+  return tokenEmail !== "" && tokenEmail === profileEmail;
+}
+
+/**
+ * The WhatsApp number for [profile] with its country code (digits only, as
+ * WATI wants it), or null when there is no number.
+ * `number` (profile_data) else `phonenumber` (new_user_data); `countrycode`
+ * else `countryCode`, else +91 like the ads sender (resolveEiflixAdsContacts).
+ * A number written with a leading + is already complete, and so is a long one
+ * that already starts with the country code.
+ */
+function callPopupWhatsAppNumber(profile) {
+  const raw = String((profile && (profile.number ?? profile.phonenumber)) ?? "").trim();
+  const digits = raw.replace(/\D/g, "");
+  if (!digits) {
+    return null;
+  }
+  if (raw.startsWith("+")) {
+    return digits;
+  }
+  const code = String(profile.countrycode || profile.countryCode || "+91").replace(/\D/g, "") || "91";
+  if (digits.length > 10 && digits.startsWith(code)) {
+    return digits;
+  }
+  return code + digits;
+}
+
+/**
+ * WATI template parameters from the popup's `watimessage` map (template slot
+ * → value). `{{name}}` becomes [name]; every other value is sent exactly as
+ * written, only made WhatsApp-safe by watiTemplateValue (no line breaks).
+ * No map (a template without variables) → no parameters.
+ */
+function callPopupWhatsAppParameters(watimessage, name) {
+  const person = String(name ?? "").trim();
+  const slots = watimessage && typeof watimessage === "object" && !Array.isArray(watimessage) ? watimessage : {};
+  return Object.entries(slots).map(([slot, value]) => ({
+    name: slot,
+    value: watiTemplateValue(String(value ?? "").replace(/\{\{\s*name\s*\}\}/gi, person)),
+  }));
+}
+
+/** Mustache path segments that must never become object keys. */
+const CALL_POPUP_UNSAFE_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
+/**
+ * The Postmark TemplateModel from the popup's `emailmessage` map (template
+ * variable → value), filled like WhatsApp: `{{name}}` becomes [name]; every
+ * other value is sent exactly as written. A dotted variable (`person.name`)
+ * is nested (`{person: {name}}`), which is how Postmark looks it up; a name
+ * that clashes with one already set (`a` and `a.b`) keeps the first.
+ * No map (a template without variables) → an empty model.
+ */
+function callPopupEmailModel(emailmessage, name) {
+  const person = String(name ?? "").trim();
+  const slots = emailmessage && typeof emailmessage === "object" && !Array.isArray(emailmessage) ? emailmessage : {};
+  const model = {};
+  for (const [variable, value] of Object.entries(slots)) {
+    const path = String(variable).split(".").map((part) => part.trim());
+    if (path.some((part) => part === "" || CALL_POPUP_UNSAFE_KEYS.has(part))) {
+      continue;
+    }
+    let node = model;
+    let clash = false;
+    for (const part of path.slice(0, -1)) {
+      if (!Object.prototype.hasOwnProperty.call(node, part)) {
+        node[part] = {};
+      } else if (typeof node[part] !== "object") {
+        clash = true;
+        break;
+      }
+      node = node[part];
+    }
+    const last = path[path.length - 1];
+    if (clash || Object.prototype.hasOwnProperty.call(node, last)) {
+      continue;
+    }
+    node[last] = String(value ?? "").replace(/\{\{\s*name\s*\}\}/gi, person);
+  }
+  return model;
+}
+
+/**
+ * Whether an `email templates` doc can be sent as it stands — the rule the
+ * StarLabs picker uses, and the StarLabs email composer's (`templatevalidated`
+ * true, `templatestatus` not 'rejected'): `active`, Postmark-`approved`, and
+ * not edited since (an edit sets `templatevalidated` false until it is
+ * approved again; until then Postmark still has the old alias/server/body).
+ */
+function callPopupEmailTemplateReady(t) {
+  return !!t && t.active === true && t.postmarkstatus === "approved" &&
+    t.templatevalidated === true && t.templatestatus !== "rejected";
+}
+
+/**
+ * The template's own attachments, as the StarLabs composer copies them into
+ * the archive row: `attachments` as stored ({name, url, type, size}) and
+ * `postmarkAttachments` in Postmark's shape, which the archive sender fetches
+ * and encodes (buildPostmarkAttachmentsFromUrls). Entries with no name or url
+ * are left out.
+ */
+function callPopupEmailAttachments(t) {
+  const list = (Array.isArray(t && t.attachments) ? t.attachments : []).filter(
+    (a) => a && typeof a === "object" && a.name && a.url
+  );
+  return {
+    attachments: list,
+    postmarkAttachments: list.map((a) => ({
+      Name: a.name,
+      ContentType: a.type || "application/octet-stream",
+      ContentUrl: a.url,
+      ContentSize: a.size || 0,
+    })),
+  };
+}
+
+/**
+ * Hands the popup's (or offer's) email, [ctx.message], to the `email archive`
+ * sender: one archive row for
+ * this person, in the same shape as the StarLabs composer and
+ * commonService.createEmailArchiveDocument write (written here so a missing
+ * or unready template is reported, not just logged). The template must pass
+ * callPopupEmailTemplateReady; its attachments go with it. Delivery hold as
+ * for WhatsApp (fails CLOSED); the archive sender checks it again before
+ * sending. Tag and `type` come from [ctx.kind] (default: the popup's).
+ */
+async function sendCallPopupEmail(ctx) {
+  const kind = ctx.kind || CALL_POPUP_KIND;
+  const template = String(ctx.message.emailtemplate || "").trim();
+  const heldIds = await commonService.getDeliveryHeldProfileIds();
+  if (heldIds.has(String(ctx.profileId))) {
+    return { status: "onhold", template };
+  }
+  const email = String((ctx.profile && ctx.profile.email) || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { status: "noemail", template };
+  }
+  const templateSnap = await ctx.db.collection("email templates").doc(template).get();
+  const templateDoc = (templateSnap.exists && templateSnap.data()) || null;
+  if (!templateDoc) {
+    return { status: "failed", template, error: "Email template not found." };
+  }
+  if (!callPopupEmailTemplateReady(templateDoc)) {
+    return { status: "failed", template, error: "Email template is not active, approved and validated." };
+  }
+  const archiveRef = ctx.db.collection("email archive").doc();
+  await archiveRef.set({
+    docid: archiveRef.id,
+    body: templateDoc.htmlbody ?? null,
+    broadcastname: kind.emailBroadcast,
+    createdby: "automated",
+    datamodel: callPopupEmailModel(ctx.message.emailmessage, ctx.profile.name),
+    ...callPopupEmailAttachments(templateDoc),
+    date: new Date(),
+    emailid: [email],
+    emailmap: [{ [email]: ctx.profileId }],
+    fileUrl: "",
+    from: CALL_POPUP_EMAIL_FROM,
+    notes: "",
+    postmarktemplateid: templateDoc.postmarktemplateid || null,
+    profileid: [ctx.profileId],
+    sent: [],
+    status: "send",
+    servername: templateDoc.servername || null,
+    subject: templateDoc.subject ?? null,
+    templatedocid: templateDoc.docid || templateSnap.id,
+    templateid: templateDoc.templateid || templateDoc.templatealias || null,
+    variableoption: "automated",
+    type: kind.archiveType,
+    metadata: {
+      participantworkshopid: ctx.participantRef.id,
+      challengeid: ctx.challengeId,
+      ...(ctx.activityChallengeId ? { activitychallengeid: ctx.activityChallengeId } : {}),
+      platform: ctx.platform,
+    },
+  });
+  return { status: "queued", template, archiveid: archiveRef.id };
+}
+
+/**
+ * Sends the popup's (or offer's) WhatsApp template, from [ctx.message], to the
+ * participant, labelled with [ctx.kind]'s broadcast (default: the popup's).
+ * Delivery hold is
+ * the system-wide rule (commonService.getDeliveryHeldProfileIds: a true
+ * `deliveryonhold` on the profile_data OR the new_user_data doc) and fails
+ * CLOSED: a hold that can't be read throws, so nothing is sent or marked.
+ */
+async function sendCallPopupWhatsApp(ctx) {
+  const kind = ctx.kind || CALL_POPUP_KIND;
+  const template = String(ctx.message.watitemplate || "").trim();
+  const heldIds = await commonService.getDeliveryHeldProfileIds();
+  if (heldIds.has(String(ctx.profileId))) {
+    return { status: "onhold", template };
+  }
+  const phone = callPopupWhatsAppNumber(ctx.profile);
+  if (!phone) {
+    return { status: "nonumber", template };
+  }
+  const watiSnap = await ctx.db.collection("classify").doc("eventwati").get();
+  const wati = (watiSnap.exists && watiSnap.data()) || {};
+  if (!wati.apikey || !wati.serverid) {
+    throw new Error("classify/eventwati has no apikey/serverid");
+  }
+  const response = await axios.post(
+    `https://live-mt-server.wati.io/${wati.serverid}/api/v1/sendTemplateMessage?whatsappNumber=${phone}`,
+    {
+      template_name: template,
+      broadcast_name: kind.watiBroadcast,
+      parameters: callPopupWhatsAppParameters(ctx.message.watimessage, ctx.profile.name),
+    },
+    {
+      headers: { Authorization: `Bearer ${wati.apikey}`, "Content-Type": "application/json" },
+      timeout: 20000,
+    }
+  );
+  const body = response.data || {};
+  if (body.result === false || body.validWhatsAppNumber === false) {
+    return { status: "failed", template, error: String(body.info || body.message || "WATI refused the message").slice(0, 300) };
+  }
+  return { status: "sent", template };
+}
+
+/**
+ * The popup's message channels (an offer's `offermessage` uses the same keys).
+ * `configured(popup)` says whether the CMS set
+ * the channel up; `send(ctx)` sends it and returns {status, ...}: `sent`
+ * (WhatsApp: WATI took it), `queued` (email: handed to the archive sender),
+ * or why not (`onhold`, `nonumber`, `noemail`, `failed`).
+ */
+const CALL_POPUP_CHANNELS = {
+  whatsapp: {
+    // A template is enough: one with no variables is sent with no parameters.
+    configured: (popup) => String(popup.watitemplate || "").trim() !== "",
+    send: sendCallPopupWhatsApp,
+  },
+  email: {
+    // The template's doc id; ids never contain "/" (it would be a path).
+    configured: (popup) => {
+      const id = String(popup.emailtemplate || "").trim();
+      return id !== "" && !id.includes("/");
+    },
+    send: sendCallPopupEmail,
+  },
+};
+
+/**
+ * Marks call [ctx.challengeId] claimed in the person's own copy of the
+ * workshop: `claimed: true` on that zoomcall set in
+ * `participant workshop/{id}.challenges[]`. In a transaction, so two quick
+ * taps can't both claim it. Firestore can't update one array element, so the
+ * array is written back whole from the transaction's fresh read, every other
+ * set and key as it was. Returns `claimed` (this tap), `alreadyclaimed`, or
+ * `nocall` (the copy has no such call — nothing is sent then).
+ */
+async function claimCallPopupOnce(ctx) {
+  return ctx.db.runTransaction(async (tx) => {
+    const snap = await tx.get(ctx.participantRef);
+    const sets = snap.exists && Array.isArray(snap.get("challenges")) ? snap.get("challenges") : [];
+    const index = sets.findIndex(
+      (set) => set && typeof set === "object" && set.challengeid === ctx.challengeId && set.type === "zoomcall"
+    );
+    if (index < 0) {
+      return "nocall";
+    }
+    if (sets[index].claimed === true) {
+      return "alreadyclaimed";
+    }
+    const next = sets.slice();
+    next[index] = { ...sets[index], claimed: true };
+    tx.update(ctx.participantRef, { challenges: next });
+    return "claimed";
+  });
+}
+
+/**
+ * Sends one channel; returns its status for the log and the reply. Nothing is
+ * stored: the claim is already made, so a failure is not tried again. Log
+ * lines start with [ctx.kind]'s `log` (default: the popup's).
+ */
+async function sendCallPopupChannel(ctx, channel, send) {
+  const kind = ctx.kind || CALL_POPUP_KIND;
+  try {
+    const outcome = await send(ctx);
+    if (outcome.status !== "sent" && outcome.status !== "queued") {
+      console.warn(`${kind.log} ${channel} not sent`, outcome);
+    }
+    return outcome.status;
+  } catch (error) {
+    const detail = (error && error.response && error.response.data) || (error && error.message) || String(error);
+    console.error(`${kind.log} ${channel} send failed`, detail);
+    return "failed";
+  }
+}
+
+/**
+ * Sends every channel [ctx.message] sets up, in CALL_POPUP_CHANNELS order
+ * (WhatsApp, then email), after this tap's claim: `result[channel]` = its
+ * send status, or `notconfigured`.
+ */
+async function sendClaimedChannels(ctx, result) {
+  for (const [channel, { configured, send }] of Object.entries(CALL_POPUP_CHANNELS)) {
+    result[channel] = configured(ctx.message) ? await sendCallPopupChannel(ctx, channel, send) : "notconfigured";
+  }
+  return result;
+}
+
+/**
+ * The popup path: zoomcall set [ctx.challengeId] in the live config
+ * [workshop]. Popup off, or not a zoom call → `notconfigured` and nothing
+ * claimed; otherwise claimCallPopupOnce, then the popup's channels on the
+ * first tap.
+ */
+async function claimCallPopup(ctx, workshop) {
+  const call = (Array.isArray(workshop.challenges) ? workshop.challenges : []).find(
+    (set) => set && set.challengeid === ctx.challengeId && set.type === "zoomcall"
+  );
+  const popup = call && call.showpopup === true && call.popup && typeof call.popup === "object" ? call.popup : null;
+  if (!popup) {
+    return { status: "notconfigured" };
+  }
+  const popupCtx = { ...ctx, message: popup, kind: CALL_POPUP_KIND };
+  const result = { status: await claimCallPopupOnce(popupCtx) };
+  if (result.status === "claimed") {
+    await sendClaimedChannels(popupCtx, result);
+  }
+  return result;
+}
+
+/**
+ * The offer activity id the app sent ([value] = `activityChallengeId`),
+ * checked like `challengeId`. "" when it sent none (absent, null or blank):
+ * that call is the popup's.
+ */
+function offerActivityChallengeId(value) {
+  if (value === undefined || value === null || (typeof value === "string" && value.trim() === "")) {
+    return "";
+  }
+  const id = requireString(value, "activityChallengeId");
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) {
+    throw new HttpsError("invalid-argument", "Bad id.");
+  }
+  return id;
+}
+
+/**
+ * Where offer [activityId] of set [setId] sits in [sets] (a workshop's
+ * `challenges[]`): the first set with that `challengeid` that has a
+ * `challenges` array, then the first activity in it with that `challengeid`
+ * and type 'offer'. {setIndex, activityIndex, offer}, or null. The same rule
+ * for the live config and the person's copy.
+ */
+function findOfferActivity(sets, setId, activityId) {
+  const list = Array.isArray(sets) ? sets : [];
+  const setIndex = list.findIndex(
+    (set) => set && typeof set === "object" && set.challengeid === setId && Array.isArray(set.challenges)
+  );
+  if (setIndex < 0) {
+    return null;
+  }
+  const activityIndex = list[setIndex].challenges.findIndex(
+    (act) => act && typeof act === "object" && act.challengeid === activityId && act.type === "offer"
+  );
+  return activityIndex < 0 ? null : { setIndex, activityIndex, offer: list[setIndex].challenges[activityIndex] };
+}
+
+/**
+ * The live config's say on an offer ([found] by findOfferActivity), before
+ * anything is claimed: {message} (its `offermessage`) when "Enable send
+ * message" is on and a channel is set up; otherwise {status}: `nooffer`,
+ * `disabled` (`sendmessage` is not the bool true) or `notconfigured` (no
+ * `offermessage` map, or no channel in it). Nobody is claimed for these, so a
+ * tap before the setup is finished still gets the message once it is.
+ */
+function offerMessageFromConfig(found) {
+  if (!found) {
+    return { status: "nooffer" };
+  }
+  if (found.offer.sendmessage !== true) {
+    return { status: "disabled" };
+  }
+  const message = found.offer.offermessage;
+  const isMap = !!message && typeof message === "object" && !Array.isArray(message);
+  if (!isMap || !Object.values(CALL_POPUP_CHANNELS).some(({ configured }) => configured(message))) {
+    return { status: "notconfigured" };
+  }
+  return { message };
+}
+
+/**
+ * Marks offer [ctx.activityChallengeId] of set [ctx.challengeId] claimed in
+ * the person's own copy: `claimed: true` on that offer activity, inside its
+ * set's `challenges[]`, in `participant workshop/{id}.challenges[]`. In a
+ * transaction from a fresh read, so two quick taps can't both claim it. Both
+ * arrays are written back whole, every other set, activity and key as it
+ * was. Returns `claimed` (this tap), `alreadyclaimed`, or `nooffer` (the copy
+ * has no such offer — nothing is sent then).
+ */
+async function claimOfferMessageOnce(ctx) {
+  return ctx.db.runTransaction(async (tx) => {
+    const snap = await tx.get(ctx.participantRef);
+    const sets = snap.exists && Array.isArray(snap.get("challenges")) ? snap.get("challenges") : [];
+    const found = findOfferActivity(sets, ctx.challengeId, ctx.activityChallengeId);
+    if (!found) {
+      return "nooffer";
+    }
+    if (found.offer.claimed === true) {
+      return "alreadyclaimed";
+    }
+    const activities = sets[found.setIndex].challenges.slice();
+    activities[found.activityIndex] = { ...found.offer, claimed: true };
+    const next = sets.slice();
+    next[found.setIndex] = { ...sets[found.setIndex], challenges: activities };
+    tx.update(ctx.participantRef, { challenges: next });
+    return "claimed";
+  });
+}
+
+/**
+ * The offer path: offer [ctx.activityChallengeId] of set [ctx.challengeId] as
+ * the live config [workshop] has it (never the app's word or the person's
+ * copy). Not ready (offerMessageFromConfig) → that status, nothing written.
+ * Otherwise claimOfferMessageOnce, then the offer's channels on the first
+ * tap, sent as "Workshop Offer Message".
+ */
+async function claimOfferMessage(ctx, workshop) {
+  const found = findOfferActivity(workshop.challenges, ctx.challengeId, ctx.activityChallengeId);
+  const config = offerMessageFromConfig(found);
+  if (!config.message) {
+    return { status: config.status };
+  }
+  const offerCtx = { ...ctx, message: config.message, kind: OFFER_MESSAGE_KIND };
+  const result = { status: await claimOfferMessageOnce(offerCtx) };
+  if (result.status === "claimed") {
+    await sendClaimedChannels(offerCtx, result);
+  }
+  return result;
+}
+
+/**
+ * The participant tapped the zoom-call recording popup's button, or (with
+ * `activityChallengeId`) an offer whose "Enable send message" is on.
+ * Input:  { participantWorkshopId, challengeId, activityChallengeId?, platform? }
+ *         — for an offer, `challengeId` is its set's id.
+ * Output: { status: "claimed", whatsapp?: ..., email?: ... } on the first tap
+ *         (each channel's send status, or "notconfigured"); otherwise
+ *         popup: { status: "alreadyclaimed" | "nocall" | "notconfigured" },
+ *         offer: { status: "alreadyclaimed" | "nooffer" | "disabled" | "notconfigured" }.
+ */
+exports.claimWorkshopCallPopup = onCall({ region: "us-central1" }, async (request) => {
+  requireAuth(request);
+  const data = request.data || {};
+  const participantWorkshopId = requireString(data.participantWorkshopId, "participantWorkshopId");
+  const challengeId = requireString(data.challengeId, "challengeId");
+  if (!/^[A-Za-z0-9_-]+$/.test(challengeId) || participantWorkshopId.includes("/")) {
+    throw new HttpsError("invalid-argument", "Bad id.");
+  }
+  const activityChallengeId = offerActivityChallengeId(data.activityChallengeId);
+  const platform = CALL_POPUP_PLATFORMS.includes(data.platform) ? data.platform : "";
+
+  const db = admin.firestore();
+  const participantRef = db.collection("participant workshop").doc(participantWorkshopId);
+  const participantSnap = await participantRef.get();
+  if (!participantSnap.exists) {
+    throw new HttpsError("not-found", "Workshop not found.");
+  }
+  const participant = participantSnap.data() || {};
+  const profileId = String(participant.profileid || "");
+  const profile = await getProfileData(profileId);
+  if (!callerOwnsProfile(request.auth, profile)) {
+    throw new HttpsError("permission-denied", "This is not your workshop.");
+  }
+
+  const workshopRef = participant.workshopref;
+  const workshopSnap = workshopRef && typeof workshopRef.get === "function" ? await workshopRef.get() : null;
+  const workshop = (workshopSnap && workshopSnap.exists && workshopSnap.data()) || {};
+
+  const ctx = { db, participantRef, challengeId, profileId, profile, platform };
+  const result = activityChallengeId
+    ? await claimOfferMessage({ ...ctx, activityChallengeId }, workshop)
+    : await claimCallPopup(ctx, workshop);
+  const target = activityChallengeId ? `offer ${challengeId}/${activityChallengeId}` : `call ${challengeId}`;
+  console.log(
+    `claimWorkshopCallPopup: profile ${profileId} workshop ${workshopSnap ? workshopSnap.id : "?"} ` +
+      `${target} → ${JSON.stringify(result)}`
+  );
+  return result;
+});
+exports.callerOwnsProfile = callerOwnsProfile;
+exports.callPopupWhatsAppNumber = callPopupWhatsAppNumber;
+exports.callPopupWhatsAppParameters = callPopupWhatsAppParameters;
+exports.callPopupEmailModel = callPopupEmailModel;
+exports.callPopupEmailTemplateReady = callPopupEmailTemplateReady;
+exports.callPopupEmailAttachments = callPopupEmailAttachments;
+
+// ── EiFlix store installs (marketing KPI dashboard) ───────────────────────
+// Once a day, the official store numbers → eiflixinstalls/{yyyy-MM-dd}:
+//  • Google Play: the bulk "installs overview" reports Play writes to its bucket
+//    (this function's service account has the Play Console account permission
+//    "View app information and download bulk reports"). One gzip'd UTF-16 CSV per
+//    app per month; Play fills it about 4 days late.
+//  • App Store: the daily Sales summary report (App Store Connect API team key
+//    "EiFlix store reports", Sales access). Its days are Apple's (Pacific time).
+// `installs` = Android new users (Daily User Installs) + iPhone first-time
+// downloads, only on a day both stores have reported. Android TV is kept apart
+// (`androidtv`) and is not counted in `installs`.
+// The first run fills history (Play from Oct 2025, Apple about a year back);
+// later runs re-read the recent days plus any day still missing.
+// Secrets, set by the owner (never in code):
+//   firebase functions:secrets:set APPSTORE_REPORTS_KEY_P8 --data-file AuthKey_<id>.p8
+//   firebase functions:secrets:set APPSTORE_REPORTS_KEY_ID | _ISSUER_ID | _VENDOR_NUMBER
+const zlib = require("zlib");
+const APPSTORE_REPORTS_KEY_P8 = defineSecret("APPSTORE_REPORTS_KEY_P8");
+const APPSTORE_REPORTS_KEY_ID = defineSecret("APPSTORE_REPORTS_KEY_ID");
+const APPSTORE_REPORTS_ISSUER_ID = defineSecret("APPSTORE_REPORTS_ISSUER_ID");
+const APPSTORE_REPORTS_VENDOR_NUMBER = defineSecret("APPSTORE_REPORTS_VENDOR_NUMBER");
+
+const STORE_INSTALLS = {
+  collection: "eiflixinstalls",
+  playBucket: "pubsite_prod_6364925830162527020",
+  playPackages: { android: "com.soe.eiflix", androidtv: "com.soe.eiflixtv" },
+  appleAppId: "6775523184",
+  historyStart: "2025-10-01", // the first month Play has reports for
+  playSettledDays: 6, // Play's month file is complete up to ~4 days ago
+  appleRecentDays: 10, // always re-read (late or restated reports)
+  appleMaxDays: 360, // Apple keeps daily reports for about a year
+  appleSettledDays: 3, // no report for an older day = no downloads that day
+  appleConcurrency: 4,
+  appleVersions: ["1_1", "1_0"], // Sales SUMMARY report versions, newest first
+};
+const APPLE_FIRST_TIME_TYPES = ["1", "1F", "1T"];
+const APPLE_REDOWNLOAD_TYPES = ["3", "3F", "3T"];
+const APPLE_UPDATE_TYPES = ["7", "7F", "7T"];
+
+const storeDay = (date) => date.toISOString().slice(0, 10);
+const storeAddDays = (day, n) => storeDay(new Date(Date.parse(`${day}T00:00:00Z`) + n * 86400000));
+
+/** A report's text: un-gzips if needed; Play's CSVs are UTF-16 LE. */
+function storeReportText(data, encoding) {
+  let buf = Buffer.from(data);
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) buf = zlib.gunzipSync(buf);
+  return buf.toString(encoding).replace(/^﻿/, "");
+}
+
+/** Play "installs overview" CSV → [{date, newusers, installevents, ...}]. */
+function parsePlayInstallsCsv(data) {
+  const lines = storeReportText(data, "utf16le").split(/\r?\n/).filter((l) => l.trim());
+  if (!lines.length) return [];
+  const cells = (line) => line.split(",").map((c) => c.trim().replace(/^"(.*)"$/, "$1"));
+  const head = cells(lines[0]).map((h) => h.toLowerCase());
+  const at = (name) => head.indexOf(name.toLowerCase());
+  const cols = {
+    newusers: at("Daily User Installs"),
+    installevents: at("Install events"),
+    deviceinstalls: at("Daily Device Installs"),
+    useruninstalls: at("Daily User Uninstalls"),
+    activedevices: at("Active Device Installs"),
+    updateevents: at("Update events"),
+    uninstallevents: at("Uninstall events"),
+  };
+  const iDate = at("Date");
+  if (iDate < 0 || cols.newusers < 0) throw new Error(`Play installs report: unexpected columns "${lines[0]}"`);
+  const rows = [];
+  for (const line of lines.slice(1)) {
+    const c = cells(line);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(c[iDate] || "")) continue;
+    const row = { date: c[iDate] };
+    for (const [key, i] of Object.entries(cols)) row[key] = i < 0 ? 0 : Number(c[i]) || 0;
+    rows.push(row);
+  }
+  return rows;
+}
+
+/** App Store Sales summary TSV → this app's downloads for the day. */
+function parseAppleSalesTsv(data, appId) {
+  const ios = { firsttimedownloads: 0, redownloads: 0, updates: 0, bycountry: {} };
+  const lines = storeReportText(data, "utf8").split(/\r?\n/).filter((l) => l.trim());
+  if (!lines.length) return ios;
+  const head = lines[0].split("\t").map((h) => h.trim());
+  const iApp = head.indexOf("Apple Identifier");
+  const iType = head.indexOf("Product Type Identifier");
+  const iUnits = head.indexOf("Units");
+  const iCountry = head.indexOf("Country Code");
+  if (iApp < 0 || iType < 0 || iUnits < 0) throw new Error(`App Store sales report: unexpected columns "${lines[0]}"`);
+  for (const line of lines.slice(1)) {
+    const c = line.split("\t").map((x) => x.trim());
+    if (c[iApp] !== String(appId)) continue;
+    const units = Number(c[iUnits]) || 0;
+    if (APPLE_FIRST_TIME_TYPES.includes(c[iType])) {
+      ios.firsttimedownloads += units;
+      const country = iCountry < 0 ? "" : c[iCountry];
+      if (country) ios.bycountry[country] = (ios.bycountry[country] || 0) + units;
+    } else if (APPLE_REDOWNLOAD_TYPES.includes(c[iType])) {
+      ios.redownloads += units;
+    } else if (APPLE_UPDATE_TYPES.includes(c[iType])) {
+      ios.updates += units;
+    }
+  }
+  return ios;
+}
+
+/** ES256 token for the App Store Connect API (team key), valid 19 minutes. */
+function appleReportsToken({ keyP8, keyId, issuerId }, nowMs) {
+  const part = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const iat = Math.floor(nowMs / 1000);
+  const input = `${part({ alg: "ES256", kid: keyId, typ: "JWT" })}.` +
+    `${part({ iss: issuerId, iat, exp: iat + 19 * 60, aud: "appstoreconnect-v1" })}`;
+  const signature = crypto.sign("sha256", Buffer.from(input), { key: keyP8, dsaEncoding: "ieee-p1363" });
+  return `${input}.${signature.toString("base64url")}`;
+}
+
+function appleErrorText(data) {
+  try {
+    const body = JSON.parse(Buffer.from(data).toString("utf8"));
+    return (body.errors || []).map((e) => `${e.code}: ${e.title}${e.detail ? ` (${e.detail})` : ""}`).join("; ");
+  } catch (_) {
+    return "";
+  }
+}
+
+/** One day's Sales summary report: {day, ios} | {day, none} (404) | {day, error}; 401/403 throw. */
+async function fetchAppleSalesDay(day, ctx) {
+  for (let attempt = 0; ; attempt += 1) {
+    const version = ctx.versions[0];
+    const res = await ctx.http.get("https://api.appstoreconnect.apple.com/v1/salesReports", {
+      params: {
+        "filter[frequency]": "DAILY",
+        "filter[reportType]": "SALES",
+        "filter[reportSubType]": "SUMMARY",
+        "filter[vendorNumber]": ctx.vendor,
+        "filter[reportDate]": day,
+        "filter[version]": version,
+      },
+      headers: { Authorization: `Bearer ${ctx.token}`, Accept: "application/a-gzip" },
+      responseType: "arraybuffer",
+      timeout: 30000,
+      validateStatus: () => true,
+    });
+    if (res.status === 200) return { day, ios: parseAppleSalesTsv(res.data, ctx.appId) };
+    const detail = appleErrorText(res.data);
+    if (res.status === 404) return { day, none: true };
+    if (res.status === 401 || res.status === 403) {
+      const e = new Error(`App Store Connect answered ${res.status}: ${detail || "not allowed"}`);
+      e.fatal = true;
+      throw e;
+    }
+    if (res.status === 400 && /version/i.test(detail) && attempt < 2) {
+      // This report version isn't accepted: use the next one for the rest of the run.
+      if (ctx.versions[0] === version && ctx.versions.length > 1) ctx.versions.shift();
+      if (ctx.versions[0] !== version) continue;
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+      await new Promise((r) => setTimeout(r, ctx.retryMs * (attempt + 1)));
+      continue;
+    }
+    return { day, error: `${res.status} ${detail}`.trim() };
+  }
+}
+
+/** The Play month files ("YYYYMM") to read: the last two months, plus any month with a settled day still missing. */
+function playMonthsToRead(today, existing) {
+  const months = [];
+  for (let d = STORE_INSTALLS.historyStart; d <= today; d = storeAddDays(d, 1)) {
+    const month = d.slice(0, 7).replace("-", "");
+    if (months[months.length - 1] !== month) months.push(month);
+  }
+  const want = new Set(months.slice(-2));
+  const settled = storeAddDays(today, -STORE_INSTALLS.playSettledDays);
+  for (let d = STORE_INSTALLS.historyStart; d <= settled; d = storeAddDays(d, 1)) {
+    if (!(existing.get(d) || {}).android) want.add(d.slice(0, 7).replace("-", ""));
+  }
+  return months.filter((m) => want.has(m));
+}
+
+/** The App Store days to read, newest first: the recent days, plus older days still missing. */
+function appleDaysToRead(today, existing) {
+  const cfg = STORE_INSTALLS;
+  const oldestAllowed = storeAddDays(today, -cfg.appleMaxDays);
+  const oldest = oldestAllowed > cfg.historyStart ? oldestAllowed : cfg.historyStart;
+  const recentFrom = storeAddDays(today, -cfg.appleRecentDays);
+  const days = [];
+  for (let d = storeAddDays(today, -1); d >= oldest; d = storeAddDays(d, -1)) {
+    if (d >= recentFrom || !(existing.get(d) || {}).ios) days.push(d);
+  }
+  return days;
+}
+
+/** JSON with sorted keys, to tell whether a stored part changed. */
+function storeStableJson(v) {
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${storeStableJson(v[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v === undefined ? null : v);
+}
+
+/**
+ * One run: reads both stores and writes the changed days. Deps are passed in so
+ * tests can use fakes. Throws at the end (after writing) if anything failed.
+ */
+async function runStoreInstalls({ db, bucket, http, apple, now = new Date(), retryMs = 2000 }) {
+  const cfg = STORE_INSTALLS;
+  const today = storeDay(now);
+  const col = db.collection(cfg.collection);
+  const existing = new Map();
+  (await col.where("date", ">=", cfg.historyStart).get()).forEach((snap) => existing.set(snap.id, snap.data() || {}));
+
+  const parts = new Map(); // day → { android?, androidtv?, ios? }
+  const put = (day, key, value) => {
+    if (day < cfg.historyStart || day >= today) return;
+    const p = parts.get(day) || {};
+    p[key] = value;
+    parts.set(day, p);
+  };
+  const errors = [];
+  const play = {};
+
+  // Google Play
+  for (const month of playMonthsToRead(today, existing)) {
+    for (const [key, pkg] of Object.entries(cfg.playPackages)) {
+      const name = `stats/installs/installs_${pkg}_${month}_overview.csv`;
+      try {
+        const [data] = await bucket.file(name).download();
+        const rows = parsePlayInstallsCsv(data);
+        for (const { date, ...numbers } of rows) put(date, key, numbers);
+        play[`${key} ${month}`] = rows.length;
+      } catch (e) {
+        if (e && e.code === 404) {
+          play[`${key} ${month}`] = "no file";
+        } else {
+          errors.push(`Play ${name}: ${(e && e.message) || e}`);
+        }
+      }
+    }
+  }
+
+  // App Store
+  let appleDays = 0;
+  const a = apple || {};
+  if (!a.keyP8 || !a.keyId || !a.issuerId || !a.vendor) {
+    errors.push("App Store: a APPSTORE_REPORTS_* secret is empty");
+  } else {
+    const days = appleDaysToRead(today, existing);
+    appleDays = days.length;
+    const ctx = {
+      http,
+      retryMs,
+      vendor: a.vendor,
+      appId: cfg.appleAppId,
+      versions: [...cfg.appleVersions],
+      token: appleReportsToken(a, now.getTime()),
+    };
+    const settled = storeAddDays(today, -cfg.appleSettledDays);
+    let next = 0;
+    let fatal = null;
+    const results = [];
+    const worker = async () => {
+      while (!fatal && next < days.length) {
+        const day = days[next++];
+        try {
+          results.push(await fetchAppleSalesDay(day, ctx));
+        } catch (e) {
+          if (e && e.fatal) fatal = e;
+          else results.push({ day, error: (e && e.message) || String(e) });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(cfg.appleConcurrency, days.length) }, worker));
+    if (fatal) {
+      errors.push(fatal.message);
+    } else {
+      for (const r of results) {
+        if (r.ios) put(r.day, "ios", r.ios);
+        else if (r.none && r.day <= settled) {
+          put(r.day, "ios", { firsttimedownloads: 0, redownloads: 0, updates: 0, bycountry: {}, noreport: true });
+        } else if (r.error) errors.push(`App Store ${r.day}: ${r.error}`);
+      }
+    }
+  }
+
+  // Write the days that changed.
+  let batch = db.batch();
+  let inBatch = 0;
+  let written = 0;
+  for (const day of [...parts.keys()].sort()) {
+    const p = parts.get(day);
+    const prev = existing.get(day) || {};
+    const android = p.android || prev.android;
+    const ios = p.ios || prev.ios;
+    const doc = { date: day, ...p };
+    if (android && ios) doc.installs = (Number(android.newusers) || 0) + (Number(ios.firsttimedownloads) || 0);
+    const changed = Object.keys(doc).some((k) => storeStableJson(doc[k]) !== storeStableJson(prev[k]));
+    if (!changed) continue;
+    doc.updatedat = FieldValue.serverTimestamp();
+    batch.set(col.doc(day), doc, { mergeFields: Object.keys(doc) });
+    written += 1;
+    inBatch += 1;
+    if (inBatch === 400) {
+      await batch.commit();
+      batch = db.batch();
+      inBatch = 0;
+    }
+  }
+  if (inBatch) await batch.commit();
+
+  const summary = { today, play, appleDays, written, errors };
+  console.log(`eiflixStoreInstalls: ${JSON.stringify(summary)}`);
+  if (errors.length) throw new Error(`eiflixStoreInstalls: ${errors.join(" | ")}`);
+  return summary;
+}
+
+exports.eiflixStoreInstalls = onSchedule(
+  {
+    schedule: "30 21 * * *",
+    region: "asia-south1",
+    timeZone: "Asia/Kolkata",
+    timeoutSeconds: 540,
+    memory: "512MiB",
+    secrets: [APPSTORE_REPORTS_KEY_P8, APPSTORE_REPORTS_KEY_ID, APPSTORE_REPORTS_ISSUER_ID, APPSTORE_REPORTS_VENDOR_NUMBER],
+  },
+  async () => {
+    await runStoreInstalls({
+      db: admin.firestore(),
+      bucket: admin.storage().bucket(STORE_INSTALLS.playBucket),
+      http: axios,
+      apple: {
+        keyP8: APPSTORE_REPORTS_KEY_P8.value(),
+        keyId: APPSTORE_REPORTS_KEY_ID.value().trim(),
+        issuerId: APPSTORE_REPORTS_ISSUER_ID.value().trim(),
+        vendor: APPSTORE_REPORTS_VENDOR_NUMBER.value().trim(),
+      },
+    });
+  }
+);
+exports.runStoreInstalls = runStoreInstalls;
+exports.parsePlayInstallsCsv = parsePlayInstallsCsv;
+exports.parseAppleSalesTsv = parseAppleSalesTsv;
+exports.appleReportsToken = appleReportsToken;
+exports.playMonthsToRead = playMonthsToRead;
+exports.appleDaysToRead = appleDaysToRead;
