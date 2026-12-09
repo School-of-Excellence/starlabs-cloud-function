@@ -541,9 +541,11 @@ exports.workshopenrolledwatti = onDocumentCreated(
             const workshopData = workshopSnap.data();
             workshopName = workshopData?.detailpage?.title || "Workshop";
             messageText = workshopData?.enrollwattimessage || "";
-            mailsubject = workshopData?.mailTemplate['subject'] || "";
-            maildescription = workshopData?.mailTemplate['description'] || "";  
-            mailliveCallText = workshopData?.mailTemplate['liveCallText'] || "";  
+            // ?. on mailTemplate too: a workshop without a mailTemplate must not
+            // throw here (that skipped the WhatsApp as well) — it just gets no mail.
+            mailsubject = workshopData?.mailTemplate?.['subject'] || "";
+            maildescription = workshopData?.mailTemplate?.['description'] || "";
+            mailliveCallText = workshopData?.mailTemplate?.['liveCallText'] || "";
             categorybased = workshopData?.categorybased || false;
             evergreenWorkshop = workshopData?.evergreenWorkshop || false;
             slackchannel = workshopData?.workshopactivitychannel || null;
@@ -634,19 +636,26 @@ exports.workshopenrolledwatti = onDocumentCreated(
           mailliveCallText : mailliveCallText,
           workshopurl : workshopurl,
           }
-          await commonService.createEmailArchiveDocument({
-            emailData : dataModel,
-            datamodel : dataModel,
-            attachments : [],
-            emailTo : [profile['email']],
-            emailMap : [{[profile['email']] : newData.profileid}],
-            fileURL : '',
-            from:'starlabs@excellenceinstallation.com',
-            notes : '',
-            profileId : [newData.profileid],
-            postmarkTemplateId: postmarktemplateId,
-            templateAlias:templateAlias
-          });
+          // No enrolment mail unless the workshop's mailTemplate has BOTH a subject
+          // and a description (null, missing or blank → skip). The WhatsApp below
+          // is sent either way.
+          if (String(mailsubject).trim() && String(maildescription).trim()) {
+            await commonService.createEmailArchiveDocument({
+              emailData : dataModel,
+              datamodel : dataModel,
+              attachments : [],
+              emailTo : [profile['email']],
+              emailMap : [{[profile['email']] : newData.profileid}],
+              fileURL : '',
+              from:'starlabs@excellenceinstallation.com',
+              notes : '',
+              profileId : [newData.profileid],
+              postmarkTemplateId: postmarktemplateId,
+              templateAlias:templateAlias
+            });
+          } else {
+            console.log("workshopenrolledwatti: mailTemplate subject/description empty — enrolment mail skipped, WhatsApp only", newData.profileid, workshopId);
+          }
 
         } catch (emailError) {
           console.error('Error sending welcome email:', emailError);
