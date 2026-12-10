@@ -18,7 +18,9 @@ const participantProductSystem = require("./components/participantproduct");
 const bulkProductJobSystem = require("./components/bulkproductjobs");
 const queueSystem = require("./components/queuesystem");
 const salescrmUpdates = require("./components/salescrm-updates")
+const crmParticipantSnapshot = require("./components/crm-participant-snapshot")
 const userRegistration = require("./components/user_registration")
+const eiflixAffiliateCrm = require("./components/eiflix-affiliate-crm")
 const wishlist = require("./components/wishlist")
 const watsonUpdates = require("./components/watson-updates")
 const openViduSystem = require("./components/openVidu")
@@ -32,6 +34,7 @@ const podWorker = require("./components/pod-execution-pipeline/pod_worker")
 const seAtcUsage = require("./queue-aiatc-generation-pipeline/se_atc_usage")
 const atcOnDemand = require("./components/queue-required-stage-aiatc-creation/atc_ondemand")
 const seLiveTranscribe = require("./components/se_live_transcribe")
+const mediaSignedUrl = require("./components/media_signed_url")
 
 // Ticket System
 exports.TicketCreatedSlackNotification = ticketSystem.TicketCreatedSlackNotification; // w - "tickets/{ticketId}"
@@ -200,6 +203,7 @@ exports.updateJourneyProductDataToSalesCRM = salescrmUpdates.updateJourneyProduc
 exports.salesCaptureSlackIntegration = salescrmUpdates.salesCaptureSlackIntegration // onrequest
 exports.sendSlackNotificationSaleRejection = salescrmUpdates.sendSlackNotificationSaleRejection // u - 'salesleads/{id}'
 exports.salesCRMProfilestatus = salescrmUpdates.salesCRMProfilestatus // on request
+exports.crmParticipantSnapshot = crmParticipantSnapshot.crmParticipantSnapshot // on request — SalesCRM webhook (rep login token from the CRM web app, or x-webhook-secret): products, mode, open tickets
 
 //user registration
 exports.createProfile_registeredUser = userRegistration.createProfile_registeredUser // c - "user_data/{docid}"
@@ -220,6 +224,9 @@ exports.sendEmailOTPNewUsers = userRegistration.sendEmailOTPNewUsers
 exports.verifyEmailOTPNewUsers = userRegistration.verifyEmailOTPNewUsers
 exports.resendEmailOTPNewUsers = userRegistration.resendEmailOTPNewUsers
 exports.newuserjoinedslackintegration = userRegistration.newuserjoinedslackintegration
+// A&H affiliate sign-ups + their workshop payments -> SalesCRM funnelpurchases (POST /v1/purchases, key SALESCRM_EIFLIX_KEY, switch classify/eiflixcrm)
+exports.eiflixAffiliateSignupToCrm = eiflixAffiliateCrm.eiflixAffiliateSignupToCrm // c - "new_user_data/{docid}" (only when affiliatecode is set)
+exports.eiflixAffiliatePaymentToCrm = eiflixAffiliateCrm.eiflixAffiliatePaymentToCrm // c - "workshoppaymentlog/{paymentid}" (only an affiliate sign-up's payment)
 exports.createTvLoginRequest = workshop.createTvLoginRequest
 exports.approveTvLogin       = workshop.approveTvLogin
 exports.redeemTvLogin        = workshop.redeemTvLogin
@@ -240,12 +247,16 @@ exports.verifyWorkshopPayment      = workshop.verifyWorkshopPayment
 exports.reconcileWorkshopPayment   = workshop.reconcileWorkshopPayment
 //workshop communication
 exports.workshopenrolledwatti = workshop.workshopenrolledwatti
+exports.claimWorkshopCallPopup = workshop.claimWorkshopCallPopup // onCall - zoom call recording popup button: WhatsApp once per person
+exports.eiflixStoreInstalls = workshop.eiflixStoreInstalls // schedule 21:30 IST - Play + App Store installs -> eiflixinstalls/{yyyy-MM-dd}
 exports.workshopprogressmessage = communication.workshopprogressmessage
 exports.workshopprogressmessagev2 = communication.workshopprogressmessagev2
 exports.workshopconfiguration = workshop.workshopconfiguration
 exports.workshopautocommunicationschedule = workshop.workshopautocommunicationschedule
 exports.eiflixadscommunicationschedule = workshop.eiflixadscommunicationschedule
+exports.newuseraicall = workshop.newuseraicall
 exports.discoverpagelog = workshop.discoverpagelog
+exports.eiflixtouchpointslack = workshop.eiflixtouchpointslack // c - "eiflixtouchpoints/{docid}" -> Slack (Hot Leads "Send to Slack")
 
 //tvlogin
 exports.authorizeTvDevice = workshop.authorizeTvDevice
@@ -327,4 +338,7 @@ exports.seAtcUsageRollup = seAtcUsage.seAtcUsageRollup // schedule "0 1 * * *" A
 //scope-enhancement live transcription — Firestore trigger submits to RunPod serverless; HTTP callback writes result back
 exports.seLiveTranscribeSubmit   = seLiveTranscribe.seLiveTranscribeSubmit    // w - "live assignment/{id}"
 exports.seLiveTranscribeCallback = seLiveTranscribe.seLiveTranscribeCallback  // onRequest — RunPod webhook
+
+//storage hardening — short-lived V4 signed read URLs in place of never-expiring download tokens
+exports.getMediaUrls = mediaSignedUrl.getMediaUrls // onCall — {refs} → signed URLs, auth-gated; fenced to avatars + the ATC notes prefixes (see docs/journals/2026-11-12-getmediaurls-atc-signed-urls.md)
 
