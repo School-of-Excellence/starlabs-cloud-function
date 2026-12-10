@@ -529,27 +529,18 @@ exports.workshopenrolledwatti = onDocumentCreated(
         let messageText = "";
         let workshopurl = "";
         let workshopId = "";
-        let mailsubject = "";
-        let maildescription = "";
-        let mailliveCallText = "";
+        // The workshopconfiguration doc id: workshopsettings/{it} holds the chosen enrolment email.
+        let workshopDocId = "";
         let slackchannel = "";
-        let categorybased = false;
-        let evergreenWorkshop = false;
         if (newData['workshopref']) {
           const workshopSnap = await newData['workshopref'].get();
           if (workshopSnap.exists) {
             const workshopData = workshopSnap.data();
             workshopName = workshopData?.detailpage?.title || "Workshop";
             messageText = workshopData?.enrollwattimessage || "";
-            // ?. on mailTemplate too: a workshop without a mailTemplate must not
-            // throw here (that skipped the WhatsApp as well) — it just gets no mail.
-            mailsubject = workshopData?.mailTemplate?.['subject'] || "";
-            maildescription = workshopData?.mailTemplate?.['description'] || "";
-            mailliveCallText = workshopData?.mailTemplate?.['liveCallText'] || "";
-            categorybased = workshopData?.categorybased || false;
-            evergreenWorkshop = workshopData?.evergreenWorkshop || false;
             slackchannel = workshopData?.workshopactivitychannel || null;
             workshopId = workshopData?.docid || workshopSnap.id;
+            workshopDocId = workshopSnap.id;
             workshopurl = commonService.production
               ? `https://eiflix.com/web/workshop/${workshopData?.docid}`
               : `https://eiflix-workshop.web.app/workshop/${workshopData?.docid}`;
@@ -598,67 +589,28 @@ exports.workshopenrolledwatti = onDocumentCreated(
             { name: '1', value: watiTemplateValue(messageText) },
           ]
         };
+        // The enrolment email: the template chosen in StarLabs' Settings → Mail
+        // template (queueEnrolmentEmail). No template chosen → no email (operator
+        // 2026-12-10). The WhatsApp below is sent either way.
         try {
-          console.log(evergreenWorkshop,'consoleee evergreenWorkshop')
-          const templateAlias = evergreenWorkshop
-            ? "WorkshopEnrolledMessageEvergreen"
-            : categorybased
-              ? "WorkshopEnrolledMessage1"
-              // : "WorkshopEnrolledMessage";
-              :"workshopenrollmail"
-          const postmarktemplateId = evergreenWorkshop
-            ? '45591602'
-            : categorybased
-              ? '43859890'
-              // : '42135513';
-              :"48350274"
-          // await commonService.postmarkClient.sendEmailWithTemplate({
-          //   From: "starlabs@excellenceinstallation.com",
-          //   To: profile['email'],
-          //   TemplateAlias: templateAlias,
-          //   TemplateModel: {
-          //     name: profile['name'],
-          //     email: profile['email'],
-          //     subject: mailsubject,
-          //     workshopName:workshopName,
-          //     maildescription : maildescription,
-          //     mailliveCallText : mailliveCallText,
-          //     workshopurl : workshopurl,
-          //   },
-          // });
-
-          var dataModel = {
-          name: profile['name'],
-          email: profile['email'],
-          subject: mailsubject,
-          workshopName:workshopName,
-          maildescription : maildescription,
-          mailliveCallText : mailliveCallText,
-          workshopurl : workshopurl,
-          }
-          // No enrolment mail unless the workshop's mailTemplate has BOTH a subject
-          // and a description (null, missing or blank → skip). The WhatsApp below
-          // is sent either way.
-          if (String(mailsubject).trim() && String(maildescription).trim()) {
-            await commonService.createEmailArchiveDocument({
-              emailData : dataModel,
-              datamodel : dataModel,
-              attachments : [],
-              emailTo : [profile['email']],
-              emailMap : [{[profile['email']] : newData.profileid}],
-              fileURL : '',
-              from:'starlabs@excellenceinstallation.com',
-              notes : '',
-              profileId : [newData.profileid],
-              postmarkTemplateId: postmarktemplateId,
-              templateAlias:templateAlias
-            });
+          const mailResult = await queueEnrolmentEmail({
+            db: admin.firestore(),
+            workshopId: workshopDocId,
+            profile,
+            profileId: newData.profileid,
+            enrolledId: snapshot.id,
+            workshopName,
+            workshopurl,
+          });
+          if (mailResult.status === "queued") {
+            console.log("workshopenrolledwatti: enrolment email queued", newData.profileid, workshopDocId, mailResult);
+          } else if (mailResult.status === "notchosen") {
+            console.log("workshopenrolledwatti: no email template chosen — no enrolment email, WhatsApp only", newData.profileid, workshopDocId);
           } else {
-            console.log("workshopenrolledwatti: mailTemplate subject/description empty — enrolment mail skipped, WhatsApp only", newData.profileid, workshopId);
+            console.warn("workshopenrolledwatti: enrolment email not sent", newData.profileid, workshopDocId, mailResult);
           }
-
         } catch (emailError) {
-          console.error('Error sending welcome email:', emailError);
+          console.error("workshopenrolledwatti: enrolment email failed", newData.profileid, workshopDocId, emailError?.message || emailError);
         }
 
         // Forward the enrolment to Customer.io. The webhook URL lives in
@@ -4394,6 +4346,114 @@ exports.callPopupWhatsAppParameters = callPopupWhatsAppParameters;
 exports.callPopupEmailModel = callPopupEmailModel;
 exports.callPopupEmailTemplateReady = callPopupEmailTemplateReady;
 exports.callPopupEmailAttachments = callPopupEmailAttachments;
+
+// ── Enrolment email: the template chosen in Settings → Mail template ──────
+//
+// StarLabs' workshop editor, Settings → Mail template → "Email template", saves
+// `workshopsettings/{workshop id}.mail` = { templateid: <email templates doc id>,
+// emailData: { <variable>: {type: 'name'|'workshopname'|'workshopurl'} |
+// {type: 'static', value} } }. workshopenrolledwatti sends THAT template to each
+// person who enrols. No template chosen → no enrolment email (operator
+// 2026-12-10, "Send no email"); the old fixed templates and the workshop's
+// mailTemplate subject/description/liveCallText are no longer used.
+
+const ENROL_EMAIL_FROM = "starlabs@excellenceinstallation.com";
+const ENROL_EMAIL_BROADCAST = "Workshop Enrolled";
+
+/**
+ * The Postmark TemplateModel from the workshop's saved `emailData`: each
+ * variable's source → its value ('name' → the person's name, 'workshopname' →
+ * the workshop's title, 'workshopurl' → its link, 'static' → the typed text).
+ * An unknown or malformed source is left out. Nested and {{name}}-filled by
+ * callPopupEmailModel, so a dotted variable (`person.name`) works as for the
+ * popup, and `{{name}}` typed into a static text becomes the person's name.
+ */
+function enrolmentEmailModel(emailData, values) {
+  const data = emailData && typeof emailData === "object" && !Array.isArray(emailData) ? emailData : {};
+  const v = values || {};
+  const flat = {};
+  for (const [variable, source] of Object.entries(data)) {
+    const type = source && typeof source === "object" ? source.type : null;
+    if (type === "name") {
+      flat[variable] = String(v.name ?? "");
+    } else if (type === "workshopname") {
+      flat[variable] = String(v.workshopname ?? "");
+    } else if (type === "workshopurl") {
+      flat[variable] = String(v.workshopurl ?? "");
+    } else if (type === "static") {
+      flat[variable] = String(source.value ?? "");
+    }
+  }
+  return callPopupEmailModel(flat, v.name);
+}
+
+/**
+ * Queues the enrolment email for one person with the template chosen for the
+ * workshop: one `email archive` row, the same shape the zoom popup's email
+ * writes (sendCallPopupEmail), which the archive sender sends through Postmark
+ * and which it skips for a delivery-held profile. Returns {status, ...}:
+ *  - `notchosen`: the workshop has no template chosen → no email;
+ *  - `noemail`: the person has no usable email address;
+ *  - `failed`: the chosen template is gone, or not active + approved +
+ *    validated (callPopupEmailTemplateReady) → no email;
+ *  - `queued`: the archive row was written.
+ */
+async function queueEnrolmentEmail({ db, workshopId, profile, profileId, enrolledId, workshopName, workshopurl }) {
+  if (!workshopId || String(workshopId).includes("/")) {
+    return { status: "notchosen" };
+  }
+  const settingsSnap = await db.collection("workshopsettings").doc(String(workshopId)).get();
+  const mail = settingsSnap.exists ? (settingsSnap.data() || {}).mail : null;
+  const template = String((mail && typeof mail === "object" && mail.templateid) || "").trim();
+  if (!template || template.includes("/")) {
+    return { status: "notchosen" };
+  }
+  const email = String((profile && profile.email) || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { status: "noemail", template };
+  }
+  const templateSnap = await db.collection("email templates").doc(template).get();
+  const templateDoc = (templateSnap.exists && templateSnap.data()) || null;
+  if (!templateDoc) {
+    return { status: "failed", template, error: "Email template not found." };
+  }
+  if (!callPopupEmailTemplateReady(templateDoc)) {
+    return { status: "failed", template, error: "Email template is not active, approved and validated." };
+  }
+  const archiveRef = db.collection("email archive").doc();
+  await archiveRef.set({
+    docid: archiveRef.id,
+    body: templateDoc.htmlbody ?? null,
+    broadcastname: ENROL_EMAIL_BROADCAST,
+    createdby: "automated",
+    datamodel: enrolmentEmailModel(mail.emailData, {
+      name: profile.name,
+      workshopname: workshopName,
+      workshopurl,
+    }),
+    ...callPopupEmailAttachments(templateDoc),
+    date: new Date(),
+    emailid: [email],
+    emailmap: [{ [email]: profileId }],
+    fileUrl: "",
+    from: ENROL_EMAIL_FROM,
+    notes: "",
+    postmarktemplateid: templateDoc.postmarktemplateid || null,
+    profileid: [profileId],
+    sent: [],
+    status: "send",
+    servername: templateDoc.servername || null,
+    subject: templateDoc.subject ?? null,
+    templatedocid: templateDoc.docid || templateSnap.id,
+    templateid: templateDoc.templateid || templateDoc.templatealias || null,
+    variableoption: "automated",
+    type: "workshopenrolled",
+    metadata: { workshopid: String(workshopId), enrolledid: enrolledId || null },
+  });
+  return { status: "queued", template, archiveid: archiveRef.id };
+}
+exports.enrolmentEmailModel = enrolmentEmailModel;
+exports.queueEnrolmentEmail = queueEnrolmentEmail;
 
 // ── EiFlix store installs (marketing KPI dashboard) ───────────────────────
 // Once a day, the official store numbers → eiflixinstalls/{yyyy-MM-dd}:
