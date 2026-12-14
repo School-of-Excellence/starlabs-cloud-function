@@ -45,7 +45,7 @@ const MYOPERATOR_TOKEN = defineSecret("MYOPERATOR_TOKEN");
 
 const postmark = require("postmark");
 // Postmark server tokens come from Cloud Secret Manager, declared once in service.js. Functions that
-// pick a server by a doc's `servername` field bind all five (`secrets: POSTMARK_SECRETS`); the field
+// pick a server by a doc's `servername` field bind all six (`secrets: POSTMARK_SECRETS`); the field
 // must equal one of the secret names.
 const POSTMARK_SECRETS = Object.values(commonService.postmarkSecrets);
 function postmarkServersMap() {
@@ -112,6 +112,7 @@ exports.notifyMobileApp = onDocumentCreated({
   const receivingApp = notificationData["receivingapp"] || "breakthroughsapp";
   const sendBreakthroughs = receivingApp === "all" || receivingApp === "breakthroughsapp";
   const sendEiflix = receivingApp === "all" || receivingApp === "eiflixapp";
+  const sendSolarvoice = receivingApp === "all" || receivingApp === "solarvoiceapp";
 
   if (profileID.length === 0) {
     console.log("No profiles to notify");
@@ -295,6 +296,20 @@ exports.notifyMobileApp = onDocumentCreated({
       }
     }
 
+    if (sendSolarvoice) {
+      for (let a = 0; a < profileID.length; a += 30) {
+        const profileList = profileID.slice(a, a + 30).map(e =>
+          admin.firestore().collection("profile_data").doc(e)
+        );
+        fcmPromises.push(
+          admin.firestore().collection("solarvoice fcm token")
+            .where("profile_ref", "in", profileList).where("active", "==", true).get()
+            .catch(err => { console.error("Solar Voice FCM token fetch batch failed:", err);
+          return { docs: [] }; })
+        );
+      }
+    }
+    
     fcmPromises.push(...AHCRMPromises);
     console.log("ahcrm promises", AHCRMPromises.length);
     const fcmResults = await Promise.all(fcmPromises);
@@ -4898,16 +4913,29 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
         // person, and everyone who replied in the thread — minus the author.
         const ids = new Set();
         const questionDoc = await admin.firestore().collection("workshopQA").doc(data["replyid"]).get();
-        if (questionDoc.exists && questionDoc.data()["profileid"]) {
-          ids.add(questionDoc.data()["profileid"]);
+        const questionData = questionDoc.exists ? (questionDoc.data() || {}) : {};
+        // "Admin Only" threads (CMS "Move to Admin Only" sets onetoone: true on
+        // the question and its replies) are private to the asker and the team:
+        // only the question's author is notified, never the tagged person or
+        // the other people who replied before the thread was moved.
+        const isPrivate = data["onetoone"] === true || questionData["onetoone"] === true;
+        if (questionData["profileid"]) {
+          ids.add(questionData["profileid"]);
         }
-        if (data["tag"]) {
-          ids.add(data["tag"]);
+        if (!isPrivate) {
+          if (data["tag"]) {
+            ids.add(data["tag"]);
+          }
+          const threadReplies = await admin.firestore().collection("workshopQA").where("replyid", "==", data["replyid"]).get();
+          threadReplies.docs.forEach(d => { const p = d.data()["profileid"]; if (p) ids.add(p); });
+        } else {
+          console.log("EiFlix Q&A push: private (Admin Only) thread, notifying the asker only");
         }
-        const threadReplies = await admin.firestore().collection("workshopQA").where("replyid", "==", data["replyid"]).get();
-        threadReplies.docs.forEach(d => { const p = d.data()["profileid"]; if (p) ids.add(p); });
         ids.delete(authorId);
         recipientIds = [...ids];
+      } else if (data["onetoone"] === true) {
+        // A question created as "Admin Only" is never announced to the workshop.
+        console.log("EiFlix Q&A push: private (Admin Only) question, no workshop push");
       } else {
         // A new question notifies every enrolled participant — minus the author.
         const enrolled = await admin.firestore().collection("workshop participant enrolled")
@@ -4938,6 +4966,10 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
               type: "workshop_qa",
               workshopId: `${data["workshopId"]}`,
               workshopTitle: `${workshopname}`,
+              // Which thread to open on tap: the question, and the new message
+              // in it (the question itself for a new question).
+              questionId: `${isReply ? data["replyid"] : snapshot.id}`,
+              messageId: `${snapshot.id}`,
               click_action: "FLUTTER_NOTIFICATION_CLICK",
             },
             android: { priority: "high", notification: { channelId: "eiflix_qa", sound: "default" } },
@@ -4959,9 +4991,77 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
     }
   });
 
-  exports.workshopFormsSubmission = onDocumentCreated({document: "formsByClient/{docid}", database: "firestore-forms"}, async (document) => {
+  // Forms sent to SalesCRM (POST /v1/forms, the CRM's "EiFlix-funnel" key). Production only: the key is the live CRM's.
+  //  1. A form whose formid is in classify/formstocrm `formsid`: sent for EVERY user, workshop form or not.
+  //  2. A workshop form (workshopref set) of a user who signed up through an A&H affiliate link: profileid in
+  //     new_user_data, whose `affiliate` map has a code (2026-12-04).
+  const SALESCRM_EIFLIX_FORMS_KEY = defineSecret("SALESCRM_EIFLIX_FORMS_KEY");
+  const SALESCRM_FORMS_URL = "https://us-central1-salesleadcrm.cloudfunctions.net/crmApi/v1/forms";
+
+  // An answer as text. A date (Timestamp) is the day picked: the app stores local midnight, so +12 h in UTC is that day.
+  function crmAnswerText(value) {
+    if (value === undefined || value === null || value === "") return null;
+    if (typeof value.toDate === "function") return new Date(value.toDate().getTime() + 12 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    if (Array.isArray(value)) return value.map(crmAnswerText).filter((v) => v !== null).join(", ") || null;
+    if (typeof value === "object") return Object.entries(value).map(([k, v]) => `${k.trim()}: ${crmAnswerText(v) ?? ""}`).join(", ") || null;
+    return String(value);
+  }
+
+  async function sendFormToCrm(docid, data) {
+    if (!commonService.production) return;
+    const profileid = data["profileid"];
+    if (!profileid) return;
+    const db = admin.firestore();
+    let profile = null;
+    let why = null;
+    // 1. The formid is in classify/formstocrm `formsid`: every user (profile_data, else new_user_data).
+    const list = await db.collection("classify").doc("formstocrm").get();
+    const formsid = list.exists && Array.isArray(list.data()["formsid"]) ? list.data()["formsid"].map((id) => String(id).trim()) : [];
+    if (data["formid"] != null && formsid.includes(String(data["formid"]).trim())) {
+      profile = await getProfileData(profileid);
+      why = "formstocrm";
+    } else if (data["workshopref"] != null) {
+      // 2. A workshop form: the profile id is in new_user_data and its `affiliate` map has the code.
+      const userSnap = await db.collection("new_user_data").doc(profileid).get();
+      const affiliate = userSnap.exists ? userSnap.data()["affiliate"] : null;
+      if (affiliate && typeof affiliate === "object" && affiliate["code"]) {
+        profile = userSnap.data();
+        why = affiliate["code"];
+      }
+    }
+    if (!profile) return;
+    // profile_data has `number` + `countrycode`, new_user_data `phonenumber` + `countryCode`.
+    const number = profile["number"] ?? profile["phonenumber"];
+    const code = String(profile["countrycode"] || profile["countryCode"] || "+91").trim();
+    const body = {
+      email: profile["email"] || null,
+      name: profile["name"] || null,
+      phone: number ? `${code.startsWith("+") ? code : `+${code}`} ${String(number).trim()}` : null,
+      formname: data["formname"] || null,
+      formid: data["formid"] != null ? String(data["formid"]) : null,
+      submissionid: docid,
+      answers: (Array.isArray(data["formarray"]) ? data["formarray"] : [])
+        .filter((f) => f && f["fieldname"])
+        .map((f) => ({ question: String(f["fieldname"]).trim(), answer: crmAnswerText(f["value"]) }))
+        .slice(0, 100), // the CRM takes at most 100 answers
+    };
+    const res = await axios.post(SALESCRM_FORMS_URL, body, {
+      headers: { "Authorization": `Bearer ${SALESCRM_EIFLIX_FORMS_KEY.value()}`, "Content-Type": "application/json" },
+      timeout: 15000,
+      validateStatus: () => true,
+    });
+    console.log(`sendFormToCrm: form ${docid} (${why}) -> SalesCRM ${res.status}`, JSON.stringify(res.data).slice(0, 500));
+  }
+
+  exports.workshopFormsSubmission = onDocumentCreated({document: "formsByClient/{docid}", database: "firestore-forms", secrets: [SALESCRM_EIFLIX_FORMS_KEY]}, async (document) => {
     var snapshot = document.data;
     var data = snapshot.data();
+    // SalesCRM first: a form listed in classify/formstocrm goes there even when it is not a workshop form.
+    try {
+      await sendFormToCrm(snapshot.id, data);
+    } catch (e) {
+      console.error("sendFormToCrm failed:", e.message);
+    }
     if (data["workshopref"] == null) {
       console.log("workshopref is null or doesn't exist, skipping function execution");
       return;

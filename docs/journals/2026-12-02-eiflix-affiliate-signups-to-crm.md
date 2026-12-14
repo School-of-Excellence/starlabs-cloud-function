@@ -1,0 +1,165 @@
+# 2026-12-02 — EiFlix affiliate sign-ups and payments go to SalesCRM
+
+**Branch:** `eiflix-affiliate-signup`. **Status:** built, unit-tested (84 green), **not deployed** anywhere.
+**Merging this branch to `development` deploys it to `starlabs-test` at once** (see "Before merging").
+Paired work: the EiFlix web app (sends the code at sign-up) and `salescrm-cloudfunction` (captures the sign-up).
+
+**If you are about to touch `components/eiflix-affiliate-crm.js`, the affiliate fields in
+`verifyEmailOTPNewUsers`, or anything that writes `new_user_data` / `workshoppaymentlog`, read this first.**
+
+---
+
+## What it does
+
+Someone opens an EiFlix link carrying an A&H affiliate code, e.g.
+`https://eiflix.com/web/workshop/n3onsQOpfXoX3UN6nejn?ref=AH-NANDAK-QMS`, and creates an account. They become a
+SalesCRM lead **locked to that affiliate at once**, stored in the CRM's `funnelpurchases`. When they later pay for
+that workshop, the same order turns paid and the affiliate earns. Sign-ups without an affiliate code are not sent.
+
+| Step | Where | What |
+|---|---|---|
+| 1 | `verifyEmailOTPNewUsers` | New optional fields `affiliatecode`, `affiliateentryurl`, `affiliateworkshopid`, `affiliatecapturedat`, `utm` (a map of `utm_*` keys, as the web sends it), `fbclid`. Also read: `affiliateutm` / `affiliatefbclid` (the web's first build used those names) and top-level `utm_*`; any `utm_*` / `fbclid` still missing is read from the entry link's query. A valid code is stored on the `new_user_data` doc as `affiliatecode` + `affiliate` { code, how: "link", from, entryurl, workshopid, capturedat, utm?, fbclid? }. An invalid code is ignored. **Sign-up never fails because of these fields.** |
+| 2 | `eiflixAffiliateSignupToCrm` (c - `new_user_data/{docid}`) | Only when `affiliatecode` is set. POST `{BASE}/v1/purchases`, `status: "pending"`, `metadata.event: "signup"`, no `abandonafterminutes` (so the CRM makes the person and the lead now), `autocall: false`. |
+| 3 | `eiflixAffiliatePaymentToCrm` (c - `workshoppaymentlog/{paymentid}`) | Only for an affiliate sign-up's payment. The same orderid, `status: "paid"`, `paymentid`, `purchasedat` = Razorpay's payment time, `amount` = the paid amount, `metadata.event: "payment"` (+ `affiliatecode`). |
+
+`settleWorkshopPayment` writes `workshoppaymentlog/{paymentId}` once per payment (merge on retries), for every
+settle path (verify, reconcile, sweep). Triggering on its creation means **no payment code was touched**.
+
+## The contract (shared with the web app and the CRM — change all three together)
+
+- **Code:** `/^AH-[A-Z0-9][A-Z0-9-]{1,30}$/` after trim + upper-case (the CRM's `CODE_RE`).
+- **orderid:** `eiflix-<uid>-<workshopid or 'signup'>`. The CRM keeps one order per orderid, so every resend is safe.
+  A payment for workshop W uses `eiflix-<uid>-W`: the sign-up's order when the link was W's, else a new paid order.
+- **BASE:** `fir-sample-aae4a` → `https://us-central1-salesleadcrm.cloudfunctions.net/crmApi`; `starlabs-test` →
+  `https://us-central1-salescrm-test-19.cloudfunctions.net/crmApi`; any other project sends nothing and writes nothing.
+- **Key:** Secret Manager `SALESCRM_EIFLIX_KEY` (a CRM per-system key, system `eiflix`, scope `purchases:write`).
+- **Switch:** `classify/eiflixcrm` `{ enabled: boolean, pipelineid: string }`. Missing, not enabled, or no
+  `pipelineid` → nothing is sent, one log line, and the user doc records `off`.
+- **Metadata** is a flat string map. The contract's names come first (`event`, `formname`, `affiliatecode`,
+  `affiliatehow`, `eiflixuid`, `workshopid`, `entryurl`, `completeurl`, `platform`, `signedupat`, `utm_*`,
+  `fbclid`), then every other sign-up field as a string (lower-case names). The CRM keeps only **30** pairs, so the
+  list is cut at 30 here, never in the middle of the contract's names. Names the CRM reads with a meaning
+  (`ref`, `test`, `page`) are never filled from a user field.
+- Also sent, beyond the contract: `profileid` (the CRM matches Breakthroughs/EiFlix profiles on it) and the lead's
+  `utm` map.
+
+## Where the outcome is
+
+On the user's `new_user_data` doc:
+
+- `affiliate.crm` — the sign-up.
+- `affiliate.crmpayments.<paymentid>` — each payment.
+
+Both `{ status, orderid, purchaseid, result, personid, leadid, httpstatus, requestid, error, attempts,
+phonedropped, at }`. `status`: `sent` · `failed` · `retrying` · `off` · `skipped`. To find sign-ups that never
+reached the CRM: `affiliatecode` set and `affiliate.crm.status` not `sent`. To send them again, see "Resending".
+
+## Retries
+
+- Network error, 5xx, **408, 409, 429**: 3 tries in the function (0 s, 2 s, 6 s). 409 is retried although it is a
+  4xx: it is the CRM's "two requests raced, send it again".
+- Still failing: the doc says `retrying` and the function throws; the trigger has `retry: true`, so Cloud Functions
+  redelivers the event. Once the event is **6 hours** old (`MAX_RETRY_AGE_MS`) it is recorded `failed` and dropped.
+  Any unexpected error follows the same age rule.
+- **401** (bad key), **403** (key without `purchases:write`), **404** (no `crmApi` route: the CRM side not deployed
+  yet) and a **400 whose `fields` name the pipeline** (wrong `pipelineid` in `classify/eiflixcrm`) are mistakes only a
+  fix on our side ends. Each event tries once (no 2 s / 6 s retries), records `retrying` and throws, so Cloud
+  Functions redelivers it until it is 6 hours old. **A fix within 6 hours sends every sign-up of that window.** The
+  switch is read on every delivery, so a pipeline id fix needs nothing else. A key fix is `secrets:set` **plus a
+  redeploy of the two triggers** (a function keeps the secret version it was deployed with).
+- Any other 4xx is final (`failed`). Exception: a 400 whose `fields` name the phone is sent once more **without the
+  phone**, so a number the CRM can't read never loses the lead (`phonedropped: true`).
+
+## Resending
+
+`scripts/eiflix-affiliate-resend.js` (repo root) sends again, through the triggers' own handlers, every affiliate
+sign-up whose `affiliate.crm.status` is not `sent` / `skipped` (failed, off, retrying, or never written) and every
+payment in `affiliate.crmpayments` not `sent` (re-read from `workshoppaymentlog/<paymentid>`): the sign-up first,
+then its payments. Use it after a fix that came later than 6 hours, or for sign-ups made while the switch was off.
+Dry run by default; `--send` sends. A failure is recorded `failed` (nothing redelivers it); run it again.
+
+```
+gcloud auth application-default login
+node scripts/eiflix-affiliate-resend.js --project starlabs-test [--since 2026-12-02T00:00:00Z] [--doc <new_user_data id>]
+SALESCRM_EIFLIX_KEY="$(gcloud secrets versions access latest --secret SALESCRM_EIFLIX_KEY --project starlabs-test)" \
+  node scripts/eiflix-affiliate-resend.js --project starlabs-test --send
+```
+
+Only `starlabs-test` and `fir-sample-aae4a` are accepted; `--send` on `fir-sample-aae4a` asks you to type `PROD`.
+Safe to repeat: the CRM keeps one order per orderid, and a sign-up whose payment already went is skipped here
+(`paid_first`) and refused by the CRM (`result: unchanged`).
+
+## Four things that will bite you
+
+**1. `?ref=` means two things in EiFlix.** A friend referral carries a profile id (`refferedprofile`); an affiliate
+link carries `AH-…`. A Firestore profile id never has a dash. Web builds older than this change put any `?ref=` into
+`refferedprofile`, so an `AH-` value arriving there is moved to `affiliatecode` (`affiliate.from: "refferedprofile"`)
+and `refferedprofile` is stored as `null`. A real profile id is never touched.
+
+**2. A late sign-up must never undo a payment.** The CRM moves an order from `paid` back to `pending` if asked. The
+sign-up trigger therefore re-reads the user doc and skips (`skipped`) when a payment for the same orderid was
+already `sent`.
+
+**3. `onDocumentCreated` only.** `verifyEmailOTPNewUsers` writes the doc with `set()`. If the CRM's
+`personProfileWebhook` hands back a profile id whose `new_user_data` doc already exists (an old EiFlix account whose
+Auth user was deleted), that write is an update and the sign-up is not sent. Rare; it shows as `affiliatecode`
+without `affiliate.crm`.
+
+**4. Re-buying the same workshop reuses the orderid.** The second payment updates the same CRM order (new
+`paymentid` and amount). Whether that earns again is the CRM's rule, not ours.
+
+## Forms → SalesCRM (2026-12-04)
+
+In `workshopFormsSubmission` (`components/communication.js`), first thing, before its `workshopref` check:
+`sendFormToCrm` sends a `formsByClient` form to SalesCRM when
+1. its `formid` is in `classify/formstocrm` → `formsid` (array of formid strings): for EVERY user, workshop form or
+   not; the contact comes from `profile_data`, else `new_user_data` (`getProfileData`); or
+2. it is a workshop form (`workshopref` set) and `new_user_data/{profileid}` has an `affiliate` map with a `code`.
+
+It POSTs `https://us-central1-salesleadcrm.cloudfunctions.net/crmApi/v1/forms` with
+`{ email, name, phone, formname, formid, submissionid: <formsByClient doc id>, answers: [{ question: fieldname, answer }] }`
+and the CRM's "EiFlix-funnel" key (secret `SALESCRM_EIFLIX_FORMS_KEY`, set in `fir-sample-aae4a` only). Production
+only (`commonService.production`). One try, result logged (`sendFormToCrm: form <id> (formstocrm | AH-…) -> SalesCRM <status>`);
+a CRM error never stops the Slack message, which still runs for workshop forms only. Deploy: `firebase deploy --only functions:workshopFormsSubmission --project
+fir-sample-aae4a`. **Every functions deploy of this codebase now needs that secret in the target project**, so set it
+(a placeholder is fine) in `starlabs-test` before deploying anything there. Local test:
+`functions/test/unit/workshop-forms-affiliate-crm.test.js` (11, gitignored).
+
+## Files
+
+- **New:** `functions/components/eiflix-affiliate-crm.js` (both triggers, the body builders, the sender).
+- **New:** `scripts/eiflix-affiliate-resend.js` (the resend tool; not deployed).
+- **Changed:** `functions/components/user_registration.js` (affiliate fields in `verifyEmailOTPNewUsers`),
+  `functions/index.js` (two exports), `functions-manifest.json` (regenerated: 172 functions, 90 triggers).
+- **Tests (local only — `functions/test/` is gitignored):** `functions/test/unit/eiflix-affiliate-crm.test.js`,
+  84 tests: code format, request parsing (incl. the web's exact `affiliateRegistrationFields` payload, both field
+  spellings, and utm/fbclid from the entry link), body = contract, metadata cap, retries, 4xx (final vs. fixable),
+  phone fallback, payment mapping, the paid-first guard, the resend script. `npx jest test/unit/eiflix-affiliate-crm.test.js`.
+
+## Before merging (operator, test first)
+
+**The merge is the deploy.** `.github/workflows/deploy-functions.yml` runs on every push to `development` that
+touches `functions/**` and deploys **all** functions to `starlabs-test` with `--non-interactive`. Both new triggers
+bind `SALESCRM_EIFLIX_KEY`; when a bound secret does not exist in the project, the non-interactive CLI stops the
+**whole** deploy, so no function at all reaches `starlabs-test` until the secret exists. The workflow's "Run
+workflow" button deploys the same way to `launch-your-legacy-development` (alias `staging`) and `fir-sample-aae4a`.
+
+1. **Secret, in all three projects, before the merge:**
+   `firebase functions:secrets:set SALESCRM_EIFLIX_KEY --project <project>` for `starlabs-test`,
+   `launch-your-legacy-development` and `fir-sample-aae4a`. A placeholder value is enough to unblock a deploy; the
+   real CRM token goes into `starlabs-test` (then `fir-sample-aae4a`) before the switch is turned on.
+   `launch-your-legacy-development` has no CRM and sends nothing, so it keeps the placeholder.
+2. **Switch off:** leave `classify/eiflixcrm` missing or `enabled: false` in every project until step 4. The
+   deployed triggers then send nothing (each affiliate sign-up records `off`; the resend script can send them later).
+3. **CRM first:** the CRM's `eiflix-signup-capture` branch (salescrm-cloudfunction) must be live in the CRM project:
+   it holds the sign-up capture rule and the guard that stops a late sign-up from pulling a paid order back to
+   pending (`crm-api-purchases.js` `updatePurchase`). This side's `paid_first` check covers only a payment that was
+   already sent, not two requests at the same moment. Then make the CRM per-system key (system `eiflix`, scope
+   `purchases:write`) on `salescrm-test-19` (later `salesleadcrm`), set it as the secret, and redeploy the two
+   triggers so they pick up that version.
+4. **Switch on:** create the CRM pipeline "EiFlix sign-ups", then `classify/eiflixcrm` = `{ enabled: true,
+   pipelineid: "<its id>" }` in the EiFlix project.
+5. Sign up through an `?ref=AH-…` link on the test web app → `affiliate.crm.status: "sent"` on the user doc, the
+   order in the CRM's `funnelpurchases`, the lead in "EiFlix sign-ups" with no AI call, the person locked to the
+   affiliate, and the link's utm on the lead. Then pay → `affiliate.crmpayments.<pay_…>.status: "sent"` and the
+   order `paid`. A `retrying` / `failed` status names the CRM's answer in `error`; fix it within 6 hours, or resend.

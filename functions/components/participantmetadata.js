@@ -1292,11 +1292,30 @@ async function fv_embed(session, rgb112) {
 }
 
 // image Buffer -> { mbf:[512], r50:[512] } or null (no face).
+// Default "no photo" images (cartoon avatar used by ~1500 profiles, blank white):
+// never vectorise them, or everyone using them would match each other.
+const FV_PLACEHOLDER_MD5 = new Set([
+  '6f99ea5782a2fbb58946a65f4552e697', // profile-image-png-14.png (default avatar)
+  'f814bc6369c7d64f771898a2b5454108', // profile-blank-whitebg.png
+]);
 async function fv_computeVectors(imgBuffer) {
   const sharp = require('sharp');
+  const md5 = require('crypto').createHash('md5').update(imgBuffer).digest('hex');
+  if (FV_PLACEHOLDER_MD5.has(md5)) return null;
   const sessions = await fv_getSessions();
   const meta = await sharp(imgBuffer).metadata();
-  const face = await fv_detectFace(sessions.det, imgBuffer, meta.width, meta.height);
+  let face = await fv_detectFace(sessions.det, imgBuffer, meta.width, meta.height);
+  if (!face) {
+    // Close-up selfies where the face fills the frame: SCRFD misses faces that
+    // large or cut off at the edges. Retry with a black border of half the long
+    // side, then map the points back to the original photo.
+    const pad = Math.round(Math.max(meta.width, meta.height) * 0.5);
+    const padded = await sharp(imgBuffer)
+      .extend({ top: pad, bottom: pad, left: pad, right: pad, background: { r: 0, g: 0, b: 0 } })
+      .png().toBuffer();
+    face = await fv_detectFace(sessions.det, padded, meta.width + 2 * pad, meta.height + 2 * pad);
+    if (face) face.kps = face.kps.map(([x, y]) => [x - pad, y - pad]);
+  }
   if (!face) return null;
   const { data, info } = await sharp(imgBuffer)
     .removeAlpha().toColourspace('srgb').raw().toBuffer({ resolveWithObject: true });

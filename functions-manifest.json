@@ -184,6 +184,13 @@
       "codebase": "default"
     },
     {
+      "name": "claimWorkshopCallPopup",
+      "type": "onCall",
+      "file": "components/workshop.js",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
       "name": "clearParticipantReady",
       "type": "onRequest",
       "file": "components/queuesystem.js",
@@ -327,6 +334,29 @@
     },
     {
       "name": "eiflixadscommunicationschedule",
+      "type": "onSchedule",
+      "file": "components/workshop.js",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
+      "name": "eiflixAffiliatePaymentToCrm",
+      "type": "onDocumentCreated",
+      "file": "components/eiflix-affiliate-crm.js",
+      "triggerPath": "workshoppaymentlog/{paymentid}",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
+      "name": "eiflixAffiliateSignupToCrm",
+      "type": "onDocumentCreated",
+      "file": "components/eiflix-affiliate-crm.js",
+      "triggerPath": "new_user_data/{docid}",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
+      "name": "eiflixStoreInstalls",
       "type": "onSchedule",
       "file": "components/workshop.js",
       "emulatorLoaded": false,
