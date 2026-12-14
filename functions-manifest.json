@@ -1169,6 +1169,13 @@
       "codebase": "default"
     },
     {
+      "name": "updateTemporaryCohort",
+      "type": "onSchedule",
+      "file": "components/bigcohorts.js",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
       "name": "uploadContentToPublitio",
       "type": "onRequest",
       "file": "components/content.js",
