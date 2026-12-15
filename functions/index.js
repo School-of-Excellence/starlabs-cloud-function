@@ -35,6 +35,7 @@ const seAtcUsage = require("./queue-aiatc-generation-pipeline/se_atc_usage")
 const atcOnDemand = require("./components/queue-required-stage-aiatc-creation/atc_ondemand")
 const seLiveTranscribe = require("./components/se_live_transcribe")
 const mediaSignedUrl = require("./components/media_signed_url")
+const viewAs = require("./components/view_as")
 
 // Ticket System
 exports.TicketCreatedSlackNotification = ticketSystem.TicketCreatedSlackNotification; // w - "tickets/{ticketId}"
@@ -341,4 +342,7 @@ exports.seLiveTranscribeCallback = seLiveTranscribe.seLiveTranscribeCallback  //
 
 //storage hardening — short-lived V4 signed read URLs in place of never-expiring download tokens
 exports.getMediaUrls = mediaSignedUrl.getMediaUrls // onCall — {refs} → signed URLs, auth-gated; fenced to avatars + the ATC notes prefixes (see docs/journals/2026-11-12-getmediaurls-atc-signed-urls.md)
+
+//View as participant — full-access sign-in pass for admins (Segment Board browser viewer and QR link)
+exports.viewAsToken = viewAs.viewAsToken // onCall — admin-only; {profileid} → custom token for that participant with claim viewer:true
 

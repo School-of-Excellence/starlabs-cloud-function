@@ -1237,6 +1237,13 @@
       "codebase": "default"
     },
     {
+      "name": "viewAsToken",
+      "type": "onCall",
+      "file": "components/view_as.js",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
       "name": "watiResponseCapture",
       "type": "onRequest",
       "file": "components/communication.js",
