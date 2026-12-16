@@ -20,6 +20,7 @@ const ociCore = require("oci-core");
 const livekitServer = require("livekit-server-sdk");
 const axios = require("axios");
 const commonService = require("./service");
+const { serviceState, readyCount, timeReadyAt, probeLivekit } = require("./ociServiceReady");
 
 const LIVEKIT_URL_OCI = defineSecret("LIVEKIT_URL_OCI");
 const LIVEKIT_API_KEY_OCI = defineSecret("LIVEKIT_API_KEY_OCI");
@@ -197,6 +198,14 @@ function mapOciMasterState(ociState) {
 
 // ---- Status collection (shared by the scheduler, the event webhook and the HTTP controls) ----
 
+// Is LiveKit on the master answering? null when this function has no LiveKit secrets bound.
+async function checkOciLivekit() {
+  let url, key, secret;
+  try { url = LIVEKIT_URL_OCI.value(); key = LIVEKIT_API_KEY_OCI.value(); secret = LIVEKIT_API_SECRET_OCI.value(); }
+  catch (_) { return null; }
+  return probeLivekit(livekitServer.RoomServiceClient, url, key, secret);
+}
+
 // Read master + pool truth from the OCI API. Never trusts event payloads for state.
 async function collectOciStatus(clients) {
   const { compute, mgmt, vnet } = clients;
@@ -256,11 +265,23 @@ async function collectOciStatus(clients) {
     };
   });
 
+  // Ready also needs LiveKit on the master to answer (plan 2026-12-09-oci-ready-means-livekit-answers): the
+  // 8-minute rule alone let the call page show Join Call while every join failed. `timeReady` keeps the time
+  // rule's count; `readyAt` (ms) lets ociStatusCheck recount it without asking Oracle again.
+  const readyAt = poolInstances.items
+    .filter(i => (i.state || "") === "Running" && i.timeCreated && !isNaN(new Date(i.timeCreated).getTime()))
+    .map(i => new Date(i.timeCreated).getTime() + MEDIA_NODE_READY_AFTER_MS);
+  instanceStates.timeReady = instanceStates.ready;
+  const service = masterState === "running" ? serviceState(await checkOciLivekit()) : "down";
+  master.service = service;
+  master.serviceCheckedAtMs = now;
+  instanceStates.ready = readyCount(service, instanceStates.timeReady);
+
   let scalingStatus = 'stable';
   if (instancePool.size > instanceStates.healthy) scalingStatus = 'scaling-up';
   else if (instanceStates.terminating > 0) scalingStatus = 'scaling-down';
 
-  console.log(`OCI pool: size=${instancePool.size} healthy=${instanceStates.healthy} ready=${instanceStates.ready} status=${scalingStatus}`);
+  console.log(`OCI pool: size=${instancePool.size} healthy=${instanceStates.healthy} ready=${instanceStates.ready} (time rule ${instanceStates.timeReady}, livekit ${service}) status=${scalingStatus}`);
 
   return {
     master,
@@ -271,6 +292,7 @@ async function collectOciStatus(clients) {
       maxSize: MAX_MEDIA_NODES,
       instanceStates: instanceStates,
       instances: instances,
+      readyAt: readyAt,
       scalingStatus: scalingStatus,
     },
   };
@@ -828,7 +850,7 @@ async function requireSignedIn(req, res, action) {
   return null;
 }
 
-exports.startOciMasterHTTP = onRequest({ secrets: [...exports.API_SECRETS], cors: true }, async (req, res) => {
+exports.startOciMasterHTTP = onRequest({ secrets: [...exports.API_SECRETS, ...exports.SECRETS], cors: true }, async (req, res) => {
   try {
     if (!(await requireSignedIn(req, res, 'startOciMasterHTTP'))) return;
     console.log('Start OCI master node request');
@@ -849,7 +871,7 @@ exports.startOciMasterHTTP = onRequest({ secrets: [...exports.API_SECRETS], cors
   }
 });
 
-exports.stopOciMasterHTTP = onRequest({ secrets: [...exports.API_SECRETS], cors: true }, async (req, res) => {
+exports.stopOciMasterHTTP = onRequest({ secrets: [...exports.API_SECRETS, ...exports.SECRETS], cors: true }, async (req, res) => {
   try {
     if (!(await requireSignedIn(req, res, 'stopOciMasterHTTP'))) return;
     console.log('Stop OCI master node request');
@@ -875,7 +897,7 @@ exports.stopOciMasterHTTP = onRequest({ secrets: [...exports.API_SECRETS], cors:
   }
 });
 
-exports.scaleOciMediaNodes = onRequest({ secrets: [...exports.API_SECRETS], cors: true }, async (req, res) => {
+exports.scaleOciMediaNodes = onRequest({ secrets: [...exports.API_SECRETS, ...exports.SECRETS], cors: true }, async (req, res) => {
   try {
     if (!(await requireSignedIn(req, res, 'scaleOciMediaNodes'))) return;
     const { action } = req.body;
@@ -917,12 +939,47 @@ exports.scaleOciMediaNodes = onRequest({ secrets: [...exports.API_SECRETS], cors
   }
 });
 
+// ---- Quick LiveKit re-check for waiting call pages (plan 2026-12-09-oci-ready-means-livekit-answers) ----
+// The status is otherwise refreshed every 5 minutes or on an Oracle VM event, and LiveKit coming up is neither.
+// A call page waiting on a running master calls this every 30 s. It asks LiveKit only (no Oracle calls, so no
+// "Too many requests"), at most once per 20 s however many pages ask, and rewrites `ready` from the stored
+// readyAt times. Signed-in users only.
+const SERVICE_CHECK_MIN_GAP_MS = 20 * 1000;
+exports.ociStatusCheck = onRequest({ secrets: [...exports.SECRETS], cors: true }, async (req, res) => {
+  try {
+    if (!(await requireSignedIn(req, res, 'ociStatusCheck'))) return;
+    const ref = admin.firestore().doc('OCI_System/instance_status');
+    const snap = await ref.get();
+    const master = (snap.exists && snap.get('master')) || {};
+    const media = (snap.exists && snap.get('media')) || {};
+    if (master.state !== 'running') return res.status(200).json({ checked: false, reason: 'master not running' });
+    const now = Date.now();
+    if (master.serviceCheckedAtMs && now - master.serviceCheckedAtMs < SERVICE_CHECK_MIN_GAP_MS) {
+      return res.status(200).json({ checked: false, reason: 'checked recently', service: master.service || null });
+    }
+    const service = serviceState(await checkOciLivekit());
+    // Docs written before this change have no readyAt: keep their time count.
+    const timeReady = Array.isArray(media.readyAt) ? timeReadyAt(media.readyAt, now) : ((media.instanceStates || {}).timeReady || 0);
+    const ready = readyCount(service, timeReady);
+    await ref.set({
+      master: { service, serviceCheckedAtMs: now },
+      media: { instanceStates: { ready, timeReady } },
+      lastUpdated: admin.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true });
+    console.log(`ociStatusCheck: livekit ${service}, ready=${ready} (time rule ${timeReady})`);
+    return res.status(200).json({ checked: true, service, ready });
+  } catch (error) {
+    console.error('ociStatusCheck failed:', error);
+    return res.status(500).json({ error: (error && error.message) || 'Status check failed' });
+  }
+});
+
 // ---- OCI Events push (twin of awsEventWebhook / EventBridge) ----
 // OCI Events rule (compute state changes in the compartment) → Notifications topic →
 // HTTPS subscription → this endpoint. Events are only a doorbell: state truth is always
 // re-fetched from the OCI API via refreshOciStatus(). Handles the ONS subscription
 // confirmation handshake automatically.
-exports.ociEventWebhook = onRequest({ secrets: [...exports.API_SECRETS] }, async (req, res) => {
+exports.ociEventWebhook = onRequest({ secrets: [...exports.API_SECRETS, ...exports.SECRETS] }, async (req, res) => {
   try {
     let body = req.body;
     if (Buffer.isBuffer(body)) body = body.toString("utf8");

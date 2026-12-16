@@ -535,6 +535,13 @@
       "codebase": "default"
     },
     {
+      "name": "ociStatusCheck",
+      "type": "onRequest",
+      "file": "components/OCI_endpoint.js",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
       "name": "onBreakthroughsPosted",
       "type": "onDocumentCreated",
       "file": "components/achievements.js",
@@ -1005,6 +1012,13 @@
       "type": "onDocumentCreated",
       "file": "components/interimreport.js",
       "triggerPath": "/love letter/{docid}",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
+      "name": "speedProbe",
+      "type": "onRequest",
+      "file": "components/speedProbe.js",
       "emulatorLoaded": false,
       "codebase": "default"
     },

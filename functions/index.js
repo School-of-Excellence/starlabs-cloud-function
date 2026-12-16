@@ -27,6 +27,7 @@ const openViduSystem = require("./components/openVidu")
 const livekitCloudSystem = require("./components/livekitCloud")
 const AWS_endpont = require("./components/AWS_endpoint")
 const OCI_endpoint = require("./components/OCI_endpoint")
+const speedProbe = require("./components/speedProbe")
 const workshop = require("./components/workshop")
 const runpodLLMRunning = require("./components/pod-execution-pipeline/runpod_ai")
 const queue_atc_generation = require("./components/queue-required-stage-aiatc-creation/queue_atc_generation")
@@ -304,6 +305,8 @@ exports.startOciMasterHTTP = OCI_endpoint.startOciMasterHTTP
 exports.stopOciMasterHTTP = OCI_endpoint.stopOciMasterHTTP
 exports.scaleOciMediaNodes = OCI_endpoint.scaleOciMediaNodes
 exports.ociEventWebhook = OCI_endpoint.ociEventWebhook
+exports.ociStatusCheck = OCI_endpoint.ociStatusCheck
+exports.speedProbe = speedProbe.speedProbe
 
 //live changework
 exports.livechangeworkadjustment = achievementSystem.livechangeworkadjustment
