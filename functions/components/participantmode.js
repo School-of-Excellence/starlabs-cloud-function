@@ -372,144 +372,148 @@ exports.calculateParticipantMode = onDocumentWritten('/participantsproduct/{id}'
   }  
 })
 
-exports.productNextModeUpdate = onSchedule({schedule : "05 00 * * *", region: "asia-south1", timeZone: "Asia/Kolkata"},async (context)=>{
-  var batch = admin.firestore().batch()
-  var batchCount = 0
-  var mapProductData = {}
-  await admin.firestore().collection("products").get().then(list=>{
-    list.docs.forEach(doc=>{
-      var data = doc.data()
-      mapProductData[doc.id] = data
-    })
-  })
+// India has no daylight saving, so the offset is fixed.
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
+// How many earlier days the nightly job re-checks, so a failed or missed night is made up.
+const NEXT_MODE_LOOKBACK_DAYS = 7
 
-  var mapEventData = {}
-  var startdate = new Date()
-  startdate.setHours(0,0,0,0)
-  var enddate = new Date()
-  enddate.setHours(23,59,59,59)
-  console.log(startdate, enddate, " ---- ", startdate.toDateString(), enddate.toDateString())
-  await admin.firestore().collection("participantsproduct").where("nextmodedate", ">=", startdate).where("nextmodedate", "<=", enddate).get().then(async modechange=>{
-    console.log(modechange.docs.length)
-    console.log(modechange.docs.map(e => e.id))
-    for (let i = 0; i < modechange.docs.length; i++) {
-      const doc = modechange.docs[i];
-      var data = doc.data()
-      var nextMode = data["nextmode"]
-      var productref = data["productref"]
-      var productIntegration = mapProductData[productref.id]["integrationdays"]
-      var productPerformance = mapProductData[productref.id]["performancedays"]
-      var productExtendedPerformance = mapProductData[productref.id]["extendedperformancedays"]
-      var newData = {}
-      if(nextMode == "After Extended Performance Mode"){
-        newData = {
-          previousmode: data["mode"],
-          mode: nextMode,
-          nextmode: null,
-          nextmodedate: null,
-          "statusdate.extendedperformancecompleteddate": new Date()
-        }
-      }
-      else if(nextMode == "Extended Performance Mode"){
-        newData = {
-          previousmode: data["mode"],
-          mode: nextMode,
-          nextmode: "After Extended Performance Mode",
-          nextmodedate: new Date(startdate.getFullYear(), startdate.getMonth(), startdate.getDate() + (productExtendedPerformance != null && productExtendedPerformance != undefined ? productExtendedPerformance : 0)),
-          "statusdate.performancecompleteddate": new Date()
-        }
-      }
-      else if(nextMode == "Performance Mode"){
-        newData = {
-          previousmode: data["mode"],
-          mode: nextMode,
-          nextmode: "Extended Performance Mode",
-          nextmodedate: new Date(startdate.getFullYear(), startdate.getMonth(), startdate.getDate() + (productPerformance != null && productPerformance != undefined ? productPerformance : 0)),
-          "statusdate.integrationcompleteddate": new Date()
-        }
-      }
-      else if(nextMode == "Integration Mode" && !["Event Mode", "Installation Event Mode", "Big Mode"].includes(data["mode"])){
-        newData = {
-          previousmode: data["mode"],
-          mode: nextMode,
-          nextmode: "Performance Mode",
-          nextmodedate: new Date(startdate.getFullYear(), startdate.getMonth(), startdate.getDate() + (productIntegration != null && productIntegration != undefined ? productIntegration : 0))
-        }
-      }
-      else if(["Event Mode", "Installation Event Mode", "Big Mode", "Preparation Mode"].includes(nextMode)){
-        newData = {
-          previousmode: data["mode"],
-          mode: nextMode,
-          nextmode: null,
-          nextmodedate: null
-        }
-        if(data["eventref"]){
-          if([null, undefined].includes(mapEventData[data["eventref"].path])){
-            await admin.firestore().collection("event collection").orderBy("end_date", "desc").get().then(event =>{
-              for (let i = 0; i < event.docs.length; i++) {
-                const doc = event.docs[i];
-                var data = doc.data()
-                mapEventData[data["eventref"].path] = {
-                  start: data["start_date"].toDate(),
-                  end: data["end_date"].toDate()
-                }
-              }
-            })
-            await admin.firestore().collection("queue generation").orderBy("queueenddate", "desc").get().then(event =>{
-              for (let i = 0; i < event.docs.length; i++) {
-                const doc = event.docs[i];
-                var data = doc.data()
-                mapEventData[data["eventref"].path] = {
-                  start: data["queuestartdate"].toDate(),
-                  end: data["queueenddate"].toDate()
-                }
-              }
-            })
-          }
-          if(![null, undefined].includes(mapEventData[data["eventref"].path])){
-            var startDate = mapEventData[data["eventref"].path]["start"]
-            var endDate = mapEventData[data["eventref"].path]["end"]
+// Midnight IST of the day `date` falls on in India, moved by `days`. The server runs in UTC, where
+// 12:05 AM IST is still the previous day, so setHours(0,0,0,0) there gives the wrong day.
+function istDayStart(date, days = 0){
+  const ist = new Date(date.getTime() + IST_OFFSET_MS)
+  return new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate() + days) - IST_OFFSET_MS)
+}
 
-            if(nextMode == "Preparation Mode"){
-              newData["nextmode"] = mapProductData[data["productref"].id]["mode"]
-              newData["nextmodedate"] = new Date(startDate)
-            }
-            else{
-              newData["nextmode"] = "Integration Mode"
-              newData["nextmodedate"] = new Date(endDate)
-              newData["nextmodedate"].setDate(endDate.getDate() + 1)
-            }
-          }
-          // await admin.firestore().doc(data["eventref"].path).get().then(eventSnap =>{
-          //   if(eventSnap.exists){
-          //     var eventData = eventSnap.data()
-          //     var endDate = eventData[eventSnap.ref.parent.id == "event collection" ? "end_date" : "queueenddate"].toDate()
-          //     newData["nextmodedate"] = new Date(endDate)
-          //     newData["nextmodedate"].setDate(endDate.getDate() + 1)
-          //   }
-          // })
+// `days` after the scheduled date, saved as 5:30 AM IST (00:00 UTC) like the other mode dates.
+function addModeDays(scheduledDate, days){
+  return new Date(istDayStart(scheduledDate, days || 0).getTime() + IST_OFFSET_MS)
+}
+
+// Start and end of an "event collection" or "queue generation" document, or null if it is gone.
+async function getEventDates(eventref){
+  const snap = await admin.firestore().doc(eventref.path).get()
+  if(!snap.exists) return null
+  const data = snap.data()
+  return eventref.parent.id == "queue generation"
+    ? { start: data["queuestartdate"].toDate(), end: data["queueenddate"].toDate() }
+    : { start: data["start_date"].toDate(), end: data["end_date"].toDate() }
+}
+
+// The update that moves one participantsproduct to its next mode, or null if it should stay.
+async function buildNextModeUpdate(data, mapProductData, mapEventData){
+  const nextMode = data["nextmode"]
+  const product = mapProductData[data["productref"].id]
+  const scheduledDate = data["nextmodedate"].toDate()
+
+  if(nextMode == "After Extended Performance Mode"){
+    return {
+      previousmode: data["mode"],
+      mode: nextMode,
+      nextmode: null,
+      nextmodedate: null,
+      "statusdate.extendedperformancecompleteddate": new Date()
+    }
+  }
+  if(nextMode == "Extended Performance Mode"){
+    return {
+      previousmode: data["mode"],
+      mode: nextMode,
+      nextmode: "After Extended Performance Mode",
+      nextmodedate: addModeDays(scheduledDate, product["extendedperformancedays"]),
+      "statusdate.performancecompleteddate": new Date()
+    }
+  }
+  if(nextMode == "Performance Mode"){
+    return {
+      previousmode: data["mode"],
+      mode: nextMode,
+      nextmode: "Extended Performance Mode",
+      nextmodedate: addModeDays(scheduledDate, product["performancedays"]),
+      "statusdate.integrationcompleteddate": new Date()
+    }
+  }
+  // Event modes stay until the product is marked completed.
+  if(nextMode == "Integration Mode" && !["Event Mode", "Installation Event Mode", "Big Mode"].includes(data["mode"])){
+    return {
+      previousmode: data["mode"],
+      mode: nextMode,
+      nextmode: "Performance Mode",
+      nextmodedate: addModeDays(scheduledDate, product["integrationdays"])
+    }
+  }
+  if(["Event Mode", "Installation Event Mode", "Big Mode", "Preparation Mode"].includes(nextMode)){
+    const newData = {
+      previousmode: data["mode"],
+      mode: nextMode,
+      nextmode: null,
+      nextmodedate: null
+    }
+    if(data["eventref"]){
+      const path = data["eventref"].path
+      if(mapEventData[path] === undefined) mapEventData[path] = await getEventDates(data["eventref"])
+      const event = mapEventData[path]
+      if(event){
+        if(nextMode == "Preparation Mode"){
+          newData["nextmode"] = product["mode"]
+          newData["nextmodedate"] = event.start
         }
-      }
-      else if(nextMode == "Priority Mode"){
-        newData = {
-          previousmode: data["mode"],
-          mode: nextMode,
-          nextmode: "Integration Mode",
-          nextmodedate: null,
+        else{
+          newData["nextmode"] = "Integration Mode"
+          newData["nextmodedate"] = new Date(event.end)
+          newData["nextmodedate"].setDate(event.end.getDate() + 1)
         }
-      }
-      if(newData["mode"]){
-        batch.update(doc.ref, newData)
-        batchCount += 1
-      }
-      if(batchCount % 500 == 0){
-        await batch.commit().then(()=>{
-          batch = admin.firestore().batch()
-        })
       }
     }
-    await batch.commit()
-  })
+    return newData
+  }
+  if(nextMode == "Priority Mode"){
+    return {
+      previousmode: data["mode"],
+      mode: nextMode,
+      nextmode: "Integration Mode",
+      nextmodedate: null,
+    }
+  }
+  return null
+}
+
+exports.productNextModeUpdate = onSchedule({schedule : "05 00 * * *", region: "asia-south1", timeZone: "Asia/Kolkata"},async (context)=>{
+  const db = admin.firestore()
+  const mapProductData = {}
+  const mapEventData = {}
+  const products = await db.collection("products").get()
+  products.docs.forEach(doc => { mapProductData[doc.id] = doc.data() })
+
+  const now = new Date()
+  const startdate = istDayStart(now, -NEXT_MODE_LOOKBACK_DAYS)
+  const enddate = istDayStart(now, 1)
+  console.log("Next mode dates from", startdate.toISOString(), "to before", enddate.toISOString())
+  const modechange = await db.collection("participantsproduct").where("nextmodedate", ">=", startdate).where("nextmodedate", "<", enddate).get()
+
+  let batch = db.batch()
+  let batchCount = 0
+  const moved = []
+  const failed = []
+  for (const doc of modechange.docs) {
+    // One bad record must not stop everyone else due the same night.
+    try {
+      const newData = await buildNextModeUpdate(doc.data(), mapProductData, mapEventData)
+      if(!newData) continue
+      batch.update(doc.ref, newData)
+      batchCount += 1
+      moved.push(doc.id)
+    } catch (error) {
+      failed.push(doc.id)
+      console.error("Next mode update failed for participantsproduct", doc.id, error)
+    }
+    if(batchCount == 500){
+      await batch.commit()
+      batch = db.batch()
+      batchCount = 0
+    }
+  }
+  if(batchCount != 0) await batch.commit()
+  console.log("Due", modechange.docs.length, "Moved", moved.length, "Failed", failed.length, moved)
 })
 
 exports.onEventApprovalProductMode = onDocumentWritten("event participation request/{docid}", async (change) => {
