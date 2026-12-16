@@ -732,6 +732,7 @@
       "name": "productNextModeUpdate",
       "type": "onSchedule",
       "file": "components/participantmode.js",
+      "triggerPath": "event participation request/{docid}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
