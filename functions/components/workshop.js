@@ -3794,9 +3794,17 @@ exports.eiflixTouchpointSlackMessages = eiflixTouchpointSlackMessages;
 // watimessage, emailtemplate, emailmessage} — the popup's four channel keys.
 // The app calls with `activityChallengeId` (the offer) next to `challengeId`
 // (its set) when the person taps the offer. Once per person = `claimed: true`
-// on the offer activity in their own copy (claimOfferMessageOnce). Unlike the
+// on the offer activity in their own copy (claimActivityOnce). Unlike the
 // popup, nothing is claimed while the toggle is off or no channel is set up.
 // Without `activityChallengeId` the call is the popup's, as before.
+//
+// Video popup (same function): a `video` activity in a set's `challenges[]`
+// carries the zoom call's three keys (`showpopup`, `showpopupat`, `popup`),
+// with the same channels. The app calls as for an offer: `activityChallengeId`
+// = the video, `challengeId` = its set. It is claimed and sent as the zoom
+// call's popup is, with `claimed: true` on the video activity in the person's
+// own copy. Whether the id is an offer or a video is read from the live
+// workshop, never taken from the app.
 
 /** Platforms the app may report (kept on the email's archive row); anything else is ''. */
 const CALL_POPUP_PLATFORMS = ["eiflixweb", "eiflixapp"];
@@ -3809,7 +3817,7 @@ const CALL_POPUP_EMAIL_FROM = "starlabs@excellenceinstallation.com";
 const CALL_POPUP_EMAIL_BROADCAST = "Workshop Call Popup";
 
 /**
- * What a send is, so popup and offer sends can be told apart: `log` starts the
+ * What a send is, so call, video and offer sends can be told apart: `log` starts the
  * Cloud Functions log lines, `watiBroadcast` is WATI's label, `emailBroadcast`
  * the email's Postmark tag (`broadcastname`), `archiveType` the `email archive`
  * row's `type`. The senders default to the popup's.
@@ -3819,6 +3827,12 @@ const CALL_POPUP_KIND = {
   watiBroadcast: CALL_POPUP_WATI_BROADCAST,
   emailBroadcast: CALL_POPUP_EMAIL_BROADCAST,
   archiveType: "workshopcallpopup",
+};
+const VIDEO_POPUP_KIND = {
+  log: "claimWorkshopCallPopup: video",
+  watiBroadcast: "Workshop Video Popup",
+  emailBroadcast: "Workshop Video Popup",
+  archiveType: "workshopvideopopup",
 };
 const OFFER_MESSAGE_KIND = {
   log: "claimWorkshopCallPopup: offer",
@@ -4159,6 +4173,12 @@ async function sendClaimedChannels(ctx, result) {
   return result;
 }
 
+/** The `popup` map of [holder] (a zoomcall set or a video activity) while its "Show popup" is on, else null. */
+function shownPopup(holder) {
+  const popup = holder && holder.showpopup === true ? holder.popup : null;
+  return popup && typeof popup === "object" ? popup : null;
+}
+
 /**
  * The popup path: zoomcall set [ctx.challengeId] in the live config
  * [workshop]. Popup off, or not a zoom call → `notconfigured` and nothing
@@ -4169,7 +4189,7 @@ async function claimCallPopup(ctx, workshop) {
   const call = (Array.isArray(workshop.challenges) ? workshop.challenges : []).find(
     (set) => set && set.challengeid === ctx.challengeId && set.type === "zoomcall"
   );
-  const popup = call && call.showpopup === true && call.popup && typeof call.popup === "object" ? call.popup : null;
+  const popup = shownPopup(call);
   if (!popup) {
     return { status: "notconfigured" };
   }
@@ -4182,11 +4202,11 @@ async function claimCallPopup(ctx, workshop) {
 }
 
 /**
- * The offer activity id the app sent ([value] = `activityChallengeId`),
+ * The offer / video activity id the app sent ([value] = `activityChallengeId`),
  * checked like `challengeId`. "" when it sent none (absent, null or blank):
- * that call is the popup's.
+ * that call is the zoom call popup's.
  */
-function offerActivityChallengeId(value) {
+function sentActivityChallengeId(value) {
   if (value === undefined || value === null || (typeof value === "string" && value.trim() === "")) {
     return "";
   }
@@ -4198,13 +4218,13 @@ function offerActivityChallengeId(value) {
 }
 
 /**
- * Where offer [activityId] of set [setId] sits in [sets] (a workshop's
- * `challenges[]`): the first set with that `challengeid` that has a
- * `challenges` array, then the first activity in it with that `challengeid`
- * and type 'offer'. {setIndex, activityIndex, offer}, or null. The same rule
- * for the live config and the person's copy.
+ * Where the [type] ('offer' / 'video') activity [activityId] of set [setId]
+ * sits in [sets] (a workshop's `challenges[]`): the first set with that
+ * `challengeid` that has a `challenges` array, then the first activity in it
+ * with that `challengeid` and type. {setIndex, activityIndex, activity}, or
+ * null. The same rule for the live config and the person's copy.
  */
-function findOfferActivity(sets, setId, activityId) {
+function findActivity(sets, setId, activityId, type) {
   const list = Array.isArray(sets) ? sets : [];
   const setIndex = list.findIndex(
     (set) => set && typeof set === "object" && set.challengeid === setId && Array.isArray(set.challenges)
@@ -4213,13 +4233,13 @@ function findOfferActivity(sets, setId, activityId) {
     return null;
   }
   const activityIndex = list[setIndex].challenges.findIndex(
-    (act) => act && typeof act === "object" && act.challengeid === activityId && act.type === "offer"
+    (act) => act && typeof act === "object" && act.challengeid === activityId && act.type === type
   );
-  return activityIndex < 0 ? null : { setIndex, activityIndex, offer: list[setIndex].challenges[activityIndex] };
+  return activityIndex < 0 ? null : { setIndex, activityIndex, activity: list[setIndex].challenges[activityIndex] };
 }
 
 /**
- * The live config's say on an offer ([found] by findOfferActivity), before
+ * The live config's say on an offer ([found] by findActivity), before
  * anything is claimed: {message} (its `offermessage`) when "Enable send
  * message" is on and a channel is set up; otherwise {status}: `nooffer`,
  * `disabled` (`sendmessage` is not the bool true) or `notconfigured` (no
@@ -4230,10 +4250,10 @@ function offerMessageFromConfig(found) {
   if (!found) {
     return { status: "nooffer" };
   }
-  if (found.offer.sendmessage !== true) {
+  if (found.activity.sendmessage !== true) {
     return { status: "disabled" };
   }
-  const message = found.offer.offermessage;
+  const message = found.activity.offermessage;
   const isMap = !!message && typeof message === "object" && !Array.isArray(message);
   if (!isMap || !Object.values(CALL_POPUP_CHANNELS).some(({ configured }) => configured(message))) {
     return { status: "notconfigured" };
@@ -4242,27 +4262,28 @@ function offerMessageFromConfig(found) {
 }
 
 /**
- * Marks offer [ctx.activityChallengeId] of set [ctx.challengeId] claimed in
- * the person's own copy: `claimed: true` on that offer activity, inside its
- * set's `challenges[]`, in `participant workshop/{id}.challenges[]`. In a
+ * Marks the [type] ('offer' / 'video') activity [ctx.activityChallengeId] of
+ * set [ctx.challengeId] claimed in the person's own copy: `claimed: true` on
+ * that activity, inside its set's `challenges[]`, in
+ * `participant workshop/{id}.challenges[]`. In a
  * transaction from a fresh read, so two quick taps can't both claim it. Both
  * arrays are written back whole, every other set, activity and key as it
- * was. Returns `claimed` (this tap), `alreadyclaimed`, or `nooffer` (the copy
- * has no such offer — nothing is sent then).
+ * was. Returns `claimed` (this tap), `alreadyclaimed`, or `nooffer` /
+ * `novideo` (the copy has no such activity — nothing is sent then).
  */
-async function claimOfferMessageOnce(ctx) {
+async function claimActivityOnce(ctx, type) {
   return ctx.db.runTransaction(async (tx) => {
     const snap = await tx.get(ctx.participantRef);
     const sets = snap.exists && Array.isArray(snap.get("challenges")) ? snap.get("challenges") : [];
-    const found = findOfferActivity(sets, ctx.challengeId, ctx.activityChallengeId);
+    const found = findActivity(sets, ctx.challengeId, ctx.activityChallengeId, type);
     if (!found) {
-      return "nooffer";
+      return `no${type}`;
     }
-    if (found.offer.claimed === true) {
+    if (found.activity.claimed === true) {
       return "alreadyclaimed";
     }
     const activities = sets[found.setIndex].challenges.slice();
-    activities[found.activityIndex] = { ...found.offer, claimed: true };
+    activities[found.activityIndex] = { ...found.activity, claimed: true };
     const next = sets.slice();
     next[found.setIndex] = { ...sets[found.setIndex], challenges: activities };
     tx.update(ctx.participantRef, { challenges: next });
@@ -4274,17 +4295,17 @@ async function claimOfferMessageOnce(ctx) {
  * The offer path: offer [ctx.activityChallengeId] of set [ctx.challengeId] as
  * the live config [workshop] has it (never the app's word or the person's
  * copy). Not ready (offerMessageFromConfig) → that status, nothing written.
- * Otherwise claimOfferMessageOnce, then the offer's channels on the first
+ * Otherwise claimActivityOnce, then the offer's channels on the first
  * tap, sent as "Workshop Offer Message".
  */
 async function claimOfferMessage(ctx, workshop) {
-  const found = findOfferActivity(workshop.challenges, ctx.challengeId, ctx.activityChallengeId);
+  const found = findActivity(workshop.challenges, ctx.challengeId, ctx.activityChallengeId, "offer");
   const config = offerMessageFromConfig(found);
   if (!config.message) {
     return { status: config.status };
   }
   const offerCtx = { ...ctx, message: config.message, kind: OFFER_MESSAGE_KIND };
-  const result = { status: await claimOfferMessageOnce(offerCtx) };
+  const result = { status: await claimActivityOnce(offerCtx, "offer") };
   if (result.status === "claimed") {
     await sendClaimedChannels(offerCtx, result);
   }
@@ -4292,13 +4313,34 @@ async function claimOfferMessage(ctx, workshop) {
 }
 
 /**
+ * The video popup path: [video] is the activity [ctx.activityChallengeId] as
+ * the live config has it. The same rules as claimCallPopup: popup off →
+ * `notconfigured` and nothing claimed; otherwise claimActivityOnce, then the
+ * popup's channels on the first tap, sent as "Workshop Video Popup".
+ */
+async function claimVideoPopup(ctx, video) {
+  const popup = shownPopup(video);
+  if (!popup) {
+    return { status: "notconfigured" };
+  }
+  const popupCtx = { ...ctx, message: popup, kind: VIDEO_POPUP_KIND };
+  const result = { status: await claimActivityOnce(popupCtx, "video") };
+  if (result.status === "claimed") {
+    await sendClaimedChannels(popupCtx, result);
+  }
+  return result;
+}
+
+/**
  * The participant tapped the zoom-call recording popup's button, or (with
- * `activityChallengeId`) an offer whose "Enable send message" is on.
+ * `activityChallengeId`) a video popup's button or an offer whose "Enable send
+ * message" is on.
  * Input:  { participantWorkshopId, challengeId, activityChallengeId?, platform? }
- *         — for an offer, `challengeId` is its set's id.
+ *         — for a video or an offer, `challengeId` is its set's id.
  * Output: { status: "claimed", whatsapp?: ..., email?: ... } on the first tap
  *         (each channel's send status, or "notconfigured"); otherwise
  *         popup: { status: "alreadyclaimed" | "nocall" | "notconfigured" },
+ *         video: { status: "alreadyclaimed" | "novideo" | "notconfigured" },
  *         offer: { status: "alreadyclaimed" | "nooffer" | "disabled" | "notconfigured" }.
  */
 exports.claimWorkshopCallPopup = onCall({ region: "us-central1" }, async (request) => {
@@ -4309,7 +4351,7 @@ exports.claimWorkshopCallPopup = onCall({ region: "us-central1" }, async (reques
   if (!/^[A-Za-z0-9_-]+$/.test(challengeId) || participantWorkshopId.includes("/")) {
     throw new HttpsError("invalid-argument", "Bad id.");
   }
-  const activityChallengeId = offerActivityChallengeId(data.activityChallengeId);
+  const activityChallengeId = sentActivityChallengeId(data.activityChallengeId);
   const platform = CALL_POPUP_PLATFORMS.includes(data.platform) ? data.platform : "";
 
   const db = admin.firestore();
@@ -4330,10 +4372,21 @@ exports.claimWorkshopCallPopup = onCall({ region: "us-central1" }, async (reques
   const workshop = (workshopSnap && workshopSnap.exists && workshopSnap.data()) || {};
 
   const ctx = { db, participantRef, challengeId, profileId, profile, platform };
-  const result = activityChallengeId
-    ? await claimOfferMessage({ ...ctx, activityChallengeId }, workshop)
-    : await claimCallPopup(ctx, workshop);
-  const target = activityChallengeId ? `offer ${challengeId}/${activityChallengeId}` : `call ${challengeId}`;
+  const video = activityChallengeId
+    ? findActivity(workshop.challenges, challengeId, activityChallengeId, "video")
+    : null;
+  let result;
+  let target;
+  if (video) {
+    result = await claimVideoPopup({ ...ctx, activityChallengeId }, video.activity);
+    target = `video ${challengeId}/${activityChallengeId}`;
+  } else if (activityChallengeId) {
+    result = await claimOfferMessage({ ...ctx, activityChallengeId }, workshop);
+    target = `offer ${challengeId}/${activityChallengeId}`;
+  } else {
+    result = await claimCallPopup(ctx, workshop);
+    target = `call ${challengeId}`;
+  }
   console.log(
     `claimWorkshopCallPopup: profile ${profileId} workshop ${workshopSnap ? workshopSnap.id : "?"} ` +
       `${target} → ${JSON.stringify(result)}`
