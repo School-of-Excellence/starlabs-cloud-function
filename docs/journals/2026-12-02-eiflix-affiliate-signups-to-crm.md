@@ -113,10 +113,12 @@ without `affiliate.crm`.
 `new_user_data.affiliate.email` = the email of the affiliate who owns the code. EiFlix knows only the code, so it comes
 from the CRM's answer to the sign-up (`affiliate: { email }`, POST /v1/purchases) and `eiflixAffiliateSignupToCrm` saves
 it in the same write as `affiliate.crm`: a few seconds after the account is made, not at creation. Left out when the CRM
-sends none. Sign-ups from before this have no email (a resend skips what is already `sent`). Needs the CRM's `crmApi`
-of 2026-12-17. The app reads this doc, so the signed-up user can technically see the affiliate's email.
-Deploy: `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project fir-sample-aae4a --force` (`--force`: the
-function has a retry policy). Local test: `functions/test/unit/eiflix-affiliate-email.test.js` (3, gitignored).
+sends none: no affiliate has the code, or theirs is archived (archiving empties the CRM's `affiliates.codes`). The
+resend script does not add it to older sign-ups (it skips what is already `sent`), so the 9 users of active affiliates
+were filled by a one-time script on 2026-12-17; 5 users of archived affiliates (AH-NANDAK-QMS, AH-NAVEEN-SFG) were left
+without. Needs the CRM's `crmApi` of 2026-12-17. The app reads this doc, so the signed-up user can technically see the affiliate's email.
+Deploy: `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project fir-sample-aae4a` (no `--force`:
+the CLI asks about the retry policy only the first time a function gets one). Local test: `functions/test/unit/eiflix-affiliate-email.test.js` (3, gitignored).
 
 ## Forms → SalesCRM (2026-12-04)
 
