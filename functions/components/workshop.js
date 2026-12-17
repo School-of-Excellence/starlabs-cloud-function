@@ -2541,10 +2541,15 @@ exports.authorizeTvDevice = onCall(
   }
 );
 
-// Discover-page activity → Slack. The web app writes one doc per Discover
-// visit (create = "entered", debounced merges append to `events`). Every new
-// index in `events` becomes its own Slack message; merges that only bump
-// lastactiveat / leftat send nothing.
+// Discover-page activity → Slack. The apps write one doc per Discover visit
+// (create = "entered", debounced merges append to `events`). Every new index
+// in `events` becomes its own Slack message. When `leftat` first appears the
+// person left: how long they stayed, from `durationseconds` (time on screen,
+// saved by the website since 2026-12-17; a visit without it, e.g. from an older
+// app, sends no "left" message). Merges that only bump lastactiveat /
+// durationseconds send nothing. Every message carries the email and phone,
+// because different people's messages mix in the channel.
+// Wording approved 2026-12-17.
 const DISCOVER_SECTION_NAMES = {
   orientation: "Orientation",
   scienceinaction: "The Science In Action",
@@ -2561,16 +2566,48 @@ exports.discoverpagelog = onDocumentWritten("discoverpagelogs/{docid}",async (sn
   try {
     if (!newData) return null; // doc deleted — nothing to report
 
-    const name = newData.name || "Unknown";
-    const email = newData.email || "-";
-    const phonenumber = newData.phonenumber || "-";
-    const who = `*${name}* (${email}, ${phonenumber})`;
+    // Slack reads & < > as its own code.
+    const text = (v) => String(v ?? "").trim()
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    // A bold label, opening `url` when there is one.
+    const bold = (label, url) => /^https?:\/\//i.test(url || "")
+      ? `*<${text(url).replace(/\|/g, "%7C")}|${text(label)}>*`
+      : `*${text(label)}*`;
+    const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+    const guest = newData.usertype === "guest";
+    const name = `*${text((guest && newData.realname) || newData.name) || "Unknown"}*${guest ? " (Guest)" : ""}`;
+    const contact = `📧 ${text(newData.email) || "-"}  |  📞 ${text(newData.phonenumber) || "-"}`;
 
     const messages = [];
 
     // Doc created → the user just entered /discover.
     if (!oldData) {
-      messages.push(`${who} entered the Discover page`);
+      const os = newData.os || "";
+      const type = newData.devicetype || "";
+      const apple = /^(iOS|iPadOS)$/.test(os);
+      const device = type === "desktop"
+        ? `${text(os === "macOS" ? "Mac" : os)} computer`.trim()
+        : type === "tablet"
+          ? (apple ? "iPad" : `${text(os)} tablet`.trim())
+          : type === "mobile"
+            ? (apple ? "iPhone" : `${text(os)} phone`.trim())
+            : "";
+      const where = [
+        newData.platform === "eiflixapp" ? "EiFlix app" : "Website",
+        device,
+        newData.browser === "Other" ? "" : text(newData.browser),
+      ].filter(Boolean).join(", ");
+      let from = "";
+      try {
+        from = guest ? new URL(newData.completeurl).searchParams.get("from") || "" : "";
+      } catch { /* no link to read */ }
+      messages.push([
+        `🟢 ${name} entered the Discover page`,
+        contact,
+        `${type === "desktop" ? "💻" : "📱"} ${where}`,
+        ...(from ? [`🔗 Came from: ${bold(from)}`] : []),
+      ].join("\n"));
     }
 
     // Every index newly appended to `events` gets its own message. The app
@@ -2580,22 +2617,62 @@ exports.discoverpagelog = onDocumentWritten("discoverpagelogs/{docid}",async (sn
     for (let i = oldEvents.length; i < newEvents.length; i++) {
       const event = newEvents[i] || {};
       if (event.type === "buttonclick") {
-        messages.push(`${who} clicked *${event.button || ""}*`);
+        const button = String(event.button || "");
+        // The share card's own buttons: "Share WhatsApp" → "Share on WhatsApp".
+        // Their link is the share text itself, so it is left out.
+        const share = /^Share( (WhatsApp|Telegram|Email|Copy Link))?$/.exec(button);
+        const label = { WhatsApp: "Share on WhatsApp", Telegram: "Share on Telegram", Email: "Share by Email", "Copy Link": "Copy link" };
+        messages.push([
+          share
+            ? `📤 ${name} clicked ${bold(label[share[2]] || "Share")}`
+            : `👆 ${name} clicked ${bold(button || "a button", event.link)}`,
+          contact,
+        ].join("\n"));
       } else if (event.type === "videoplay") {
-        // Embedded link: videoname as the label when present, else the
-        // literal label "videourl" — never the raw URL as text.
-        const label = event.videoname || "videourl";
-        const link = event.videourl ? `<${event.videourl}|${label}>` : label;
         const section = DISCOVER_SECTION_NAMES[event.section] || event.section || "";
-        messages.push(
-          section
-            ? `${who} played ${link} in *${section}* section`
-            : `${who} played ${link}`
-        );
+        // No video name: the section's name carries the link instead.
+        messages.push((event.videoname
+          ? [
+            `▶️ ${name} played ${bold(event.videoname, event.videourl)}`,
+            ...(section ? [`🎬 Section: ${text(section)}`] : []),
+            contact,
+          ]
+          : [
+            section
+              ? `▶️ ${name} played a video in ${bold(section, event.videourl)}`
+              : `▶️ ${name} played ${bold("a video", event.videourl)}`,
+            contact,
+          ]).join("\n"));
       }
     }
 
-    if (messages.length === 0) return null; // lastactiveat / leftat merge only
+    // Left: `leftat` is new in this write, so a later write can't repeat it.
+    const seconds = newData.durationseconds;
+    if (newData.leftat && !oldData?.leftat && Number.isFinite(seconds)) {
+      const total = Math.max(1, Math.round(seconds));
+      const duration = [
+        [Math.floor(total / 3600), "hr"],
+        [Math.floor((total % 3600) / 60), "min"],
+        [total % 60, "sec"],
+      ]
+        .filter(([amount]) => amount > 0)
+        .map(([amount, unit]) => `${amount} ${unit}`)
+        .join(" ");
+      const clicks = newEvents.filter((e) => e?.type === "buttonclick").length;
+      const plays = newEvents.filter((e) => e?.type === "videoplay").length;
+      const did = [
+        ...(clicks ? [count(clicks, "button click", "button clicks")] : []),
+        ...(plays ? [count(plays, "video played", "videos played")] : []),
+      ].join(", ");
+      messages.push([
+        `🔴 ${name} left the Discover page`,
+        `⏱️ Stayed: *${duration}*`,
+        `📋 ${did || "No clicks, no videos played"}`,
+        contact,
+      ].join("\n"));
+    }
+
+    if (messages.length === 0) return null; // only a time was saved
 
     const url = commonService.production
       ? await commonService.getWebhookUrl("eiflixuseractivity")
@@ -2603,14 +2680,9 @@ exports.discoverpagelog = onDocumentWritten("discoverpagelogs/{docid}",async (sn
 
     const webhook = new commonService.IncomingWebhook(url);
 
+    // One at a time keeps their order; no previews under the links.
     for (const message of messages) {
-      await webhook.send(message, (err, header, statusCode, body) => {
-        if (err) {
-          console.error("Error", err);
-        } else {
-          console.log("Message sent", statusCode);
-        }
-      });
+      await webhook.send({ text: message, unfurl_links: false, unfurl_media: false });
     }
     return null;
   } catch (error){
