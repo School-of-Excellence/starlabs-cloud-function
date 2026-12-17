@@ -125,6 +125,17 @@ answer. Saved only when `participant metadata/{profileid}` exists: for some affi
 13 on 2026-12-17), and that id is nobody here. A failed check leaves it out and never fails the sign-up. The same 9 users
 were filled. Deploy order as for the email: the CRM's `crmApi`, then this function.
 
+## New affiliate sign-ups → Customer.io (2026-12-17)
+
+`eiflixAffiliateSignupToCrm`, after its CRM step, posts `{ name, email, phone, affiliatecode, affiliateemail,
+affiliatename }` to the webhook in `classify/eiflixcustomerio` → `affiliatesegment` (`api` in the same doc is
+`workshopenrolledwatti`'s). Only users with an affiliate code. `phone` is `+<countryCode><phonenumber>`; `affiliatename` is
+`participant metadata/{affiliate.profileid}.name`. It runs after the CRM because the affiliate's email and profile id come
+from the CRM's answer; both are "" when there are none. Once per sign-up: a CRM retry stops before it, a repeated event
+is skipped. No URL: skipped. A Customer.io error is logged and not retried. The resend script does not send it.
+Deploy: `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project fir-sample-aae4a`. Local test:
+`functions/test/unit/eiflix-affiliate-segment.test.js` (6, gitignored).
+
 ## Forms → SalesCRM (2026-12-04)
 
 In `workshopFormsSubmission` (`components/communication.js`), first thing, before its `workshopref` check:

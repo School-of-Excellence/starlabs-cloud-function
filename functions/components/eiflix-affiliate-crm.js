@@ -30,6 +30,8 @@
  * Profile  new_user_data.affiliate.profileid (2026-12-17): the affiliate's own EiFlix profile id, from the same answer.
  *          Saved only when `participant metadata/{profileid}` exists: the CRM makes up an id for a person EiFlix
  *          never gave it, and that id is nobody here.
+ * Segment  Customer.io (2026-12-17): after the CRM step, eiflixAffiliateSignupToCrm posts the new user and their
+ *          affiliate to the webhook in classify/eiflixcustomerio `affiliatesegment`, once per sign-up.
  * Retries  A network error, 5xx, 408, 409 (the CRM's "two requests raced, send it again") or 429 is tried 3 times
  *          here; then the function throws and Cloud Functions retries the event (retry: true) until the event is
  *          MAX_RETRY_AGE_MS old, when it is recorded `failed`. An answer only a fix on our side ends - 401 (the key),
@@ -527,6 +529,51 @@ async function handleSignup(event, deps) {
   return { outcome: r.ok ? "sent" : "failed", body, record };
 }
 
+/**
+ * A new affiliate sign-up → Customer.io, like workshopenrolledwatti. The webhook URL lives in
+ * `classify/eiflixcustomerio.affiliatesegment`; when it's missing or blank we skip. The user doc is read again for the
+ * affiliate's email and profile id the CRM step just saved; the profile id is sent as the affiliate's name
+ * (`participant metadata`). What isn't known is sent as "". Failures are logged, never thrown: no retry, no repeat.
+ */
+async function notifyAffiliateSegment(snap, { db, post = axios.post }) {
+  const label = "eiflixAffiliateSignupToCrm";
+  try {
+    const customerioSnap = await db.collection("classify").doc("eiflixcustomerio").get();
+    const customerioUrl = customerioSnap.exists ? customerioSnap.data().affiliatesegment : null;
+    if (typeof customerioUrl !== "string" || customerioUrl.trim() === "") {
+      console.log(`${label}: customer.io affiliatesegment URL not configured, skipping.`);
+      return;
+    }
+    const fresh = await snap.ref.get();
+    const user = (fresh.exists ? fresh.data() : snap.data()) || {};
+    const affiliate = isPlain(user.affiliate) ? user.affiliate : {};
+    const profileid = docId(affiliate.profileid);
+    const participant = profileid ? await db.collection(PARTICIPANTS).doc(profileid).get() : null;
+    const countrycode = String(user.countryCode || "+91").replace(/\+/g, "").trim();
+    await post(customerioUrl.trim(), {
+      name: user.name || "",
+      email: user.email || "",
+      phone: user.phonenumber ? `+${countrycode}${String(user.phonenumber).trim()}` : "",
+      affiliatecode: user.affiliatecode || "",
+      affiliateemail: affiliate.email || "",
+      affiliatename: (participant && participant.exists && participant.data().name) || "",
+    }, { timeout: REQUEST_TIMEOUT_MS });
+    console.log(`${label}: customer.io notified for ${snap.id}`);
+  } catch (error) {
+    console.error(`${label}: customer.io notify failed for ${snap.id}`, error.response?.data || error.message);
+  }
+}
+
+/**
+ * The trigger: the CRM sign-up, then Customer.io. A CRM retry throws before Customer.io, and a redelivered event that
+ * was already done is `already_sent`, so Customer.io hears of a sign-up once. The resend script calls handleSignup only.
+ */
+async function signupThenSegment(event, deps) {
+  const result = await handleSignup(event, deps);
+  if (!["no_data", "no_code", "already_sent"].includes(result.outcome)) await notifyAffiliateSegment(event.data, deps);
+  return result;
+}
+
 /** The affiliate's new_user_data doc for a payment: by profile id, else by uid. null when it has no code. */
 async function findAffiliateUser(db, profileid, uid) {
   if (profileid) {
@@ -611,7 +658,7 @@ async function runWithRetry(label, handler, event) {
 
 exports.eiflixAffiliateSignupToCrm = onDocumentCreated(
   { document: "new_user_data/{docid}", secrets: [CRM_KEY], retry: true, timeoutSeconds: 120, memory: "256MiB", maxInstances: 10 },
-  (event) => runWithRetry("eiflixAffiliateSignupToCrm", handleSignup, event),
+  (event) => runWithRetry("eiflixAffiliateSignupToCrm", signupThenSegment, event),
 );
 
 exports.eiflixAffiliatePaymentToCrm = onDocumentCreated(
@@ -624,4 +671,5 @@ exports._ = {
   CODE_RE, MAX_RETRY_AGE_MS, NEW_USERS, normaliseAffiliateCode, workshopIdFromUrl, isoOf, queryParamsOf, readAffiliateSignup, signupOrderId,
   workshopInfo, splitName, phoneWithCode, contactOf, flatMetadata, buildSignupBody, paymentInfo, buildPaymentBody,
   outcomeOf, sendToCrm, crmRecord, crmBaseFor, handleSignup, handlePayment,
+  notifyAffiliateSegment, signupThenSegment,
 };
