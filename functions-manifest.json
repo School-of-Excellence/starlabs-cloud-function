@@ -50,7 +50,7 @@
       "name": "atcdata_to_pmd",
       "type": "onDocumentWritten",
       "file": "components/participantmetadata.js",
-      "triggerPath": "/participant AEL/{docid}",
+      "triggerPath": "atc_apha/{docid}",
       "database": "firestore-atc",
       "emulatorLoaded": false,
       "codebase": "default"
@@ -72,7 +72,7 @@
     },
     {
       "name": "atcPodLifecycle",
-      "type": "onRequest",
+      "type": "onSchedule",
       "file": "components/pod-execution-pipeline/pod_worker.js",
       "emulatorLoaded": false,
       "codebase": "default"
@@ -81,7 +81,6 @@
       "name": "authorizeTvDevice",
       "type": "onCall",
       "file": "components/workshop.js",
-      "triggerPath": "discoverpagelogs/{docid}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -89,13 +88,12 @@
       "name": "autoCloseTickets",
       "type": "onSchedule",
       "file": "components/clientissue.js",
-      "triggerPath": "clientissue/{id}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
     {
       "name": "availabilityScheduler",
-      "type": "onRequest",
+      "type": "onSchedule",
       "file": "components/appointment.js",
       "emulatorLoaded": false,
       "codebase": "default"
@@ -109,7 +107,7 @@
     },
     {
       "name": "bigAggregateLevelUpdate_to_pmd",
-      "type": "onSchedule",
+      "type": "onDocumentWritten",
       "file": "components/participantmetadata.js",
       "triggerPath": "/big aggregate level/{docid}",
       "emulatorLoaded": false,
@@ -124,7 +122,7 @@
     },
     {
       "name": "biginvitationAccepted",
-      "type": "onDocumentCreated",
+      "type": "onDocumentUpdated",
       "file": "components/queuesystem.js",
       "triggerPath": "biginvitation/{id}",
       "emulatorLoaded": true,
@@ -139,7 +137,7 @@
     },
     {
       "name": "buffermixToRecommendedPlaylist",
-      "type": "onSchedule",
+      "type": "onDocumentCreated",
       "file": "components/content.js",
       "triggerPath": "buffermix archive/{docid}",
       "emulatorLoaded": false,
@@ -178,7 +176,7 @@
     },
     {
       "name": "CheckOciNodeStatus",
-      "type": "onRequest",
+      "type": "onSchedule",
       "file": "components/OCI_endpoint.js",
       "emulatorLoaded": false,
       "codebase": "default"
@@ -199,9 +197,9 @@
     },
     {
       "name": "communityPostHLS",
-      "type": "onDocumentCreated",
+      "type": "onDocumentWritten",
       "file": "components/content.js",
-      "triggerPath": "buffermix archive/{docid}",
+      "triggerPath": "/community post/{id}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -215,8 +213,9 @@
     },
     {
       "name": "ConvertUrltoHLS",
-      "type": "onRequest",
+      "type": "onDocumentWritten",
       "file": "components/content.js",
+      "triggerPath": "/episodes/{id}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -224,6 +223,7 @@
       "name": "createBigParticipantAssignment",
       "type": "onDocumentCreated",
       "file": "components/big-assignment.js",
+      "triggerPath": "big assignment/{docid}",
       "emulatorLoaded": true,
       "codebase": "default"
     },
@@ -251,7 +251,7 @@
     },
     {
       "name": "createProfile_registeredUser",
-      "type": "onCall",
+      "type": "onDocumentCreated",
       "file": "components/user_registration.js",
       "triggerPath": "user_data/{docid}",
       "emulatorLoaded": false,
@@ -259,7 +259,7 @@
     },
     {
       "name": "CreateQueueActivityLogV2",
-      "type": "onDocumentCreated",
+      "type": "onDocumentUpdated",
       "file": "components/queuesystem.js",
       "triggerPath": "live assignment/{docid}",
       "emulatorLoaded": true,
@@ -269,7 +269,6 @@
       "name": "createTvCastGrant",
       "type": "onCall",
       "file": "components/workshop.js",
-      "triggerPath": "eiflixtouchpoints/{docid}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -318,7 +317,7 @@
     },
     {
       "name": "deliveryhoursCreate",
-      "type": "onRequest",
+      "type": "onDocumentUpdated",
       "file": "components/appointment.js",
       "triggerPath": "/deliverytime/{id}",
       "emulatorLoaded": false,
@@ -326,7 +325,7 @@
     },
     {
       "name": "discoverpagelog",
-      "type": "onCall",
+      "type": "onDocumentWritten",
       "file": "components/workshop.js",
       "triggerPath": "discoverpagelogs/{docid}",
       "emulatorLoaded": false,
@@ -375,7 +374,6 @@
       "type": "onDocumentWritten",
       "file": "components/participantmetadata.js",
       "triggerPath": "event participation request/{docid}",
-      "database": "firestore-atc",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -389,8 +387,9 @@
     },
     {
       "name": "generalContentUpdate",
-      "type": "onRequest",
+      "type": "onDocumentWritten",
       "file": "components/content.js",
+      "triggerPath": "/content_urls/{id}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -417,7 +416,7 @@
     },
     {
       "name": "invitationAccepted",
-      "type": "onDocumentCreated",
+      "type": "onDocumentUpdated",
       "file": "components/queuesystem.js",
       "triggerPath": "studioinvitation/{docid}",
       "emulatorLoaded": true,
@@ -500,7 +499,6 @@
       "name": "myOperatorCalls",
       "type": "onRequest",
       "file": "components/communication.js",
-      "triggerPath": "email templates/{docid}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -552,7 +550,7 @@
     },
     {
       "name": "onEventDateChange",
-      "type": "onRequest",
+      "type": "onDocumentUpdated",
       "file": "components/queuesystem.js",
       "triggerPath": "event collection/{docid}",
       "emulatorLoaded": false,
@@ -666,7 +664,7 @@
     },
     {
       "name": "participantsely_to_pmd",
-      "type": "onSchedule",
+      "type": "onDocumentWritten",
       "file": "components/participantmetadata.js",
       "triggerPath": "/participants ely/{docid}",
       "emulatorLoaded": false,
@@ -732,7 +730,6 @@
       "name": "productNextModeUpdate",
       "type": "onSchedule",
       "file": "components/participantmode.js",
-      "triggerPath": "event participation request/{docid}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -753,7 +750,7 @@
     },
     {
       "name": "profiledata_to_participantmetadata",
-      "type": "onDocumentCreated",
+      "type": "onDocumentWritten",
       "file": "components/participantmetadata.js",
       "triggerPath": "profile_data/{id}",
       "emulatorLoaded": true,
@@ -780,7 +777,6 @@
       "type": "onDocumentCreated",
       "file": "components/queuesystem.js",
       "triggerPath": "queue stage log/{queueStageLogId}",
-      "database": "firestore-forms",
       "emulatorLoaded": true,
       "codebase": "default"
     },
@@ -832,7 +828,6 @@
       "name": "requestApptCancel",
       "type": "onRequest",
       "file": "components/appointment.js",
-      "triggerPath": "/deliverytime/{id}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -847,7 +842,6 @@
       "name": "resendEmailOTPNewUsers",
       "type": "onCall",
       "file": "components/user_registration.js",
-      "triggerPath": "new_user_data/{docid}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -862,7 +856,6 @@
       "name": "salesCaptureSlackIntegration",
       "type": "onRequest",
       "file": "components/salescrm-updates.js",
-      "triggerPath": "salesleads/{id}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -870,7 +863,6 @@
       "name": "salesCRMConvertedLeads",
       "type": "onRequest",
       "file": "components/salescrm-updates.js",
-      "triggerPath": "journey/{journeyid}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -918,7 +910,7 @@
     },
     {
       "name": "seLiveTranscribeSubmit",
-      "type": "onRequest",
+      "type": "onDocumentWritten",
       "file": "components/se_live_transcribe.js",
       "triggerPath": "live assignment/{id}",
       "emulatorLoaded": false,
@@ -928,13 +920,12 @@
       "name": "sendBatchEmail",
       "type": "onRequest",
       "file": "components/communication.js",
-      "triggerPath": "email archive/{docid}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
     {
       "name": "sendBatchEmailTest",
-      "type": "onRequest",
+      "type": "onDocumentCreated",
       "file": "components/communication.js",
       "triggerPath": "email archive/{docid}",
       "emulatorLoaded": false,
@@ -957,9 +948,8 @@
     },
     {
       "name": "sendWhatsAppBroadcast",
-      "type": "onDocumentCreated",
+      "type": "onRequest",
       "file": "components/communication.js",
-      "triggerPath": "wati archive/{docid}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -988,7 +978,7 @@
     },
     {
       "name": "slackCustomerSupport",
-      "type": "onDocumentCreated",
+      "type": "onDocumentWritten",
       "file": "components/clientissue.js",
       "triggerPath": "clientissue/{id}",
       "emulatorLoaded": false,
@@ -1049,12 +1039,13 @@
       "name": "studioZoomLink",
       "type": "onDocumentCreated",
       "file": "components/queuesystem.js",
+      "triggerPath": "live assignment/{id}",
       "emulatorLoaded": true,
       "codebase": "default"
     },
     {
       "name": "studioZoomLinkDeactivate",
-      "type": "onRequest",
+      "type": "onDocumentUpdated",
       "file": "components/queuesystem.js",
       "triggerPath": "live assignment/{id}",
       "emulatorLoaded": true,
@@ -1076,7 +1067,7 @@
     },
     {
       "name": "SupportDeskToSlack",
-      "type": "onRequest",
+      "type": "onDocumentCreated",
       "file": "components/communication.js",
       "triggerPath": "/supportdesk/{docid}/messages/{messageid}",
       "emulatorLoaded": false,
@@ -1106,7 +1097,7 @@
     },
     {
       "name": "ticketCreatedV2",
-      "type": "onSchedule",
+      "type": "onDocumentCreated",
       "file": "components/clientissue.js",
       "triggerPath": "clientissue/{id}",
       "emulatorLoaded": false,
@@ -1137,7 +1128,7 @@
     },
     {
       "name": "UnconvertedUrltoHLS",
-      "type": "onRequest",
+      "type": "onSchedule",
       "file": "components/content.js",
       "emulatorLoaded": false,
       "codebase": "default"
@@ -1153,7 +1144,7 @@
     },
     {
       "name": "updateBigParticipantsAssignment",
-      "type": "onRequest",
+      "type": "onDocumentWritten",
       "file": "components/big-assignment.js",
       "triggerPath": "big participants assignments/{docid}",
       "emulatorLoaded": false,
@@ -1169,7 +1160,7 @@
     },
     {
       "name": "updateJourneyDataToSalesCRM",
-      "type": "onRequest",
+      "type": "onDocumentWritten",
       "file": "components/salescrm-updates.js",
       "triggerPath": "journey/{journeyid}",
       "emulatorLoaded": false,
@@ -1177,7 +1168,7 @@
     },
     {
       "name": "updateJourneyProductDataToSalesCRM",
-      "type": "onRequest",
+      "type": "onDocumentWritten",
       "file": "components/salescrm-updates.js",
       "triggerPath": "journey-to-product/{id}",
       "emulatorLoaded": false,
@@ -1185,7 +1176,7 @@
     },
     {
       "name": "updatePackageDesignDataToSalesCRM",
-      "type": "onRequest",
+      "type": "onDocumentWritten",
       "file": "components/salescrm-updates.js",
       "triggerPath": "package design/{packagedesignid}",
       "emulatorLoaded": false,
@@ -1193,7 +1184,7 @@
     },
     {
       "name": "updateProductDataToSalesCRM",
-      "type": "onRequest",
+      "type": "onDocumentWritten",
       "file": "components/salescrm-updates.js",
       "triggerPath": "products/{id}",
       "emulatorLoaded": false,
@@ -1231,9 +1222,9 @@
     },
     {
       "name": "videoAskHLS",
-      "type": "onDocumentCreated",
+      "type": "onDocumentWritten",
       "file": "components/content.js",
-      "triggerPath": "buffermix archive/{docid}",
+      "triggerPath": "/participantvideoask/{id}",
       "emulatorLoaded": false,
       "codebase": "default"
     },
@@ -1283,7 +1274,7 @@
     },
     {
       "name": "workshopFormsSubmission",
-      "type": "onRequest",
+      "type": "onDocumentCreated",
       "file": "components/communication.js",
       "triggerPath": "formsByClient/{docid}",
       "database": "firestore-forms",
