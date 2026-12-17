@@ -108,7 +108,7 @@ without `affiliate.crm`.
 **4. Re-buying the same workshop reuses the orderid.** The second payment updates the same CRM order (new
 `paymentid` and amount). Whether that earns again is the CRM's rule, not ours.
 
-## The affiliate's email (2026-12-17)
+## The affiliate's email and profile id (2026-12-17)
 
 `new_user_data.affiliate.email` = the email of the affiliate who owns the code. EiFlix knows only the code, so it comes
 from the CRM's answer to the sign-up (`affiliate: { email }`, POST /v1/purchases) and `eiflixAffiliateSignupToCrm` saves
@@ -118,7 +118,12 @@ resend script does not add it to older sign-ups (it skips what is already `sent`
 were filled by a one-time script on 2026-12-17; 5 users of archived affiliates (AH-NANDAK-QMS, AH-NAVEEN-SFG) were left
 without. Needs the CRM's `crmApi` of 2026-12-17. The app reads this doc, so the signed-up user can technically see the affiliate's email.
 Deploy: `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project fir-sample-aae4a` (no `--force`:
-the CLI asks about the retry policy only the first time a function gets one). Local test: `functions/test/unit/eiflix-affiliate-email.test.js` (3, gitignored).
+the CLI asks about the retry policy only the first time a function gets one). Local test: `functions/test/unit/eiflix-affiliate-email.test.js` (5, gitignored).
+
+`new_user_data.affiliate.profileid` = the affiliate's OWN EiFlix profile id (the user's is the doc id), from the same
+answer. Saved only when `participant metadata/{profileid}` exists: for some affiliates the CRM made the id itself (2 of
+13 on 2026-12-17), and that id is nobody here. A failed check leaves it out and never fails the sign-up. The same 9 users
+were filled. Deploy order as for the email: the CRM's `crmApi`, then this function.
 
 ## Forms → SalesCRM (2026-12-04)
 

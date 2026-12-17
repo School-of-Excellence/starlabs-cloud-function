@@ -27,6 +27,9 @@
  * Email    new_user_data.affiliate.email (2026-12-17): the affiliate's own email, from the CRM's answer to the
  *          sign-up (`affiliate: { email }`), so it is there once affiliate.crm is `sent`. EiFlix knows only the code.
  *          Left out when the CRM sends none (no affiliate has the code, or a crmApi older than this).
+ * Profile  new_user_data.affiliate.profileid (2026-12-17): the affiliate's own EiFlix profile id, from the same answer.
+ *          Saved only when `participant metadata/{profileid}` exists: the CRM makes up an id for a person EiFlix
+ *          never gave it, and that id is nobody here.
  * Retries  A network error, 5xx, 408, 409 (the CRM's "two requests raced, send it again") or 429 is tried 3 times
  *          here; then the function throws and Cloud Functions retries the event (retry: true) until the event is
  *          MAX_RETRY_AGE_MS old, when it is recorded `failed`. An answer only a fix on our side ends - 401 (the key),
@@ -62,6 +65,7 @@ const CRM_BASES = {
 const CONFIG_DOC = "classify/eiflixcrm";
 const NEW_USERS = "new_user_data";
 const WORKSHOPS = "workshopconfiguration";
+const PARTICIPANTS = "participant metadata";
 const SIGNUP_PRODUCT = "EiFlix sign-up";
 const SIGNUP_FORM = "EiFlix sign-up";
 const DEFAULT_PLATFORM = "eiflixweb";
@@ -423,6 +427,19 @@ function affiliateEmailOf(r) {
   return email && email.includes("@") ? email.toLowerCase() : null;
 }
 
+/** The affiliate's profile id in that answer, when it is a participant here; null otherwise. Never throws. */
+async function affiliateProfileidOf(db, r) {
+  const a = r.ok && isPlain(r.data) && isPlain(r.data.affiliate) ? r.data.affiliate : {};
+  const profileid = docId(a.profileid);
+  if (!profileid) return null;
+  try {
+    return (await db.collection(PARTICIPANTS).doc(profileid).get()).exists ? profileid : null;
+  } catch (e) {
+    console.warn(`eiflixAffiliateSignupToCrm: affiliate profile id ${profileid} not checked, not saved: ${e.message}`);
+    return null;
+  }
+}
+
 const note = (status, orderid, error) => ({ status, orderid: orderid || null, error, at: FieldValue.serverTimestamp() });
 
 const eventAgeMs = (event, now) => {
@@ -505,7 +522,8 @@ async function handleSignup(event, deps) {
   const body = buildSignupBody({ user, uid, workshop, pipelineid: config.pipelineid, signedupat: isoOf(user.created) || isoOf(event.time) || now.toISOString() });
   const r = await sendToCrm(base, deps.key, body, deps);
   const email = affiliateEmailOf(r);
-  const record = await finish(ref, (rec) => ({ ...(email ? { email } : {}), crm: rec }), orderid, r, event, now, label, deps.final === true);
+  const profileid = await affiliateProfileidOf(db, r);
+  const record = await finish(ref, (rec) => ({ ...(email ? { email } : {}), ...(profileid ? { profileid } : {}), crm: rec }), orderid, r, event, now, label, deps.final === true);
   return { outcome: r.ok ? "sent" : "failed", body, record };
 }
 
