@@ -24,6 +24,9 @@
  * Outcome  new_user_data.affiliate.crm (the sign-up) and affiliate.crmpayments.<paymentid> (each payment):
  *          { status: sent | failed | retrying | off | skipped, orderid, purchaseid, result, personid, leadid,
  *            httpstatus, requestid, error, attempts, phonedropped, at }.
+ * Email    new_user_data.affiliate.email (2026-12-17): the affiliate's own email, from the CRM's answer to the
+ *          sign-up (`affiliate: { email }`), so it is there once affiliate.crm is `sent`. EiFlix knows only the code.
+ *          Left out when the CRM sends none (no affiliate has the code, or a crmApi older than this).
  * Retries  A network error, 5xx, 408, 409 (the CRM's "two requests raced, send it again") or 429 is tried 3 times
  *          here; then the function throws and Cloud Functions retries the event (retry: true) until the event is
  *          MAX_RETRY_AGE_MS old, when it is recorded `failed`. An answer only a fix on our side ends - 401 (the key),
@@ -413,6 +416,13 @@ function crmRecord(orderid, r, { final = false } = {}) {
   };
 }
 
+/** The affiliate's email in the CRM's answer to a sign-up, lower-case, or null. */
+function affiliateEmailOf(r) {
+  const a = r.ok && isPlain(r.data) && isPlain(r.data.affiliate) ? r.data.affiliate : {};
+  const email = text(a.email, 254);
+  return email && email.includes("@") ? email.toLowerCase() : null;
+}
+
 const note = (status, orderid, error) => ({ status, orderid: orderid || null, error, at: FieldValue.serverTimestamp() });
 
 const eventAgeMs = (event, now) => {
@@ -494,7 +504,8 @@ async function handleSignup(event, deps) {
   }
   const body = buildSignupBody({ user, uid, workshop, pipelineid: config.pipelineid, signedupat: isoOf(user.created) || isoOf(event.time) || now.toISOString() });
   const r = await sendToCrm(base, deps.key, body, deps);
-  const record = await finish(ref, (rec) => ({ crm: rec }), orderid, r, event, now, label, deps.final === true);
+  const email = affiliateEmailOf(r);
+  const record = await finish(ref, (rec) => ({ ...(email ? { email } : {}), crm: rec }), orderid, r, event, now, label, deps.final === true);
   return { outcome: r.ok ? "sent" : "failed", body, record };
 }
 

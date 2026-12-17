@@ -108,6 +108,16 @@ without `affiliate.crm`.
 **4. Re-buying the same workshop reuses the orderid.** The second payment updates the same CRM order (new
 `paymentid` and amount). Whether that earns again is the CRM's rule, not ours.
 
+## The affiliate's email (2026-12-17)
+
+`new_user_data.affiliate.email` = the email of the affiliate who owns the code. EiFlix knows only the code, so it comes
+from the CRM's answer to the sign-up (`affiliate: { email }`, POST /v1/purchases) and `eiflixAffiliateSignupToCrm` saves
+it in the same write as `affiliate.crm`: a few seconds after the account is made, not at creation. Left out when the CRM
+sends none. Sign-ups from before this have no email (a resend skips what is already `sent`). Needs the CRM's `crmApi`
+of 2026-12-17. The app reads this doc, so the signed-up user can technically see the affiliate's email.
+Deploy: `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project fir-sample-aae4a --force` (`--force`: the
+function has a retry policy). Local test: `functions/test/unit/eiflix-affiliate-email.test.js` (3, gitignored).
+
 ## Forms → SalesCRM (2026-12-04)
 
 In `workshopFormsSubmission` (`components/communication.js`), first thing, before its `workshopref` check:
