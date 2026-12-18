@@ -4993,8 +4993,8 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
 
   // Forms sent to SalesCRM (POST /v1/forms, the CRM's "EiFlix-funnel" key). Production only: the key is the live CRM's.
   //  1. A form whose formid is in classify/formstocrm `formsid`: sent for EVERY user, workshop form or not.
-  //  2. A workshop form (workshopref set) of a user who signed up through an A&H affiliate link: profileid in
-  //     new_user_data, whose `affiliate` map has a code (2026-12-04).
+  //  2. Any form of a user who signed up on EiFlix: profileid in new_user_data (2026-12-18; until then only workshop
+  //     forms of users who came through an A&H affiliate link).
   const SALESCRM_EIFLIX_FORMS_KEY = defineSecret("SALESCRM_EIFLIX_FORMS_KEY");
   const SALESCRM_FORMS_URL = "https://us-central1-salesleadcrm.cloudfunctions.net/crmApi/v1/forms";
 
@@ -5020,13 +5020,13 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
     if (data["formid"] != null && formsid.includes(String(data["formid"]).trim())) {
       profile = await getProfileData(profileid);
       why = "formstocrm";
-    } else if (data["workshopref"] != null) {
-      // 2. A workshop form: the profile id is in new_user_data and its `affiliate` map has the code.
+    } else {
+      // 2. Any form of an EiFlix user: the profile id is in new_user_data (every EiFlix sign-up is a CRM lead).
       const userSnap = await db.collection("new_user_data").doc(profileid).get();
-      const affiliate = userSnap.exists ? userSnap.data()["affiliate"] : null;
-      if (affiliate && typeof affiliate === "object" && affiliate["code"]) {
+      if (userSnap.exists) {
         profile = userSnap.data();
-        why = affiliate["code"];
+        const affiliate = profile["affiliate"];
+        why = affiliate && typeof affiliate === "object" && affiliate["code"] ? affiliate["code"] : "eiflix user";
       }
     }
     if (!profile) return;
@@ -5056,7 +5056,7 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
   exports.workshopFormsSubmission = onDocumentCreated({document: "formsByClient/{docid}", database: "firestore-forms", secrets: [SALESCRM_EIFLIX_FORMS_KEY]}, async (document) => {
     var snapshot = document.data;
     var data = snapshot.data();
-    // SalesCRM first: a form listed in classify/formstocrm goes there even when it is not a workshop form.
+    // SalesCRM first, for every form (listed in classify/formstocrm, or an EiFlix user's), workshop form or not.
     try {
       await sendFormToCrm(snapshot.id, data);
     } catch (e) {

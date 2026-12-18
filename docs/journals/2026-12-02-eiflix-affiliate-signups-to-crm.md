@@ -163,16 +163,19 @@ In `workshopFormsSubmission` (`components/communication.js`), first thing, befor
 `sendFormToCrm` sends a `formsByClient` form to SalesCRM when
 1. its `formid` is in `classify/formstocrm` → `formsid` (array of formid strings): for EVERY user, workshop form or
    not; the contact comes from `profile_data`, else `new_user_data` (`getProfileData`); or
-2. it is a workshop form (`workshopref` set) and `new_user_data/{profileid}` has an `affiliate` map with a `code`.
+2. `new_user_data/{profileid}` exists: ANY form of an EiFlix user, workshop form or not (2026-12-18, since every
+   EiFlix sign-up is a CRM lead; until then only workshop forms of users with an affiliate code).
 
 It POSTs `https://us-central1-salesleadcrm.cloudfunctions.net/crmApi/v1/forms` with
 `{ email, name, phone, formname, formid, submissionid: <formsByClient doc id>, answers: [{ question: fieldname, answer }] }`
 and the CRM's "EiFlix-funnel" key (secret `SALESCRM_EIFLIX_FORMS_KEY`, set in `fir-sample-aae4a` only). Production
 only (`commonService.production`). One try, result logged (`sendFormToCrm: form <id> (formstocrm | AH-…) -> SalesCRM <status>`);
-a CRM error never stops the Slack message, which still runs for workshop forms only. Deploy: `firebase deploy --only functions:workshopFormsSubmission --project
+a CRM error never stops the Slack message, which still runs for workshop forms only. The log says `(formstocrm)`, the affiliate code, or
+`(eiflix user)`. Forms filled before 2026-12-18 are not sent (a one-time script could). About 18 forms a day (127 from
+119 EiFlix users in the week to 2026-12-18). Deploy: `firebase deploy --only functions:workshopFormsSubmission --project
 fir-sample-aae4a`. **Every functions deploy of this codebase now needs that secret in the target project**, so set it
 (a placeholder is fine) in `starlabs-test` before deploying anything there. Local test:
-`functions/test/unit/workshop-forms-affiliate-crm.test.js` (11, gitignored).
+`functions/test/unit/workshop-forms-affiliate-crm.test.js` (13, gitignored).
 
 ## Files
 
