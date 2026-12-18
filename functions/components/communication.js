@@ -2906,6 +2906,15 @@ async function downloadAndUpload(recordingUrl,docRef) {
 }
 
 //harish
+// Approve on the Email templates screen (and its "Send again") turns `templatevalidated` from off to on with
+// `templatestatus` "created"; that is the only change this function acts on. It creates the template in Postmark (or
+// updates the copy Postmark already has) and marks it active/approved.
+// When Postmark refuses (or the server isn't connected) the reason is saved on the template (`postmarkerror`,
+// `postmarkerrorat`) and the approval is undone (status back to what it was), so the screen shows why and Approve can
+// be pressed again. Before 2026-12-18 refusals only reached the log and the template stayed "approved" without ever
+// existing in Postmark (77 such templates on production). An "update" approve for a template Postmark never created
+// now creates it, instead of editing Postmark template "undefined". The reverting write re-triggers this function but
+// is not an approval, so it stops there.
 exports.createPostMarkEmailTemplate = onDocumentUpdated({
   document:'email templates/{docid}',
   region: 'us-central1',
@@ -2914,83 +2923,101 @@ exports.createPostMarkEmailTemplate = onDocumentUpdated({
   ...commonService.postmarkEgress,
 },async (change) => {
 
-  let previousData = change.data?.before.data();
-  let currentData = change.data?.after.data();
+  const previousData = change.data?.before.data();
+  const currentData = change.data?.after.data();
+  if (!previousData || !currentData || currentData['type'] != "email") return;
 
-  const serversMap = postmarkServersMap();
+  const approvedNow = [null, false].includes(previousData['templatevalidated']) && currentData['templatevalidated'] == true && currentData['templatestatus'] == "created";
+  const fromCreated = approvedNow && previousData['templatestatus'] == "created";
+  const fromUpdated = approvedNow && previousData['templatestatus'] == "updated";
+  if (!fromCreated && !fromUpdated) return;
 
-    const selectedSecret = serversMap[currentData['servername']];
-
-    if (!selectedSecret) {
-      throw new Error(`Invalid server name: ${currentData['servername']}`);
-    }
-
-    const postmarkClient = new postmark.ServerClient(selectedSecret);
-    logPostmarkRawErrors(postmarkClient, { servername: currentData['servername'], templatedocid: currentData['docid'], templatename: currentData['templatename'] });
-
-  if(currentData['type'] == "email"){
-
-    if([null,false].includes(previousData['templatevalidated']) && currentData['templatevalidated'] == true && previousData['templatestatus'] == "created" && currentData['templatestatus'] == "created"){
-
-      console.log("TEMPLATE NAME",currentData['templatename']);
-  
-      await postmarkClient.createTemplate({
-        TextBody : currentData['textbody'],
-        Alias : currentData['templatealias'],
-        LayoutTemplate : currentData['templatelayout'],
-        HtmlBody : currentData['htmlbody'],
-        Name : currentData['templatename'],
-        Subject : currentData['subject'],
-        TemplateType : currentData['templatetype'],
-      }).then(async (res)=>{
-        console.log("RESPONSE",res);
-        await admin.firestore().collection("email templates").doc(currentData['docid']).update({
-          postmarktemplateid : res['TemplateId'],
-          active : res['Active'],
-          postmarkstatus : "approved",
-        }).then(()=>{
-          console.log("TEMPLATE ACTIVE",res['TemplateId']);
-        }).catch((error)=>{
-          console.log("OOPS ERROR WHILE ACTG TEMPLATE");
-        });
-      }).catch((error)=>{
-        console.log("ERROR",error);
+  const templateRef = change.data.after.ref;
+  const recordRefusal = async (reason) => {
+    console.error("POSTMARK_TEMPLATE_REFUSED", JSON.stringify({ templatedocid: templateRef.id, servername: currentData['servername'], templatename: currentData['templatename'], reason }));
+    try {
+      await templateRef.update({
+        templatevalidated: false,
+        templatestatus: previousData['templatestatus'],
+        postmarkerror: String(reason || "Postmark refused the template.").slice(0, 500),
+        postmarkerrorat: admin.firestore.FieldValue.serverTimestamp(),
       });
-  
+    } catch (error) {
+      console.error("Could not save the Postmark refusal on the template:", error);
     }
-  
-    if ([null, false].includes(previousData['templatevalidated']) && currentData['templatevalidated'] == true && previousData['templatestatus'] == "updated" && currentData['templatestatus'] == "created") {
+  };
+  // Success also stamps `postmarksyncedat`: the screen waits for a stamp newer than its own approval to say
+  // "In Postmark" (an update approve can't tell from the id alone, the id was already there).
+  const markSynced = {
+    postmarkerror: admin.firestore.FieldValue.delete(),
+    postmarkerrorat: admin.firestore.FieldValue.delete(),
+    postmarksyncedat: admin.firestore.FieldValue.serverTimestamp(),
+  };
 
-      console.log('Updating Template');
-      
-      let data = {
+  const selectedSecret = postmarkServersMap()[currentData['servername']];
+  if (!selectedSecret) {
+    await recordRefusal(`Invalid server name: ${currentData['servername']}`);
+    return;
+  }
+
+  const postmarkClient = new postmark.ServerClient(selectedSecret);
+  logPostmarkRawErrors(postmarkClient, { servername: currentData['servername'], templatedocid: templateRef.id, templatename: currentData['templatename'] });
+
+  const templateId = currentData['postmarktemplateid'];
+
+  if (fromUpdated && templateId) {
+    console.log('Updating Template');
+    try {
+      await postmarkClient.editTemplate(templateId, {
         Name: currentData['templatename'],
         Subject: currentData['subject'],
         HtmlBody: currentData['htmlbody'],
         TextBody: currentData['textbody'],
         Alias: currentData['templatealias'],
-      }
-
-      const templateId = currentData['postmarktemplateid']
-
-      try {
-
-        const response = await postmarkClient.editTemplate(templateId, data);
-
-        await admin.firestore().collection("email templates").doc(currentData['docid']).update({
-          active: true,
-          postmarkstatus: "approved",
-        }).then(() => {
-          console.log("TEMPLATE EDITED", response.data['TemplateId']);
-        }).catch((error) => {
-          console.log("OOPS ERROR WHILE EDITING TEMPLATE", error);
-        });
-
-      } catch (error) {
-        console.error("Error updating Postmark template:", error.response?.data || error.message);
-      }
-
+      });
+    } catch (error) {
+      console.error("Error updating Postmark template:", error.response?.data || error.message);
+      await recordRefusal(error?.message);
+      return;
     }
+    try {
+      await templateRef.update({ active: true, postmarkstatus: "approved", ...markSynced });
+      console.log("TEMPLATE EDITED", templateId);
+    } catch (error) {
+      console.log("OOPS ERROR WHILE EDITING TEMPLATE", error);
+    }
+    return;
+  }
+
+  // fromCreated, or an "update" approve for a template Postmark never created.
+  console.log("TEMPLATE NAME", currentData['templatename']);
+  let res;
+  try {
+    res = await postmarkClient.createTemplate({
+      TextBody : currentData['textbody'],
+      Alias : currentData['templatealias'],
+      LayoutTemplate : currentData['templatelayout'],
+      HtmlBody : currentData['htmlbody'],
+      Name : currentData['templatename'],
+      Subject : currentData['subject'],
+      TemplateType : currentData['templatetype'],
+    });
+  } catch (error) {
+    console.log("ERROR", error);
+    await recordRefusal(error?.message);
+    return;
+  }
+  console.log("RESPONSE", res);
+  try {
+    await templateRef.update({
+      postmarktemplateid : res['TemplateId'],
+      active : res['Active'],
+      postmarkstatus : "approved",
+      ...markSynced,
+    });
+    console.log("TEMPLATE ACTIVE", res['TemplateId']);
+  } catch (error) {
+    console.log("OOPS ERROR WHILE ACTG TEMPLATE", error);
   }
 });
 
