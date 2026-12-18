@@ -125,6 +125,21 @@ answer. Saved only when `participant metadata/{profileid}` exists: for some affi
 13 on 2026-12-17), and that id is nobody here. A failed check leaves it out and never fails the sign-up. The same 9 users
 were filled. Deploy order as for the email: the CRM's `crmApi`, then this function.
 
+## Two pipelines: affiliate sign-ups and New Users (2026-12-18, later)
+
+The user split the sign-ups: affiliate sign-ups in one pipeline, every other EiFlix sign-up in another.
+- CRM pipelines (names are stored lower case by the CRM): `oWWdIpD86ce7qYtZn07g` renamed "eiflix sign-ups" →
+  **"eiflix affiliate sign-ups"** (affiliate sign-ups and their payments); new **"eiflix new users"**
+  `Ce4mfWaKZ1A4PpHV8Hrt`, made with the CRM's Duplicate (same 15 stages and ids, owner, visibility; AI calls and the
+  new-lead Slack message off).
+- `classify/eiflixcrm` = `{ enabled, pipelineid: oWWdIpD86ce7qYtZn07g, newuserspipelineid: Ce4mfWaKZ1A4PpHV8Hrt }`.
+  `signupPipeline()` picks `pipelineid` for a sign-up with an affiliate code and `newuserspipelineid` for any other;
+  a missing one means that sign-up is recorded `off` (no fallback to the other pipeline).
+- Non-affiliate leads still get `noslack` from the CRM (the user: they never post to Slack, whatever the pipeline's
+  setting).
+- The 2 non-affiliate leads made before the split (Arun Test, prakkash nt) were moved to "eiflix new users" the way the
+  CRM moves a lead (pipelineid + a leadshistory snapshot, login `system`), with their sign-up orders' pipelineid.
+
 ## Every sign-up → the CRM, with eiflixmetadata (2026-12-18)
 
 `eiflixAffiliateSignupToCrm` (name kept, it is deployed) now sends EVERY new_user_data doc, not only affiliate ones: the

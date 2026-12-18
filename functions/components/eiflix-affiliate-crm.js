@@ -19,8 +19,10 @@
  * orderid  "eiflix-<uid>-<workshopid or 'signup'>". The CRM keeps one order per orderid, so a resend is safe.
  * BASE     fir-sample-aae4a → salesleadcrm, starlabs-test → salescrm-test-19. Any other project sends nothing.
  * Key      Secret Manager SALESCRM_EIFLIX_KEY: a CRM per-system key, system "eiflix", scope purchases:write.
- * Switch   classify/eiflixcrm { enabled: boolean, pipelineid: string }. Missing, not enabled, or no pipeline: nothing
- *          is sent and the user doc says `off`.
+ * Switch   classify/eiflixcrm { enabled: boolean, pipelineid: string, newuserspipelineid: string }. Missing, not
+ *          enabled, or no pipeline for the sign-up: nothing is sent and the user doc says `off`.
+ *          `pipelineid` = "EiFlix affiliate sign-ups" (affiliate sign-ups and their payments); `newuserspipelineid` =
+ *          "EiFlix New Users" (every other sign-up, 2026-12-18).
  * Outcome  new_user_data.affiliate.crm (the sign-up) and affiliate.crmpayments.<paymentid> (each payment):
  *          { status: sent | failed | retrying | off | skipped, orderid, purchaseid, result, personid, leadid,
  *            httpstatus, requestid, error, attempts, phonedropped, at }.
@@ -463,10 +465,21 @@ const eventAgeMs = (event, now) => {
 async function loadConfig(db) {
   const snap = await db.doc(CONFIG_DOC).get();
   const d = snap.exists ? snap.data() || {} : {};
-  return { enabled: d.enabled === true, pipelineid: text(d.pipelineid, 200) };
+  return { enabled: d.enabled === true, pipelineid: text(d.pipelineid, 200), newuserspipelineid: text(d.newuserspipelineid, 200) };
 }
 
 const configProblem = (config) => (!config.enabled ? `${CONFIG_DOC} is missing or not enabled` : (!config.pipelineid ? `${CONFIG_DOC} has no pipelineid` : null));
+
+/**
+ * A sign-up's pipeline (2026-12-18): affiliate sign-ups go to `pipelineid` ("EiFlix affiliate sign-ups"), every other to
+ * `newuserspipelineid` ("EiFlix New Users"). `problem` says why it can't be sent; there is no fallback to the other one.
+ */
+function signupPipeline(config, affiliate) {
+  if (!config.enabled) return { pipelineid: null, problem: `${CONFIG_DOC} is missing or not enabled` };
+  const field = affiliate ? "pipelineid" : "newuserspipelineid";
+  const pipelineid = config[field];
+  return { pipelineid, problem: pipelineid ? null : `${CONFIG_DOC} has no ${field}` };
+}
 
 async function loadWorkshop(db, id) {
   if (!id) return null;
@@ -544,7 +557,7 @@ async function handleSignup(event, deps) {
   }
   const ref = snap.ref;
   const config = await loadConfig(db);
-  const problem = configProblem(config);
+  const { pipelineid, problem } = signupPipeline(config, affiliate);
   if (problem) {
     console.log(`${label}: ${problem}; sign-up ${snap.id} not sent`);
     await ref.set(where({ crm: note("off", null, problem) }), { merge: true });
@@ -576,7 +589,7 @@ async function handleSignup(event, deps) {
     return { outcome: "no_key", affiliate };
   }
   const body = {
-    ...buildSignupBody({ user, uid, workshop, pipelineid: config.pipelineid, signedupat: isoOf(user.created) || isoOf(event.time) || now.toISOString() }),
+    ...buildSignupBody({ user, uid, workshop, pipelineid, signedupat: isoOf(user.created) || isoOf(event.time) || now.toISOString() }),
     eiflixmetadata: eiflixMetadataOf(created),
   };
   const r = await sendToCrm(base, deps.key, body, deps);
@@ -729,5 +742,5 @@ exports._ = {
   CODE_RE, MAX_RETRY_AGE_MS, NEW_USERS, normaliseAffiliateCode, workshopIdFromUrl, isoOf, queryParamsOf, readAffiliateSignup, signupOrderId,
   workshopInfo, splitName, phoneWithCode, contactOf, flatMetadata, buildSignupBody, paymentInfo, buildPaymentBody,
   outcomeOf, sendToCrm, crmRecord, crmBaseFor, handleSignup, handlePayment,
-  notifyAffiliateSegment, signupThenSegment, jsonValue, eiflixMetadataOf,
+  notifyAffiliateSegment, signupThenSegment, jsonValue, eiflixMetadataOf, signupPipeline,
 };
