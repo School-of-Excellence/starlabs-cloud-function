@@ -125,6 +125,19 @@ answer. Saved only when `participant metadata/{profileid}` exists: for some affi
 13 on 2026-12-17), and that id is nobody here. A failed check leaves it out and never fails the sign-up. The same 9 users
 were filled. Deploy order as for the email: the CRM's `crmApi`, then this function.
 
+## Backfill: older users → the CRM (2026-12-18, later)
+
+`scripts/eiflix-affiliate-resend.js --never-sent` sends every new_user_data user whose sign-up never reached the CRM (no
+`crm`, no `affiliate.crm`) through `handleSignup`, oldest first: affiliate users to `pipelineid`, the rest to
+`newuserspipelineid`, with eiflixmetadata (the doc as it is then), no Slack for non-affiliates, no AI call. Options:
+`--limit N`, `--skip-moved` (users with `movedtoexist: true`; the user: never send those), `--skip-inactive`,
+`--concurrency N` (default 4), `--verbose`. A dry run prints counts. On 2026-12-18: 1,759 never sent, all without a code;
+82 moved to profile_data; so 1,677 with `--skip-moved`. Needs the CRM change of 2026-12-18 deployed first (leads dated at
+sign-up, persons not marked active now). Run: `gcloud auth application-default login`, then
+`SALESCRM_EIFLIX_KEY="$(gcloud secrets versions access latest --secret SALESCRM_EIFLIX_KEY --project fir-sample-aae4a)"
+node scripts/eiflix-affiliate-resend.js --project fir-sample-aae4a --never-sent --skip-moved [--limit 10] --send`.
+Local test: `functions/test/unit/eiflix-resend-never-sent.test.js` (6, gitignored).
+
 ## Two pipelines: affiliate sign-ups and New Users (2026-12-18, later)
 
 The user split the sign-ups: affiliate sign-ups in one pipeline, every other EiFlix sign-up in another.
