@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /**
- * Send again the EiFlix affiliate sign-ups (and their payments) that never reached SalesCRM (2026-12-02).
+ * Send again the EiFlix affiliate sign-ups (and their payments) that never reached SalesCRM (2026-12-02), and
+ * (2026-12-18) the sign-ups WITHOUT a code whose outcome the trigger recorded under `crm` as not sent.
+ * A resent sign-up's eiflixmetadata is the doc as it is now (Firestore keeps no earlier version).
  *
  * eiflixAffiliateSignupToCrm / eiflixAffiliatePaymentToCrm record their outcome on the new_user_data doc:
  * `affiliate.crm` (the sign-up) and `affiliate.crmpayments.<paymentid>` (each payment). A send stays undone when the
@@ -32,7 +34,8 @@ const isPlain = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 /** What is still to send for one new_user_data doc: { signup, payments: [slot] }, or null when nothing is. */
 function workOf(data) {
   const u = isPlain(data) ? data : {};
-  if (!M.normaliseAffiliateCode(u.affiliatecode)) return null;
+  // No code: only a sign-up the trigger already tried (its `crm` says so), never older users it never saw.
+  if (!M.normaliseAffiliateCode(u.affiliatecode)) return isPlain(u.crm) && !SIGNUP_DONE.has(u.crm.status) ? { signup: true, payments: [] } : null;
   const a = isPlain(u.affiliate) ? u.affiliate : {};
   const signup = !(isPlain(a.crm) && SIGNUP_DONE.has(a.crm.status));
   const pays = isPlain(a.crmpayments) ? a.crmpayments : {};
@@ -76,9 +79,10 @@ async function resend(snaps, deps, { send = false, since = null } = {}) {
     }
     const a = isPlain(u.affiliate) ? u.affiliate : {};
     const pays = isPlain(a.crmpayments) ? a.crmpayments : {};
-    const row = { docid: snap.id, code: u.affiliatecode, signup: null, payments: {} };
+    const coded = !!M.normaliseAffiliateCode(u.affiliatecode);
+    const row = { docid: snap.id, code: u.affiliatecode || "(none)", signup: null, payments: {} };
     if (work.signup) {
-      row.signup = send ? await runOne(() => M.handleSignup(eventFor(snap, d.now), d)) : `would send (now: ${was(a.crm)})`;
+      row.signup = send ? await runOne(() => M.handleSignup(eventFor(snap, d.now), d)) : `would send (now: ${was(coded ? a.crm : u.crm)})`;
     }
     for (const slot of work.payments) {
       if (!send) {
@@ -103,7 +107,10 @@ async function listCandidates(db, docids = []) {
   }
   // "AH-" <= code < "AH." ('.' follows '-'): every affiliate code, on the field's automatic index.
   const q = await db.collection(M.NEW_USERS).where("affiliatecode", ">=", "AH-").where("affiliatecode", "<", "AH.").get();
-  return q.docs;
+  // Sign-ups without a code that the trigger recorded as not sent (2026-12-18).
+  const p = await db.collection(M.NEW_USERS).where("crm.status", "in", ["failed", "off", "retrying"]).get();
+  const byId = new Map([...q.docs, ...p.docs].map((s) => [s.id, s]));
+  return [...byId.values()];
 }
 
 function parseArgs(argv) {
@@ -145,7 +152,7 @@ async function main(argv) {
   const snaps = await listCandidates(db, args.docs);
   const rows = await resend(snaps, { db, base, key, now: new Date() }, { send: args.send, since: args.since });
   rows.forEach((r) => console.log(JSON.stringify(r)));
-  console.log(`${rows.length} of ${snaps.length} affiliate sign-up(s) ${args.send ? "resent" : "to resend (dry run; add --send)"}`);
+  console.log(`${rows.length} of ${snaps.length} sign-up(s) ${args.send ? "resent" : "to resend (dry run; add --send)"}`);
 }
 
 module.exports = { workOf, eventFor, resend, listCandidates, parseArgs };

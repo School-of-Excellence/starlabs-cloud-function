@@ -125,6 +125,27 @@ answer. Saved only when `participant metadata/{profileid}` exists: for some affi
 13 on 2026-12-17), and that id is nobody here. A failed check leaves it out and never fails the sign-up. The same 9 users
 were filled. Deploy order as for the email: the CRM's `crmApi`, then this function.
 
+## Every sign-up → the CRM, with eiflixmetadata (2026-12-18)
+
+`eiflixAffiliateSignupToCrm` (name kept, it is deployed) now sends EVERY new_user_data doc, not only affiliate ones: the
+same pending sign-up order, the same pipeline (`classify/eiflixcrm`), plus `eiflixmetadata` = the doc as it was created
+(`jsonValue`: times as ISO, references as paths). The CRM keeps it on the person and the lead, once.
+- **Without an affiliate code:** the outcome is `new_user_data.crm` (no `affiliate` map is made for them), no affiliate
+  email / profile id, no Customer.io post, and the CRM makes the lead with `noslack` (Slack for affiliate sign-ups only).
+  The order's workshop is the one in `completeurl` (`/web/workshop/<id>`, also when the link ends in WhatsApp's `*` or
+  a `.`), else `eiflix-<uid>-signup`. An affiliate sign-up keeps its old rule (the link's workshop, no fallback).
+- **eiflixmetadata** leaves out this module's own fields (`crm`, `affiliate.crm/crmpayments/email/profileid`).
+- **Resend:** `scripts/eiflix-affiliate-resend.js` now also resends a sign-up without a code whose `crm` is `failed`,
+  `off` or `retrying` (never older users the trigger never saw); its eiflixmetadata is the doc as it is then.
+- **With a code:** as before (`affiliate.crm`, email, profileid, Customer.io), plus `eiflixmetadata`.
+- **Payments** are still sent for affiliate users only. **Older users:** not sent (a script later).
+- **Deploy the CRM first** (`crmApi` + `leadsassignroundrobin`), then
+  `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project fir-sample-aae4a`.
+- Local tests: `functions/test/unit/eiflix-every-signup.test.js` (10) and `eiflix-resend-every-signup.test.js` (2),
+  gitignored. Reviewed (3 lenses + verify) on 2026-12-18.
+- **Deploying from a working tree with other people's uncommitted changes** ships them too: index.js loads every
+  component, so a half-done file can break this function. Deploy from a clean checkout of what is pushed.
+
 ## New affiliate sign-ups → Customer.io (2026-12-17)
 
 `eiflixAffiliateSignupToCrm`, after its CRM step, posts `{ name, email, phone, affiliatecode, affiliateemail,
