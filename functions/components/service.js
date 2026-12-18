@@ -42,8 +42,11 @@ const POSTMARK_STARLABS_V2 = defineSecret("POSTMARK_STARLABS_V2");
 const POSTMARK_STARLABS_V3 = defineSecret("POSTMARK_STARLABS_V3");
 const POSTMARK_STARLABS_V4 = defineSecret("POSTMARK_STARLABS_V4");
 const POSTMARK_STARLABS_V5 = defineSecret("POSTMARK_STARLABS_V5");
+// V6 = the "EiFlix Workshop" server (Postmark server 21124497). Its name was already in StarLabs' server list
+// (classify/postmarkserver) with no key behind it, so templates on it failed "Invalid server name" (2026-12-18).
+const POSTMARK_STARLABS_V6 = defineSecret("POSTMARK_STARLABS_V6");
 const POSTMARK_STARLABS_TEST = defineSecret("POSTMARK_STARLABS_TEST");
-const postmarkSecrets = { POSTMARK_STARLABS_V1, POSTMARK_STARLABS_V2, POSTMARK_STARLABS_V3, POSTMARK_STARLABS_V4, POSTMARK_STARLABS_V5, POSTMARK_STARLABS_TEST };
+const postmarkSecrets = { POSTMARK_STARLABS_V1, POSTMARK_STARLABS_V2, POSTMARK_STARLABS_V3, POSTMARK_STARLABS_V4, POSTMARK_STARLABS_V5, POSTMARK_STARLABS_V6, POSTMARK_STARLABS_TEST };
 // Postmark's edge blocks some shared Google egress IPs, so functions that call Postmark spread this
 // into their options to leave via Cloud NAT's static IP (35.226.111.222). The connector exists on production
 // only. Keyed off `production` rather than .env: firebase deploy evaluates function options with only
