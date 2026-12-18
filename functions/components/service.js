@@ -121,7 +121,8 @@ async function getDeliveryHeldProfileIds() {
 
 // Save Notification Record
 // receivingapp (optional) routes the push in notifyMobileApp: "breakthroughsapp"
-// (the default when the field is absent), "eiflixapp" or "all". Left off the
+// (the default when the field is absent), "eiflixapp", "solarvoiceapp", "all", or a
+// comma-joined list such as "breakthroughsapp,eiflixapp" (receivingapps.js). Left off the
 // record unless a caller passes it, so every other caller's records are unchanged.
 async function saveNotificationRecord({title = "", message = "", subtitle = null, date = "", notificationimage = null, notificationtype = null, landingpage = null, sticky = false, logged = false, metadata = {}, profileid = [], receivingapp = null}){
     console.log('Save notification runnning');

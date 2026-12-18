@@ -8,6 +8,7 @@ const { Buffer } = require('buffer');
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const cors = require("cors")({ origin: true });
 const workshop = require('./workshop');
+const scheduledNotifications = require('./scheduled-notifications');
 
 // Request Scheduling
 exports.requestScheduling = onRequest(async (req, res) => {
@@ -1489,6 +1490,12 @@ exports.appointmentremainder = onSchedule({ schedule: "every 5 minutes" }, async
   var nextfive = new Date()
   nextfive.setMinutes(currentTime.getMinutes() + 5)
   console.log("Five Minutes Time", currentTime.toTimeString(), nextfive.toTimeString())
+  // Scheduled saved notifications first, so they go out as soon as they are due (scheduled-notifications.js).
+  try {
+    await scheduledNotifications.sendDue(admin.firestore(), new Date())
+  } catch (err) {
+    console.log("Saved Notification Error:", err)
+  }
   await admin.firestore().collection("appointments").where("cancelled", "==", false).where("starttime", ">=", currentTime).where("starttime", "<=", nextfive).get().then(async appt => {
     console.log("Next 5 Mins Appt", appt.size)
     var profileid = []
@@ -1696,41 +1703,7 @@ exports.appointmentremainder = onSchedule({ schedule: "every 5 minutes" }, async
     }
   })
 
-  // Scheduled Saved Notifications
-  await admin.firestore().collection("savednotifications")
-    .where("schedule", "==", true)
-    .where("sent", "==", false)
-    .where("scheduledat", ">=", currentTime)
-    .where("scheduledat", "<=", nextfive)
-    .get().then(async notiSnap => {
-      console.log("Saved Notifications:", notiSnap.size)
-      if (notiSnap.docs.length != 0) {
-        for (let i = 0; i < notiSnap.docs.length; i++) {
-          const notiDoc = notiSnap.docs[i]
-          const notiData = notiDoc.data()
-          var profileID = (notiData["profiles"] || []).map(p => p)
-          if (profileID.length > 0) {
-            await commonService.saveNotificationRecord({
-              title: notiData["title"] || "",
-              message: notiData["message"] || "",
-              subtitle: notiData["subtitle"] || null,
-              date: admin.firestore.FieldValue.serverTimestamp(),
-              landingpage: notiData["landingpage"] || null,
-              logged: notiData["logged"] ? true : false,
-              profileid: profileID,
-              sticky: notiData["sticky"] || false,
-              notificationtype: "ahupdate",
-              notificationimage: notiData["notificationimage"] || null,
-              metadata: notiData["metadata"] || {}
-            })
-            await notiDoc.ref.update({ schedule: false, sent: true, sentat: admin.firestore.FieldValue.serverTimestamp() })
-            console.log("Saved notification sent:", notiDoc.id)
-          }
-        }
-      }
-    }).catch(err => {
-      console.log("Saved Notification Error:", err)
-    })
+  // Scheduled saved notifications: now sent at the start of this run (scheduled-notifications.js, 2026-12-18).
 
   // Workshop payment safety-net: settle any workshop order that was charged on
   // Razorpay but never settled here (e.g. the buyer's browser died right after

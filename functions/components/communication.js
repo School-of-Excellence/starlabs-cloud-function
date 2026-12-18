@@ -18,6 +18,7 @@ const { defineSecret } = require("firebase-functions/params");
 //components imports
 const commonService = require('./service');
 const unreadBadge = require('./unreadbadge');
+const receivingApps = require('./receivingapps');
 const bucket = admin.storage().bucket();
 
 //slack
@@ -106,13 +107,15 @@ exports.notifyMobileApp = onDocumentCreated({
   const metaData = notificationData["metadata"] || {};
   let profileID = notificationData["profileid"] || [];
 
-  // receivingapp routing. Absent → current (breakthroughs) behaviour for
-  // backward compatibility. "eiflixapp" → only EiFlix (EIFLIX_FCM_token, no
-  // FCM_token/AHCRM). "all" → both apps.
-  const receivingApp = notificationData["receivingapp"] || "breakthroughsapp";
-  const sendBreakthroughs = receivingApp === "all" || receivingApp === "breakthroughsapp";
-  const sendEiflix = receivingApp === "all" || receivingApp === "eiflixapp";
-  const sendSolarvoice = receivingApp === "all" || receivingApp === "solarvoiceapp";
+  // receivingapp routing (receivingapps.js). Absent → Breakthroughs only, for
+  // backward compatibility. One app ("eiflixapp" → only EiFlix: EIFLIX_FCM_token,
+  // no FCM_token/AHCRM), "all", or a comma-joined list from StarLabs' app
+  // checkboxes (2026-12-18), e.g. "breakthroughsapp,eiflixapp".
+  const appsToNotify = receivingApps.parse(notificationData["receivingapp"]);
+  const receivingApp = receivingApps.logTag(appsToNotify) || notificationData["receivingapp"] || null;
+  const sendBreakthroughs = appsToNotify.includes("breakthroughsapp");
+  const sendEiflix = appsToNotify.includes("eiflixapp");
+  const sendSolarvoice = appsToNotify.includes("solarvoiceapp");
 
   if (profileID.length === 0) {
     console.log("No profiles to notify");
@@ -241,6 +244,7 @@ exports.notifyMobileApp = onDocumentCreated({
         sticky: notificationData["sticky"],
         metaData,
         receivingapp: receivingApp,
+        receivingapps: appsToNotify,
         recordid: snapshot.data.id
       });
     }
@@ -1339,6 +1343,8 @@ async function storeNotificationLogs(appUsers, data) {
         sticky: data.sticky,
         metadata: data.metaData,
         receivingapp: data.receivingapp || null,
+        // The exact apps (the text above is what the apps read today; see receivingapps.js).
+        ...(Array.isArray(data.receivingapps) ? { receivingapps: data.receivingapps } : {}),
         read: false,
         recordid: data.recordid
       });
