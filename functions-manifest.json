@@ -902,6 +902,21 @@
       "codebase": "default"
     },
     {
+      "name": "segmentListsNightly",
+      "type": "onSchedule",
+      "file": "components/segmentlists.js",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
+      "name": "segmentListsOnParticipant",
+      "type": "onDocumentWritten",
+      "file": "components/segmentlists.js",
+      "triggerPath": "participant metadata/{profileid}",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
       "name": "seLiveTranscribeCallback",
       "type": "onRequest",
       "file": "components/se_live_transcribe.js",

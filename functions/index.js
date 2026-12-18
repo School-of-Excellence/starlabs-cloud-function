@@ -14,6 +14,7 @@ const exportsAndAlerts = require("./components/exports-alerts")
 const interimReportSystem = require("./components/interimreport");
 const participantMetaDataSystem = require("./components/participantmetadata");
 const participantModeSystem = require("./components/participantmode");
+const segmentLists = require("./components/segmentlists");
 const participantProductSystem = require("./components/participantproduct");
 const bulkProductJobSystem = require("./components/bulkproductjobs");
 const queueSystem = require("./components/queuesystem");
@@ -342,3 +343,6 @@ exports.seLiveTranscribeCallback = seLiveTranscribe.seLiveTranscribeCallback  //
 //storage hardening — short-lived V4 signed read URLs in place of never-expiring download tokens
 exports.getMediaUrls = mediaSignedUrl.getMediaUrls // onCall — {refs} → signed URLs, auth-gated; fenced to avatars + the ATC notes prefixes (see docs/journals/2026-11-12-getmediaurls-atc-signed-urls.md)
 
+//Segment Board lists (segmentboardlist) that follow the participants by themselves
+exports.segmentListsOnParticipant = segmentLists.segmentListsOnParticipant // w - "participant metadata/{profileid}" — re-checks that one person
+exports.segmentListsNightly = segmentLists.segmentListsNightly // schedule "30 00 * * *" Asia/Kolkata — re-checks everyone (birthdays, anything missed)
