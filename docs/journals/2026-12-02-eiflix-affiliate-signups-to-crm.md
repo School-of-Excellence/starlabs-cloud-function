@@ -125,6 +125,16 @@ answer. Saved only when `participant metadata/{profileid}` exists: for some affi
 13 on 2026-12-17), and that id is nobody here. A failed check leaves it out and never fails the sign-up. The same 9 users
 were filled. Deploy order as for the email: the CRM's `crmApi`, then this function.
 
+## Sign-ups without a code → Customer.io referralsegment (2026-12-18, later)
+
+`signupThenSegment`: after the CRM step, an affiliate sign-up goes to `classify/eiflixcustomerio.affiliatesegment` (as
+before) and any other to `referralsegment`, with `{ name, email, phone: +<countryCode><phonenumber>, referredby }`.
+`referredby` = the name of the EiFlix user in `refferedprofile` (friend referral; `participant metadata`, else
+`new_user_data`), "" when nobody referred them (1 of 140 sign-ups in the week to 2026-12-18 had one). Once per sign-up,
+skipped without a URL, a Customer.io error is only logged. About 20 a day. Older users: a one-time send after the
+deploy (users created before it). Deploy: `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project
+fir-sample-aae4a`. Local tests: `functions/test/unit/eiflix-affiliate-segment.test.js` (10).
+
 ## Backfill: older users → the CRM (2026-12-18, later)
 
 `scripts/eiflix-affiliate-resend.js --never-sent` sends every new_user_data user whose sign-up never reached the CRM (no

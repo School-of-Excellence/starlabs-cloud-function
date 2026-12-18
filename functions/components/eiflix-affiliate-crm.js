@@ -33,7 +33,9 @@
  *          Saved only when `participant metadata/{profileid}` exists: the CRM makes up an id for a person EiFlix
  *          never gave it, and that id is nobody here.
  * Segment  Customer.io (2026-12-17): after the CRM step, eiflixAffiliateSignupToCrm posts the new user and their
- *          affiliate to the webhook in classify/eiflixcustomerio `affiliatesegment`, once per sign-up.
+ *          affiliate to the webhook in classify/eiflixcustomerio `affiliatesegment`, once per sign-up. A sign-up without
+ *          a code (2026-12-18) goes to `referralsegment` instead: { name, email, phone, referredby } (the name of the
+ *          EiFlix user in `refferedprofile`, "" when nobody referred them).
  * Everyone EVERY sign-up (2026-12-18), not only affiliate ones: the same order, lead and pipeline, plus
  *          `eiflixmetadata` = the whole new_user_data doc as it was created (times as ISO), which the CRM keeps on the
  *          person and the lead. A sign-up without a code records its outcome as `new_user_data.crm` (no `affiliate`
@@ -634,14 +636,59 @@ async function notifyAffiliateSegment(snap, { db, post = axios.post }) {
   }
 }
 
+/** A profile id's name: `participant metadata`, else `new_user_data` (a referrer who signed up on the web). "" if none. */
+async function nameOfProfile(db, profileid) {
+  const id = docId(profileid);
+  if (!id) return "";
+  const pm = await db.collection(PARTICIPANTS).doc(id).get();
+  if (pm.exists && text(pm.data().name, 200)) return text(pm.data().name, 200);
+  const nu = await db.collection(NEW_USERS).doc(id).get();
+  return (nu.exists && text(nu.data().name, 200)) || "";
+}
+
+/** The `referralsegment` body for a sign-up without a code: the contact, and who referred them on EiFlix. */
+async function referralSegmentBody(db, user) {
+  const countrycode = String(user.countryCode || "+91").replace(/\+/g, "").trim();
+  return {
+    name: user.name || "",
+    email: user.email || "",
+    phone: user.phonenumber ? `+${countrycode}${String(user.phonenumber).trim()}` : "",
+    referredby: await nameOfProfile(db, user.refferedprofile),
+  };
+}
+
 /**
- * The trigger: the CRM sign-up, then Customer.io. A CRM retry throws before Customer.io, and a redelivered event that
- * was already done is `already_sent`, so Customer.io hears of a sign-up once. The resend script calls handleSignup only.
+ * A new sign-up WITHOUT an affiliate code → Customer.io (2026-12-18), as notifyAffiliateSegment: the URL in
+ * `classify/eiflixcustomerio.referralsegment` (missing or blank: skipped). Failures are logged, never thrown.
+ */
+async function notifyReferralSegment(snap, { db, post = axios.post }) {
+  const label = "eiflixAffiliateSignupToCrm";
+  try {
+    const customerioSnap = await db.collection("classify").doc("eiflixcustomerio").get();
+    const customerioUrl = customerioSnap.exists ? customerioSnap.data().referralsegment : null;
+    if (typeof customerioUrl !== "string" || customerioUrl.trim() === "") {
+      console.log(`${label}: customer.io referralsegment URL not configured, skipping.`);
+      return;
+    }
+    const fresh = await snap.ref.get();
+    const user = (fresh.exists ? fresh.data() : snap.data()) || {};
+    await post(customerioUrl.trim(), await referralSegmentBody(db, user), { timeout: REQUEST_TIMEOUT_MS });
+    console.log(`${label}: customer.io referralsegment notified for ${snap.id}`);
+  } catch (error) {
+    console.error(`${label}: customer.io referralsegment notify failed for ${snap.id}`, error.response?.data || error.message);
+  }
+}
+
+/**
+ * The trigger: the CRM sign-up, then Customer.io: `affiliatesegment` for an affiliate sign-up, `referralsegment` for any
+ * other. A CRM retry throws before Customer.io, and a redelivered event that was already done is `already_sent`, so
+ * Customer.io hears of a sign-up once. The resend script calls handleSignup only.
  */
 async function signupThenSegment(event, deps) {
   const result = await handleSignup(event, deps);
-  // Affiliate sign-ups only (the segment is theirs).
-  if (result.affiliate && !["no_data", "already_sent"].includes(result.outcome)) await notifyAffiliateSegment(event.data, deps);
+  if (["no_data", "already_sent"].includes(result.outcome)) return result;
+  if (result.affiliate) await notifyAffiliateSegment(event.data, deps);
+  else await notifyReferralSegment(event.data, deps);
   return result;
 }
 
@@ -742,5 +789,6 @@ exports._ = {
   CODE_RE, MAX_RETRY_AGE_MS, NEW_USERS, normaliseAffiliateCode, workshopIdFromUrl, isoOf, queryParamsOf, readAffiliateSignup, signupOrderId,
   workshopInfo, splitName, phoneWithCode, contactOf, flatMetadata, buildSignupBody, paymentInfo, buildPaymentBody,
   outcomeOf, sendToCrm, crmRecord, crmBaseFor, handleSignup, handlePayment,
-  notifyAffiliateSegment, signupThenSegment, jsonValue, eiflixMetadataOf, signupPipeline,
+  notifyAffiliateSegment, notifyReferralSegment, referralSegmentBody, nameOfProfile, signupThenSegment, jsonValue,
+  eiflixMetadataOf, signupPipeline,
 };
