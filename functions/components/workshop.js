@@ -459,13 +459,15 @@ async function sendWatiWorkshopMessage({ profileID, profileName, workshopName, w
   };
   const data = {
     // template_name: 'vantage__poin_confirmation_message',
-    template_name : 'workshop_auto_3variable',
-    broadcast_name: 'WorkshopEvergreen2',
+    template_name : 'workshop_evergreen_auto_3variable_reminder',
+    // template_name : 'workshop_auto_3variable',
+    broadcast_name: 'WorkshopEvergreenEiflix',
+    // The day's texts are typed in text boxes: WhatsApp refuses a value with a line break.
     parameters: [
-      { name: 'name', value: profileName || '' },
-      { name: 'message', value: message },
-      { name: '1', value: message2 },
-      { name: '2', value: workshopurl },
+      { name: 'name', value: watiTemplateValue(profileName) },
+      { name: 'message', value: watiTemplateValue(message) },
+      { name: '1', value: watiTemplateValue(message2) },
+      { name: 'link', value: watiTemplateValue(workshopurl) },
     ]
   };
 
@@ -666,7 +668,35 @@ exports.workshopenrolledwatti = onDocumentCreated(
     }
   }
 );
-exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *", region: "asia-south1", timeZone: "Asia/Kolkata"},async (context)=>{
+/**
+ * Whether an evergreen workshop sends its daily WhatsApp: live anywhere — Workshop
+ * Active, Workshop Active Web or Workshop EiFlix Mobile, any one is enough (operator
+ * 2026-12-21) — or in test mode, as before.
+ */
+function sendsDailyCommunication(workshop) {
+  return ['active', 'webactive', 'eiflixmobileactive', 'testmode'].some((key) => workshop?.[key] === true);
+}
+
+/** Whether any day of a daily message list (array, or map keyed by day) has a text. */
+function hasDailyText(messages) {
+  return Object.values(messages ?? {}).some(Boolean);
+}
+
+// Reads every participant of every live evergreen workshop, then sends one by one: the
+// default 256MiB / 60 s is too small for that.
+exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *", region: "asia-south1", timeZone: "Asia/Kolkata", memory: "1GiB", timeoutSeconds: 540},async (context)=>{
+  const stopAt = Date.now() + AUTO_COMMUNICATION_STOP_MS;
+  await sendDailyWorkshopCommunication();
+  // Settings → Auto communication: runs whatever happened to the daily message above.
+  try {
+    await sendChallengeAutoCommunication({ stopAt });
+  } catch (error) {
+    console.error('auto communication: nothing sent', error.message);
+  }
+})
+
+/** The daily WhatsApp of every live evergreen workshop (evergreenWorkshopMeta.dailyCommunication). */
+async function sendDailyWorkshopCommunication() {
   try {
     console.log('started');
     const snapshot = await admin.firestore().collection("workshopconfiguration").where('evergreenWorkshop','==',true).get();
@@ -674,18 +704,19 @@ exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *"
     for (let i = 0; i < snapshot.docs.length; i++) {
       const doc = snapshot.docs[i];
       const data = doc.data()
-      if (data['active'] == true || data['testmode'] == true) {
+      if (sendsDailyCommunication(data)) {
         activeWorkshops.push ({
           id:doc.id,
           ref:doc.ref,
           evergreenMeta:data['evergreenWorkshopMeta'],
-          workshopName : data['detailpage']['title'],
+          workshopName : data['detailpage']?.['title'],
           ...data
         });
       }
     }
     if (activeWorkshops.length === 0) return null;
-    console.log(activeWorkshops,'activeWorkshops console');
+    // Ids only: the whole config holds the payment secret (paymentmap.id).
+    console.log('workshopautocommunicationschedule: workshops', activeWorkshops.map((workshop) => workshop.ref.id));
     // Delivery hold — no WhatsApp for a profile whose profile_data or new_user_data
     // doc has deliveryonhold === true. Read once per run. Fail CLOSED: if it can't
     // be read, nothing is sent tonight.
@@ -696,6 +727,8 @@ exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *"
       console.error('workshopautocommunicationschedule: could not check delivery hold — nothing sent', error.message);
       return null;
     }
+    let sent = 0;
+    let failed = 0;
     for (let i = 0; i < activeWorkshops.length; i++) {
       const workshop = activeWorkshops[i];
       const workshopName = workshop.workshopName ?? '';
@@ -703,7 +736,7 @@ exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *"
       const workshopDays = workshop.evergreenMeta?.workshopDays;
       const dailyCommunication = workshop.evergreenMeta?.dailyCommunication;
       const dailyCommunication2 = workshop.evergreenMeta?.dailyCommunication2;
-      if (!workshopDays || !dailyCommunication || !dailyCommunication2) continue;
+      if (!workshopDays || !hasDailyText(dailyCommunication) || !hasDailyText(dailyCommunication2)) continue;
       const participantSnapshot = await admin.firestore().collection("participant workshop").where('workshopref','==',workshop['ref']).get();
       for (let j = 0; j < participantSnapshot.docs.length; j++) {
         const participantDoc = participantSnapshot.docs[j];
@@ -769,17 +802,444 @@ exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *"
           //     day: dayNumber
           //   }
           // });
-          // profile_data first, then new_user_data (new users live there).
-          const profileData = await getProfileData(profileID);
-          const profileName = profileData?.["name"] ?? "";
-          await sendWatiWorkshopMessage({ profileID, profileName, workshopName, workshopId, message, message2 });
+          // One person's failed send never stops the people after them.
+          try {
+            // profile_data first, then new_user_data (new users live there).
+            const profileData = await getProfileData(profileID);
+            const profileName = profileData?.["name"] ?? "";
+            await sendWatiWorkshopMessage({ profileID, profileName, workshopName, workshopId, message, message2 });
+            sent++;
+          } catch (error) {
+            failed++;
+            console.error('workshopautocommunicationschedule: send failed', workshop.ref.id, participantDoc.id, error.response?.data || error.message);
+          }
         }
       }     
     }
+    console.log('workshopautocommunicationschedule: finished, sent', sent, 'failed', failed);
   } catch (error) {
     console.error(error,'Error')
   }
-})
+}
+
+// ── Auto communication: a reminder per main challenge ─────────────────────
+//
+// StarLabs' workshop editor, Settings → Auto communication (operator 2026-12-21), saves
+// `workshopsettings/{workshop id}.autocommunication`:
+//   { enabled, challenges: { <challengeid>: { inprogress: <rule>, notstarted: <rule> } } }
+//   rule = { hours, repeat: 'once' | 'nightly', nights,
+//            watitemplate, watimessage: { <variable>: <source> },
+//            emailtemplate (`email templates` doc id), emailmessage: { <variable>: <source> } }
+//   source = { type: 'name' | 'workshopname' | 'workshopurl' } | { type: 'static', value }
+//            (the enrolment email's sources, see enrolmentEmailModel).
+//
+// workshopautocommunicationschedule runs it every night after the daily message, for every
+// workshop that is live (sendsDailyCommunication) and not marked completed, evergreen or not.
+// A person gets the reminder of the ONE main challenge they are on, never of later ones; zoom
+// calls are left out (autoCommunicationState). The hours count:
+//  - In progress (at least one activity done): from their last completed activity;
+//  - Not started: from the last completed main challenge, or from the enrolment for the first
+//    one, but never from before the challenge's own start date.
+// Everyone who is already past the hours when it is switched on gets it that night (operator).
+//
+// What was sent is kept in `workshopautocommunicationlogs/{participant workshop id}_{challengeid}_{status}`,
+// counted per channel, so "once" is once and "nightly" ends after `nights`. It is written BEFORE
+// the send: a run that starts twice or stops half way never sends the same message twice.
+
+const AUTO_COMMUNICATION_LOGS = "workshopautocommunicationlogs";
+const AUTO_COMMUNICATION_LABEL = "Workshop Auto Communication";
+const AUTO_COMMUNICATION_SENDS_AT_ONCE = 5;
+/** No new send starts this long after the run began (the function is stopped at 540 s); the rest go the next night. */
+const AUTO_COMMUNICATION_STOP_MS = 480000;
+const HOUR_MS = 3600000;
+const DAY_MS = 24 * HOUR_MS;
+const IST_MS = 5.5 * HOUR_MS;
+
+/** A Firestore Timestamp / Date in ms, or null ('' and missing dates). */
+function autoCommunicationMs(value) {
+  const date = value && typeof value.toDate === "function" ? value.toDate() : value;
+  return date instanceof Date && Number.isFinite(date.getTime()) ? date.getTime() : null;
+}
+
+/** The IST calendar day of [ms], as a number of days. */
+const istDay = (ms) => Math.floor((ms + IST_MS) / DAY_MS);
+
+/**
+ * When a challenge opens: the day of `startdate` at the time of day of `starttime` (both picked in
+ * India, so both read in IST; no time = midnight), as the apps do. null = no start date, always open.
+ */
+function challengeOpensAt(set) {
+  const date = autoCommunicationMs(set && set.startdate);
+  if (date === null) {
+    return null;
+  }
+  const time = autoCommunicationMs(set.starttime);
+  return istDay(date) * DAY_MS + (time === null ? 0 : (time + IST_MS) % DAY_MS) - IST_MS;
+}
+
+/**
+ * Whether an evergreen workshop has ended for this person: `workshopDays` whole days since they
+ * enrolled, unless their last extension (`extenduntill`, a date) still runs. The apps then show the
+ * completion page instead of the challenges, so a reminder would lead nowhere.
+ */
+function evergreenEndedFor(workshop, participant, nowMs) {
+  const days = Number(workshop.evergreenWorkshopMeta && workshop.evergreenWorkshopMeta.workshopDays);
+  const created = autoCommunicationMs(participant.created);
+  if (workshop.evergreenWorkshop !== true || created === null || !(days > 0) || nowMs - created < days * DAY_MS) {
+    return false;
+  }
+  const extensions = participant.evergreenaccessto && participant.evergreenaccessto.extendworkshop;
+  const last = Array.isArray(extensions) && extensions.length ? extensions[extensions.length - 1] : null;
+  const until = autoCommunicationMs(last && last.extenduntill);
+  return until === null || istDay(nowMs) > istDay(until);
+}
+
+/** Whether a set or activity is shown to this person (category based workshops only), as in the apps. */
+function shownToParticipant(item, workshop, participant, isSet) {
+  if (workshop.categorybased !== true || participant.facilitatorparticipant === true) {
+    return true;
+  }
+  if (item.facilitatoronly === true) {
+    return false;
+  }
+  const category = String(participant.workshopcategory || "").trim();
+  if (participant.cohortparticipant === true || !category) {
+    return true;
+  }
+  const categories = Array.isArray(item.workshopcategory) ? item.workshopcategory : [];
+  return categories.includes(category) || (!isSet && categories.length === 0);
+}
+
+/**
+ * The main challenge this person is on: { challengeid, status: 'inprogress' | 'notstarted', since }
+ * (`since` = when the hours start, in ms), or null when there is nothing to remind them of: all
+ * done, or the next challenge's start date has not come yet. The statuses are the StarLabs
+ * dashboard's; its "Ready to Start" is 'notstarted' here, and people who still have an earlier
+ * challenge to finish are on that one.
+ */
+function autoCommunicationState(workshop, participant, nowMs) {
+  let doneAt = autoCommunicationMs(participant.created);
+  if (doneAt === null) {
+    return null;
+  }
+  const live = Array.isArray(workshop.challenges) ? workshop.challenges : [];
+  const sets = Array.isArray(participant.challenges) ? participant.challenges : [];
+  const lastTime = (activities) => {
+    const times = activities.flatMap((a) => [autoCommunicationMs(a.completed), autoCommunicationMs(a.finished)]);
+    return times.reduce((max, t) => (t !== null && (max === null || t > max) ? t : max), null);
+  };
+  for (const set of sets) {
+    if (!set || set.type !== "challenge" || !shownToParticipant(set, workshop, participant, true)) {
+      continue;
+    }
+    const activities = (Array.isArray(set.challenges) ? set.challenges : [])
+      .filter((a) => a && typeof a === "object" && shownToParticipant(a, workshop, participant, false));
+    if (!activities.length) {
+      continue; // nothing in it to start or finish yet
+    }
+    if (set.status === "completed" || activities.every((a) => a.status === "completed")) {
+      doneAt = Math.max(doneAt, autoCommunicationMs(set.completed) ?? lastTime(activities) ?? doneAt);
+      continue;
+    }
+    const opensAt = challengeOpensAt(live.find((c) => c && c.challengeid && c.challengeid === set.challengeid) || set);
+    if (opensAt !== null && opensAt > nowMs) {
+      return null;
+    }
+    const reachedAt = Math.max(doneAt, opensAt ?? doneAt);
+    const started = activities.some((a) => a.status && a.status !== "notstarted");
+    return {
+      challengeid: String(set.challengeid || ""),
+      status: started ? "inprogress" : "notstarted",
+      since: started ? (lastTime(activities) ?? reachedAt) : reachedAt,
+    };
+  }
+  return null;
+}
+
+/** The saved rule for a challenge and status: { hours, times, whatsapp, email }, or null when it sends nothing. */
+function autoCommunicationRule(config, challengeid, status) {
+  const challenge = config && config.challenges && challengeid ? config.challenges[challengeid] : null;
+  const rule = challenge && challenge[status];
+  if (!rule || typeof rule !== "object" || typeof rule.hours !== "number" || !(rule.hours >= 0)) {
+    return null;
+  }
+  const template = (value) => (typeof value === "string" && value.trim() && !value.includes("/") ? value.trim() : "");
+  const whatsapp = template(rule.watitemplate);
+  const email = template(rule.emailtemplate);
+  if (!whatsapp && !email) {
+    return null;
+  }
+  const nights = Math.floor(Number(rule.nights));
+  return {
+    hours: rule.hours,
+    times: rule.repeat === "nightly" && nights > 1 ? nights : 1,
+    whatsapp: whatsapp ? { template: whatsapp, message: rule.watimessage } : null,
+    email: email ? { template: email, message: rule.emailmessage } : null,
+  };
+}
+
+/** Counts one send of [channel] before it happens; false when it was already sent tonight or often enough. */
+async function claimAutoCommunication(db, logRef, base, channel, template, times, today) {
+  return db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(logRef);
+    const sent = (snap.exists && snap.data()[channel]) || {};
+    const count = Number(sent.count) || 0;
+    if (count >= times || sent.lastday === today) {
+      return false;
+    }
+    transaction.set(logRef, {
+      ...base,
+      [channel]: { count: count + 1, lastday: today, lastat: admin.firestore.FieldValue.serverTimestamp(), template, status: "sending", error: null },
+    }, { merge: true });
+    return true;
+  });
+}
+
+/**
+ * Sends one WhatsApp reminder. {status: 'sent' | 'nonumber' | 'failed', error?, again?}: `again`
+ * means WATI answered that it did not send it for a reason that can pass (a template not approved
+ * yet, no credit), so the next night may try. No answer at all is not tried again: it may have gone.
+ */
+async function sendAutoCommunicationWhatsApp({ wati, profile, rule, values }) {
+  const phone = callPopupWhatsAppNumber(profile);
+  if (!phone) {
+    return { status: "nonumber" };
+  }
+  const model = enrolmentEmailModel(rule.message, values);
+  const post = () => axios.post(
+    `https://live-mt-server.wati.io/${wati.serverid}/api/v1/sendTemplateMessage?whatsappNumber=${phone}`,
+    {
+      template_name: rule.template,
+      broadcast_name: AUTO_COMMUNICATION_LABEL,
+      parameters: Object.entries(model).map(([name, value]) => ({ name, value: watiTemplateValue(value) })),
+    },
+    { headers: { Authorization: `Bearer ${wati.apikey}`, "Content-Type": "application/json" }, timeout: 20000 }
+  );
+  try {
+    let response;
+    for (const wait of [3000, 10000, null]) {
+      try {
+        response = await post();
+        break;
+      } catch (error) {
+        if (wait === null || !error.response || error.response.status !== 429) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, wait)); // WATI: too many at once
+      }
+    }
+    const body = response.data || {};
+    if (body.validWhatsAppNumber === false) {
+      return { status: "failed", error: "Not a WhatsApp number" };
+    }
+    if (body.result === false) {
+      return { status: "failed", error: String(body.info || body.message || "WATI refused the message").slice(0, 300), again: true };
+    }
+    return { status: "sent" };
+  } catch (error) {
+    // Never the error itself: it carries the request, with the WATI key in its headers.
+    const answer = error.response ? `WATI answered ${error.response.status}` : `WATI not reached: ${error.code || "no answer"}`;
+    return { status: "failed", error: answer, again: !!error.response };
+  }
+}
+
+/** Queues one email reminder: an `email archive` row like the enrolment email's. Same results as the WhatsApp. */
+async function sendAutoCommunicationEmail({ db, templateDoc, profile, profileId, participantId, workshopId, state, rule, values }) {
+  const email = String(profile.email || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { status: "noemail" };
+  }
+  if (!callPopupEmailTemplateReady(templateDoc)) {
+    return { status: "failed", error: "Email template is not active, approved and validated.", again: true };
+  }
+  const archiveRef = db.collection("email archive").doc();
+  await archiveRef.set({
+    docid: archiveRef.id,
+    body: templateDoc.htmlbody ?? null,
+    broadcastname: AUTO_COMMUNICATION_LABEL,
+    createdby: "automated",
+    datamodel: enrolmentEmailModel(rule.message, values),
+    ...callPopupEmailAttachments(templateDoc),
+    date: new Date(),
+    emailid: [email],
+    emailmap: [{ [email]: profileId }],
+    fileUrl: "",
+    from: workshopEmailFrom(templateDoc),
+    notes: "",
+    postmarktemplateid: templateDoc.postmarktemplateid || null,
+    profileid: [profileId],
+    sent: [],
+    status: "send",
+    servername: templateDoc.servername || null,
+    subject: templateDoc.subject ?? null,
+    templatedocid: templateDoc.docid || rule.template,
+    templateid: templateDoc.templateid || templateDoc.templatealias || null,
+    variableoption: "automated",
+    type: "workshopautocommunication",
+    metadata: { workshopid: workshopId, participantworkshopid: participantId, challengeid: state.challengeid, challengestatus: state.status },
+  });
+  return { status: "sent" };
+}
+
+/** Profiles by id: profile_data first, then new_user_data for the rest. */
+async function autoCommunicationProfiles(db, ids) {
+  const found = new Map();
+  for (const collection of ["profile_data", "new_user_data"]) {
+    const missing = ids.filter((id) => !found.has(id));
+    for (let i = 0; i < missing.length; i += 300) {
+      const snaps = await db.getAll(...missing.slice(i, i + 300).map((id) => db.collection(collection).doc(id)));
+      snaps.filter((snap) => snap.exists).forEach((snap) => found.set(snap.id, snap.data()));
+    }
+  }
+  return found;
+}
+
+/** One workshop's reminders for tonight. Returns the counts for the log. */
+async function sendWorkshopAutoCommunication({ db, workshopId, workshop, config, wati, heldIds, nowMs, stopAt, emailTemplates }) {
+  const counts = { people: 0, due: 0, whatsapp: 0, email: 0, failed: 0, nocontact: 0, left: 0 };
+  const workshopRef = db.collection("workshopconfiguration").doc(workshopId);
+  const [people, waiting, logs] = await Promise.all([
+    db.collection("participant workshop").where("workshopref", "==", workshopRef).get(),
+    // Queued for another evergreen workshop, or no category chosen yet: they can't open it.
+    db.collection("workshop participant enrolled").where("workshopref", "==", workshopRef).where("status", "==", "enrollednotstarted").get(),
+    db.collection(AUTO_COMMUNICATION_LOGS).where("workshopid", "==", workshopId).get(),
+  ]);
+  counts.people = people.size;
+  const waitingIds = new Set(waiting.docs.map((doc) => (doc.data().participantworkshopref || {}).id));
+  const sentBefore = new Map(logs.docs.map((doc) => [doc.id, doc.data()]));
+  const today = new Date(nowMs + IST_MS).toISOString().slice(0, 10);
+
+  // Someone enrolled twice is on their newest enrolment, and gets one message.
+  const enrolledAt = (doc) => autoCommunicationMs(doc.data().created) ?? 0;
+  const seen = new Set();
+  const due = [];
+  for (const doc of [...people.docs].sort((a, b) => enrolledAt(b) - enrolledAt(a))) {
+    const participant = doc.data();
+    const profileId = String(participant.profileid || "").trim();
+    if (!profileId || profileId.includes("/") || seen.has(profileId)) {
+      continue;
+    }
+    seen.add(profileId);
+    if (heldIds.has(profileId) || waitingIds.has(doc.id)) {
+      continue;
+    }
+    if (evergreenEndedFor(workshop, participant, nowMs)) {
+      continue;
+    }
+    const state = autoCommunicationState(workshop, participant, nowMs);
+    const rule = state && autoCommunicationRule(config, state.challengeid, state.status);
+    if (!rule || nowMs - state.since < rule.hours * HOUR_MS) {
+      continue;
+    }
+    const logId = `${doc.id}_${state.challengeid}_${state.status}`;
+    const before = sentBefore.get(logId) || {};
+    const channels = ["whatsapp", "email"].filter((channel) => rule[channel] &&
+      (Number(before[channel] && before[channel].count) || 0) < rule.times && (before[channel] || {}).lastday !== today);
+    if (channels.length) {
+      due.push({ participantId: doc.id, profileId, state, rule, channels, logId });
+    }
+  }
+  counts.due = due.length;
+  if (!due.length) {
+    return counts;
+  }
+
+  const profiles = await autoCommunicationProfiles(db, [...new Set(due.map((person) => person.profileId))]);
+  for (const id of new Set(due.filter((person) => person.channels.includes("email")).map((person) => person.rule.email.template))) {
+    if (!emailTemplates.has(id)) {
+      const snap = await db.collection("email templates").doc(id).get();
+      emailTemplates.set(id, (snap.exists && snap.data()) || null);
+    }
+  }
+  const workshopname = (workshop.detailpage && workshop.detailpage.title) || "";
+  const workshopurl = commonService.production
+    ? `https://eiflix.com/web/workshop/${workshopId}`
+    : `https://eiflix-workshop.web.app/workshop/${workshopId}`;
+
+  const sendOne = async ({ participantId, profileId, state, rule, channels, logId }) => {
+    const profile = profiles.get(profileId);
+    if (!profile || profile.accountdeleted === true) {
+      counts.nocontact++;
+      return;
+    }
+    const logRef = db.collection(AUTO_COMMUNICATION_LOGS).doc(logId);
+    const base = { workshopid: workshopId, participantworkshopid: participantId, profileid: profileId, challengeid: state.challengeid, challengestatus: state.status };
+    const values = { name: String(profile.name ?? "").trim(), workshopname, workshopurl };
+    for (const channel of channels) {
+      // One person's failed send never stops the people after them.
+      try {
+        if (!(await claimAutoCommunication(db, logRef, base, channel, rule[channel].template, rule.times, today))) {
+          continue;
+        }
+        const result = channel === "whatsapp"
+          ? await sendAutoCommunicationWhatsApp({ wati, profile, rule: rule.whatsapp, values })
+          : await sendAutoCommunicationEmail({ db, templateDoc: emailTemplates.get(rule.email.template), profile, profileId, participantId, workshopId, state, rule: rule.email, values });
+        if (result.status === "sent") {
+          counts[channel]++;
+        } else if (result.status === "failed") {
+          counts.failed++;
+          console.warn(`auto communication: ${channel} not sent`, workshopId, participantId, result.error);
+        } else {
+          counts.nocontact++;
+        }
+        await logRef.set({
+          [channel]: {
+            status: result.status,
+            error: result.error || null,
+            ...(result.again ? { count: admin.firestore.FieldValue.increment(-1) } : {}),
+          },
+        }, { merge: true });
+      } catch (error) {
+        counts.failed++;
+        console.error(`auto communication: ${channel} failed`, workshopId, participantId, error.message);
+      }
+    }
+  };
+  let next = 0;
+  await Promise.all(Array.from({ length: AUTO_COMMUNICATION_SENDS_AT_ONCE }, async () => {
+    while (next < due.length && Date.now() < stopAt) {
+      await sendOne(due[next++]);
+    }
+  }));
+  counts.left = due.length - next;
+  return counts;
+}
+
+/** Tonight's challenge reminders for every workshop with Auto communication on. [stopAt]: see AUTO_COMMUNICATION_STOP_MS. */
+async function sendChallengeAutoCommunication({ now = new Date(), stopAt = Date.now() + AUTO_COMMUNICATION_STOP_MS } = {}) {
+  const db = admin.firestore();
+  const settings = await db.collection("workshopsettings").where("autocommunication.enabled", "==", true).get();
+  if (!settings.docs.length) {
+    return;
+  }
+  // Delivery hold, as for the daily message. Can't be read → throws → nothing is sent tonight.
+  const heldIds = await commonService.getDeliveryHeldProfileIds();
+  const watiSnap = await db.collection("classify").doc("eventwati").get();
+  const wati = (watiSnap.exists && watiSnap.data()) || {};
+  if (!wati.apikey || !wati.serverid) {
+    throw new Error("classify/eventwati has no apikey/serverid");
+  }
+  const emailTemplates = new Map();
+  for (const doc of settings.docs) {
+    try {
+      const snap = await db.collection("workshopconfiguration").doc(doc.id).get();
+      const workshop = snap.exists ? snap.data() : null;
+      if (!workshop || workshop.workshopcompleted === true || !sendsDailyCommunication(workshop)) {
+        console.log("auto communication: workshop not live or completed, nothing sent", doc.id);
+        continue;
+      }
+      const counts = await sendWorkshopAutoCommunication({
+        db, workshopId: doc.id, workshop, config: doc.data().autocommunication, wati, heldIds, nowMs: now.getTime(), stopAt, emailTemplates,
+      });
+      console.log("auto communication: finished", doc.id, JSON.stringify(counts));
+    } catch (error) {
+      console.error("auto communication: workshop failed", doc.id, error.message);
+    }
+  }
+}
+exports.challengeOpensAt = challengeOpensAt;
+exports.autoCommunicationState = autoCommunicationState;
+exports.sendChallengeAutoCommunication = sendChallengeAutoCommunication;
 
 //schedule eiflix ads auto communication
 exports.eiflixadscommunicationschedule = onSchedule({schedule : "00 19 * * *", region: "asia-south1", timeZone: "Asia/Kolkata", timeoutSeconds: 540},async (context)=>{
@@ -3884,9 +4344,27 @@ const CALL_POPUP_PLATFORMS = ["eiflixweb", "eiflixapp"];
 /** WATI's label for these sends. */
 const CALL_POPUP_WATI_BROADCAST = "Workshop Call Popup";
 
-/** The popup email's sender and its Postmark tag (`broadcastname`). */
-const CALL_POPUP_EMAIL_FROM = "starlabs@excellenceinstallation.com";
+/** The popup email's Postmark tag (`broadcastname`). Its sender: workshopEmailFrom. */
 const CALL_POPUP_EMAIL_BROADCAST = "Workshop Call Popup";
+
+/**
+ * The sender of an automatic workshop email (enrolment, call / video / offer popup) comes
+ * from its template's Postmark server: a template on the EiFlix Workshop server
+ * (POSTMARK_STARLABS_V6) is sent from EiFlix, anything else from StarLabs (operator
+ * 2026-12-19). Only the address is set here: Postmark adds the display name and the
+ * Reply-To saved on that sender ("Team EiFlix", replies to eiflix@antanoharini.com).
+ * Emails sent by hand keep the From picked on StarLabs' Send screen.
+ */
+const WORKSHOP_EMAIL_FROM = "starlabs@excellenceinstallation.com";
+const WORKSHOP_EMAIL_FROM_BY_SERVER = Object.freeze({
+  POSTMARK_STARLABS_V6: "eiflix@antanoharini.com",
+});
+function workshopEmailFrom(templateDoc) {
+  const server = String((templateDoc && templateDoc.servername) || "").trim();
+  return Object.prototype.hasOwnProperty.call(WORKSHOP_EMAIL_FROM_BY_SERVER, server)
+    ? WORKSHOP_EMAIL_FROM_BY_SERVER[server]
+    : WORKSHOP_EMAIL_FROM;
+}
 
 /**
  * What a send is, so call, video and offer sends can be told apart: `log` starts the
@@ -4096,7 +4574,7 @@ async function sendCallPopupEmail(ctx) {
     emailid: [email],
     emailmap: [{ [email]: ctx.profileId }],
     fileUrl: "",
-    from: CALL_POPUP_EMAIL_FROM,
+    from: workshopEmailFrom(templateDoc),
     notes: "",
     postmarktemplateid: templateDoc.postmarktemplateid || null,
     profileid: [ctx.profileId],
@@ -4482,7 +4960,6 @@ exports.callPopupEmailAttachments = callPopupEmailAttachments;
 // 2026-12-10, "Send no email"); the old fixed templates and the workshop's
 // mailTemplate subject/description/liveCallText are no longer used.
 
-const ENROL_EMAIL_FROM = "starlabs@excellenceinstallation.com";
 const ENROL_EMAIL_BROADCAST = "Workshop Enrolled";
 
 /**
@@ -4561,7 +5038,7 @@ async function queueEnrolmentEmail({ db, workshopId, profile, profileId, enrolle
     emailid: [email],
     emailmap: [{ [email]: profileId }],
     fileUrl: "",
-    from: ENROL_EMAIL_FROM,
+    from: workshopEmailFrom(templateDoc),
     notes: "",
     postmarktemplateid: templateDoc.postmarktemplateid || null,
     profileid: [profileId],
@@ -4578,6 +5055,7 @@ async function queueEnrolmentEmail({ db, workshopId, profile, profileId, enrolle
   return { status: "queued", template, archiveid: archiveRef.id };
 }
 exports.enrolmentEmailModel = enrolmentEmailModel;
+exports.workshopEmailFrom = workshopEmailFrom;
 exports.queueEnrolmentEmail = queueEnrolmentEmail;
 
 // ── EiFlix store installs (marketing KPI dashboard) ───────────────────────
