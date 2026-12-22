@@ -2,6 +2,7 @@ const admin = require('firebase-admin');
 const { getFirestore } = require("firebase-admin/firestore");
 //components imports
 const commonService = require('./service');
+const { buildFormSlackMessages } = require('./form-slack-message');
 const { alertAtc } = require('./queue-required-stage-aiatc-creation/atc_alerts');
 const { buildUpLifeAspirationReport, pickPreviousStage, crossedGenerateStages } = require("./queue-required-stage-aiatc-creation/atc_helpers");
 const { resolveStageData, resolveActiveStages } = require("./queue-required-stage-aiatc-creation/atc_generation_resolver");
@@ -1963,29 +1964,26 @@ exports.particpantFormSubmit_SlackIntegration = onDocumentCreated({document: "fo
   }
 
 
-  //concantenating slack message
-  // let mapProfile = {}
-  let mapProfile = {}
-  await admin.firestore().collection("profile_data").where("profileid","==",data['profileid']).get().then(async snap => {
-    for (let i = 0; i < snap.docs.length; i++) {
-      const element = snap.docs[i].data();
-      mapProfile[element['profileid']] = element
-    }
-  })
+  // Participant name: profile_data first, then new_user_data (a new user has no profile_data yet).
+  let participantName = null
+  const profileSnap = await admin.firestore().collection("profile_data").where("profileid","==",data['profileid'] ?? null).select("name").limit(1).get()
+  if(!profileSnap.empty){
+    participantName = profileSnap.docs[0].data()['name']
+  }else if(data['profileid']){
+    const newUserSnap = await admin.firestore().collection("new_user_data").doc(data['profileid']).get()
+    participantName = newUserSnap.exists ? newUserSnap.data()['name'] : null
+  }
   //
-  let mapform = {}
-  await admin.firestore().collection('delivery forms').get().then(snap => {
-    for (let i = 0; i < snap.docs.length; i++) {
-      const element = snap.docs[i].data();
-      mapform[element['formname']] = element['docid']
-    }
-  })
-  if(mapform[data["formname"]] != data["formid"] && (mapform[data["formname"]] != undefined && mapform[data["formname"]] != null)){
-    console.log(mapform[data["formname"]], "/", data["formid"])
-    // let ref = admin.firestore().collection('formsByClient').doc(data['docid'])
-    console.log("docid",data['docid'],"formid", data['formid'], mapform[data["formname"]]);
+  // Correct a form id that does not match the form's name. Looks up only this form: reading every
+  // "delivery forms" doc on each submission costs memory that grows with the collection.
+  const formSnap = data["formname"]
+    ? await admin.firestore().collection('delivery forms').where("formname","==",data["formname"]).select("docid").get()
+    : null
+  const matchedFormId = formSnap?.docs.at(-1)?.data()['docid'] // same name on two forms: the last one wins, as before
+  if(matchedFormId && matchedFormId != data["formid"]){
+    console.log("docid",data['docid'],"formid", data['formid'], matchedFormId);
     await change.ref.update({
-      formid :  mapform[data["formname"]]
+      formid :  matchedFormId
     })
   }
 
@@ -1999,104 +1997,17 @@ exports.particpantFormSubmit_SlackIntegration = onDocumentCreated({document: "fo
   }
   //
   console.log("formname",data['formname']);
-  let message = {
-    "blocks":[
-      {
-        "type": "header",
-        "text": {
-          "type": "plain_text",
-          "text": `Participant Name : ${mapProfile[data['profileid']]['name']}`
-        }
-      },
-      {
-        "type": "section",
-        "text": {
-          "type": "plain_text",
-          "text": `Form : ${data['formname']}`
-        }
-      },
-      {
-        "type": "section",
-        "text": {
-          "type": "plain_text",
-          "text": `Submitted Date : ${new Date(data['date'].toDate()).toDateString()}`
-        }
-      },
-      {
-        "type": "section",
-        "text": {
-          "type": "mrkdwn",
-          "text":` `
-        }
-      }
-    ]
+  if(url != null){
+    const messages = buildFormSlackMessages({
+      participantName: participantName || "Name not found",
+      formName: data['formname'],
+      submittedOn: data['date'].toDate(),
+      formArray: data['formarray'],
+    })
+    for (const message of messages) {
+      await formSlackMessageV3(url,message)
+    }
   }
-  let index = message['blocks'][0]['type'] === 'header' ? 3 : 0
-  for (let i = 0; i < data['formarray'].length; i++) {
-    const element = data['formarray'][i];
-    let concateMessage = ` `
-    ///
-      if(!["video","audio","array","label"].includes(element['type'])){
-        if(![null,undefined].includes(element['fieldname'])){
-          // message['blocks'][index]["text"]["text"] = message['blocks'][index]["text"]["text"] + `*${element['fieldname'].replace(/\n/g," ")}*\n`
-          // message['blocks'][index]["text"]["text"] = message['blocks'][index]["text"]["text"] + `    ${(![null,undefined,""].includes(element['value']) ? (element['type'] === 'date' ? new Date(element['value'].toDate()).toDateString() : element['value']): " ")}\n`
-          concateMessage = concateMessage + `*${element['fieldname'].replace(/\n/g," ")}*\n`
-          concateMessage = concateMessage + `    ${(![null,undefined,""].includes(element['value']) ? (element['type'] === 'date' ? new Date(element['value'].toDate()).toDateString() : element['value']): " ")}\n`
-        }
-      }else if(element['type'] === "array"){
-        if(![null,undefined].includes(element['fieldname'])){
-          // message['blocks'][index]["text"]["text"] = message['blocks'][index]["text"]["text"] + `*${element['fieldname'].replace(/\n/g," ")}*\n`
-          concateMessage = concateMessage + `*${element['fieldname'].replace(/\n/g," ")}*\n`
-          for (let j = 0; j < element['value'].length; j++) {
-            const arrayelement = element['value'][j];
-            for (const key in arrayelement) {
-              // message['blocks'][index]["text"]["text"] = message['blocks'][index]["text"]["text"] + `    ${key.trim().replace(/\t/g,"")} : ${(![null,undefined,""].includes(arrayelement[key]) ? arrayelement[key]: " ")}\n`
-              concateMessage = concateMessage + `    ${key.trim().replace(/\t/g,"")} : ${(![null,undefined,""].includes(arrayelement[key]) ? arrayelement[key]: " ")}\n`
-            }
-          }
-        }
-      }
-    ////
-      console.log(JSON.stringify(message).length);
-      if((JSON.stringify(message).length + concateMessage.length) > 2900 ){
-        if((JSON.stringify(message).length + concateMessage.length) < 3000){
-          message['blocks'][index]['text']['text'] = message['blocks'][index]['text']['text'] + concateMessage
-          console.log(JSON.stringify(message).length);
-          // console.log(message['blocks'][index]['text']['text']);
-          if(url != null){
-            await formSlackMessageV3(url,message)
-          }
-          message['blocks'] = [{
-            "type": "section",
-            "text": {
-              "type": "mrkdwn",
-              "text":` `
-            }
-          }]
-          index = message['blocks'][0]['type'] === 'header' ? 3 : 0
-        }else{
-          console.log(JSON.stringify(message).length);
-          // console.log(message['blocks'][index]['text']['text']);
-          if(url != null){
-            await formSlackMessageV3(url,message)
-          }
-          message['blocks'] = [{
-            "type": "section",
-            "text": {
-              "type": "mrkdwn",
-              "text":` ` + concateMessage
-            }
-          }]
-          index = message['blocks'][0]['type'] === 'header' ? 3 : 0
-        }
-      }else{
-        message['blocks'][index]['text']['text'] = message['blocks'][index]['text']['text'] + concateMessage
-      }
-    /////
-  }
-  // console.log("last",message['blocks'][index]['text']['text']);
-  if(url != null) await formSlackMessageV3(url,message)
-  console.log(JSON.stringify(message).length);
 
   // Migrate AEL Form
   var aelFormID = ["KqHfM292QPXRLpv9RQNi", "xGhIkwZfSjhUC1sv1tlw"]

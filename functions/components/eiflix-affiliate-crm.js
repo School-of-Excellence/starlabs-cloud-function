@@ -19,11 +19,28 @@
  * orderid  "eiflix-<uid>-<workshopid or 'signup'>". The CRM keeps one order per orderid, so a resend is safe.
  * BASE     fir-sample-aae4a → salesleadcrm, starlabs-test → salescrm-test-19. Any other project sends nothing.
  * Key      Secret Manager SALESCRM_EIFLIX_KEY: a CRM per-system key, system "eiflix", scope purchases:write.
- * Switch   classify/eiflixcrm { enabled: boolean, pipelineid: string }. Missing, not enabled, or no pipeline: nothing
- *          is sent and the user doc says `off`.
+ * Switch   classify/eiflixcrm { enabled: boolean, pipelineid: string, newuserspipelineid: string }. Missing, not
+ *          enabled, or no pipeline for the sign-up: nothing is sent and the user doc says `off`.
+ *          `pipelineid` = "EiFlix affiliate sign-ups" (affiliate sign-ups and their payments); `newuserspipelineid` =
+ *          "EiFlix New Users" (every other sign-up, 2026-12-18).
  * Outcome  new_user_data.affiliate.crm (the sign-up) and affiliate.crmpayments.<paymentid> (each payment):
  *          { status: sent | failed | retrying | off | skipped, orderid, purchaseid, result, personid, leadid,
  *            httpstatus, requestid, error, attempts, phonedropped, at }.
+ * Email    new_user_data.affiliate.email (2026-12-17): the affiliate's own email, from the CRM's answer to the
+ *          sign-up (`affiliate: { email }`), so it is there once affiliate.crm is `sent`. EiFlix knows only the code.
+ *          Left out when the CRM sends none (no affiliate has the code, or a crmApi older than this).
+ * Profile  new_user_data.affiliate.profileid (2026-12-17): the affiliate's own EiFlix profile id, from the same answer.
+ *          Saved only when `participant metadata/{profileid}` exists: the CRM makes up an id for a person EiFlix
+ *          never gave it, and that id is nobody here.
+ * Segment  Customer.io (2026-12-17): after the CRM step, eiflixAffiliateSignupToCrm posts the new user and their
+ *          affiliate to the webhook in classify/eiflixcustomerio `affiliatesegment`, once per sign-up. A sign-up without
+ *          a code (2026-12-18) goes to `referralsegment` instead: { name, email, phone, referredby } (the name of the
+ *          EiFlix user in `refferedprofile`, "" when nobody referred them).
+ * Everyone EVERY sign-up (2026-12-18), not only affiliate ones: the same order, lead and pipeline, plus
+ *          `eiflixmetadata` = the whole new_user_data doc as it was created (times as ISO), which the CRM keeps on the
+ *          person and the lead. A sign-up without a code records its outcome as `new_user_data.crm` (no `affiliate`
+ *          map is made for it), gets no affiliate email / profile id and no Customer.io post, and the CRM makes its
+ *          lead with `noslack` (Slack for affiliate sign-ups only). Payments are still sent for affiliate users only.
  * Retries  A network error, 5xx, 408, 409 (the CRM's "two requests raced, send it again") or 429 is tried 3 times
  *          here; then the function throws and Cloud Functions retries the event (retry: true) until the event is
  *          MAX_RETRY_AGE_MS old, when it is recorded `failed`. An answer only a fix on our side ends - 401 (the key),
@@ -32,7 +49,9 @@
  *          MAX_RETRY_AGE_MS still sends it. Any other 4xx is final. A 400 that names the phone is sent once more
  *          without the phone, so a number the CRM can't read never loses the lead.
  * Resend   scripts/eiflix-affiliate-resend.js sends again what is still not `sent` (after a fix that came too late,
- *          or a switch that was off), through handleSignup / handlePayment.
+ *          or a switch that was off), through handleSignup / handlePayment: affiliate sign-ups and their payments, and
+ *          (2026-12-18) sign-ups without a code that the trigger recorded under `crm` as not sent. Their
+ *          eiflixmetadata is the doc as it is at resend time.
  *
  * EiFlix's own friend referrals use ?ref= too (a profile id, kept as `refferedprofile`). A profile id never has a
  * dash, so an `AH-` value there is an affiliate code from a web build older than this change: it is moved to
@@ -59,6 +78,7 @@ const CRM_BASES = {
 const CONFIG_DOC = "classify/eiflixcrm";
 const NEW_USERS = "new_user_data";
 const WORKSHOPS = "workshopconfiguration";
+const PARTICIPANTS = "participant metadata";
 const SIGNUP_PRODUCT = "EiFlix sign-up";
 const SIGNUP_FORM = "EiFlix sign-up";
 const DEFAULT_PLATFORM = "eiflixweb";
@@ -96,10 +116,14 @@ function normaliseAffiliateCode(raw) {
   return CODE_RE.test(code) ? code : null;
 }
 
-/** The workshop id in an EiFlix workshop link (…/workshop/<id>…), or null. */
+/**
+ * The workshop id in an EiFlix workshop link (…/workshop/<id>…), or null. Anything that can't be part of an id ends it,
+ * so a link shared in WhatsApp bold (…/workshop/<id>*) or at the end of a sentence (…/<id>.) still gives the id, as the
+ * web's cleanWorkshopLinkId does.
+ */
 function workshopIdFromUrl(url) {
   if (typeof url !== "string") return null;
-  const m = /\/workshop\/([A-Za-z0-9_-]{6,128})(?:[/?#]|$)/.exec(url);
+  const m = /\/workshop\/([A-Za-z0-9_-]{6,128})(?:[^A-Za-z0-9_-]|$)/.exec(url);
   return m ? m[1] : null;
 }
 
@@ -254,7 +278,7 @@ function otherSignupFields(user) {
     .sort(([a], [b]) => a.localeCompare(b));
 }
 
-/** POST /v1/purchases body for a new affiliate sign-up (status "pending", metadata.event "signup"). */
+/** POST /v1/purchases body for a new sign-up (status "pending", metadata.event "signup"), with or without a code. */
 function buildSignupBody({ user, uid, workshop, pipelineid, signedupat }) {
   const a = isPlain(user.affiliate) ? user.affiliate : {};
   const code = normaliseAffiliateCode(user.affiliatecode);
@@ -264,7 +288,7 @@ function buildSignupBody({ user, uid, workshop, pipelineid, signedupat }) {
     ["event", "signup"],
     ["formname", SIGNUP_FORM],
     ["affiliatecode", code],
-    ["affiliatehow", a.how || "link"],
+    ["affiliatehow", code ? a.how || "link" : null],
     ["eiflixuid", uid],
     ["workshopid", workshop ? workshop.id : null],
     ["entryurl", a.entryurl],
@@ -413,6 +437,26 @@ function crmRecord(orderid, r, { final = false } = {}) {
   };
 }
 
+/** The affiliate's email in the CRM's answer to a sign-up, lower-case, or null. */
+function affiliateEmailOf(r) {
+  const a = r.ok && isPlain(r.data) && isPlain(r.data.affiliate) ? r.data.affiliate : {};
+  const email = text(a.email, 254);
+  return email && email.includes("@") ? email.toLowerCase() : null;
+}
+
+/** The affiliate's profile id in that answer, when it is a participant here; null otherwise. Never throws. */
+async function affiliateProfileidOf(db, r) {
+  const a = r.ok && isPlain(r.data) && isPlain(r.data.affiliate) ? r.data.affiliate : {};
+  const profileid = docId(a.profileid);
+  if (!profileid) return null;
+  try {
+    return (await db.collection(PARTICIPANTS).doc(profileid).get()).exists ? profileid : null;
+  } catch (e) {
+    console.warn(`eiflixAffiliateSignupToCrm: affiliate profile id ${profileid} not checked, not saved: ${e.message}`);
+    return null;
+  }
+}
+
 const note = (status, orderid, error) => ({ status, orderid: orderid || null, error, at: FieldValue.serverTimestamp() });
 
 const eventAgeMs = (event, now) => {
@@ -423,10 +467,21 @@ const eventAgeMs = (event, now) => {
 async function loadConfig(db) {
   const snap = await db.doc(CONFIG_DOC).get();
   const d = snap.exists ? snap.data() || {} : {};
-  return { enabled: d.enabled === true, pipelineid: text(d.pipelineid, 200) };
+  return { enabled: d.enabled === true, pipelineid: text(d.pipelineid, 200), newuserspipelineid: text(d.newuserspipelineid, 200) };
 }
 
 const configProblem = (config) => (!config.enabled ? `${CONFIG_DOC} is missing or not enabled` : (!config.pipelineid ? `${CONFIG_DOC} has no pipelineid` : null));
+
+/**
+ * A sign-up's pipeline (2026-12-18): affiliate sign-ups go to `pipelineid` ("EiFlix affiliate sign-ups"), every other to
+ * `newuserspipelineid` ("EiFlix New Users"). `problem` says why it can't be sent; there is no fallback to the other one.
+ */
+function signupPipeline(config, affiliate) {
+  if (!config.enabled) return { pipelineid: null, problem: `${CONFIG_DOC} is missing or not enabled` };
+  const field = affiliate ? "pipelineid" : "newuserspipelineid";
+  const pipelineid = config[field];
+  return { pipelineid, problem: pipelineid ? null : `${CONFIG_DOC} has no ${field}` };
+}
 
 async function loadWorkshop(db, id) {
   if (!id) return null;
@@ -441,61 +496,200 @@ async function loadWorkshop(db, id) {
 async function finish(ref, patch, orderid, r, event, now, label, final = false) {
   final = final || eventAgeMs(event, now) > MAX_RETRY_AGE_MS;
   const rec = crmRecord(orderid, r, { final });
-  await ref.set({ affiliate: patch(rec) }, { merge: true });
+  await ref.set(patch(rec), { merge: true });
   console.log(`${label}: ${orderid} → ${rec.status}`, { httpstatus: rec.httpstatus, purchaseid: rec.purchaseid, requestid: rec.requestid, error: rec.error, attempts: rec.attempts });
   if (rec.status === "retrying") throw new Error(`${label}: CRM not reached for ${orderid} (${rec.error}); the event will be retried`);
   return rec;
 }
 
 /**
- * new_user_data created → the CRM sign-up order. `deps` = { db, base, key, now, post?, sleep?, delays?, final? }
- * (`final`: a failure is recorded `failed` at once, never thrown for a retry - the resend script).
- * @returns {Promise<{outcome: string, body?: object, record?: object}>}
+ * A Firestore value as JSON: a Timestamp or Date as ISO, a DocumentReference as its path, maps and lists the same way.
+ * undefined for anything else, so it is left out.
+ */
+function jsonValue(v) {
+  if (v === null || typeof v === "string" || typeof v === "boolean") return v;
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (v instanceof Date || (v && typeof v.toDate === "function")) return isoOf(v);
+  if (v && typeof v === "object" && typeof v.path === "string" && typeof v.get === "function") return v.path;
+  if (Array.isArray(v)) return v.map(jsonValue).filter((x) => x !== undefined);
+  if (v && typeof v === "object") {
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      const j = jsonValue(x);
+      if (j !== undefined) out[k] = j;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+/**
+ * `eiflixmetadata`: the new_user_data doc as JSON, without this module's own bookkeeping (`crm`, and `crm`,
+ * `crmpayments`, `email`, `profileid` in `affiliate`), so the resend script, which sends the doc as it is now, never
+ * passes on an earlier failure. The CRM keeps it on the person and the lead, once.
+ */
+function eiflixMetadataOf(doc) {
+  if (!isPlain(doc)) return null;
+  const { crm: _crm, affiliate, ...rest } = doc;
+  const out = jsonValue(rest);
+  if (isPlain(affiliate)) {
+    const { crm: _c, crmpayments: _p, email: _e, profileid: _i, ...a } = affiliate;
+    if (Object.keys(a).length) out.affiliate = jsonValue(a);
+  }
+  return out;
+}
+
+/**
+ * new_user_data created → the CRM sign-up order, for every sign-up. `deps` = { db, base, key, now, post?, sleep?,
+ * delays?, final? } (`final`: a failure is recorded `failed` at once, never thrown for a retry - the resend script).
+ * The outcome goes to `affiliate.crm` for an affiliate sign-up and to `crm` for any other.
+ * @returns {Promise<{outcome: string, affiliate?: boolean, body?: object, record?: object}>}
  */
 async function handleSignup(event, deps) {
   const { db, base, now } = deps;
   const label = "eiflixAffiliateSignupToCrm";
   const snap = event.data;
   if (!snap) return { outcome: "no_data" };
-  if (!normaliseAffiliateCode((snap.data() || {}).affiliatecode)) return { outcome: "no_code" };
+  const created = snap.data() || {};
+  const affiliate = !!normaliseAffiliateCode(created.affiliatecode);
+  const where = (x) => (affiliate ? { affiliate: x } : x);
   if (!base) {
     console.log(`${label}: project ${process.env.GCLOUD_PROJECT} has no CRM; not sent`, snap.id);
-    return { outcome: "no_crm" };
+    return { outcome: "no_crm", affiliate };
   }
   const ref = snap.ref;
   const config = await loadConfig(db);
-  const problem = configProblem(config);
+  const { pipelineid, problem } = signupPipeline(config, affiliate);
   if (problem) {
     console.log(`${label}: ${problem}; sign-up ${snap.id} not sent`);
-    await ref.set({ affiliate: { crm: note("off", null, problem) } }, { merge: true });
-    return { outcome: "off" };
+    await ref.set(where({ crm: note("off", null, problem) }), { merge: true });
+    return { outcome: "off", affiliate };
   }
   // Read again: a retried event must not resend what was sent, nor move an order the payment already made paid
   // back to pending.
   const fresh = await ref.get();
-  const user = fresh.exists ? fresh.data() || {} : snap.data() || {};
+  const user = fresh.exists ? fresh.data() || {} : created;
   const uid = docId(user.uid);
   if (!uid) {
-    await ref.set({ affiliate: { crm: note("failed", null, "the user doc has no uid") } }, { merge: true });
-    return { outcome: "no_uid" };
+    await ref.set(where({ crm: note("failed", null, "the user doc has no uid") }), { merge: true });
+    return { outcome: "no_uid", affiliate };
   }
   const a = isPlain(user.affiliate) ? user.affiliate : {};
-  const workshop = await loadWorkshop(db, docId(a.workshopid));
+  // The workshop the sign-up came for: the affiliate link's (as before: no other fallback for an affiliate sign-up),
+  // else, for a sign-up without a code, the link that opened EiFlix.
+  const workshop = await loadWorkshop(db, docId(a.workshopid) || (affiliate ? null : workshopIdFromUrl(user.completeurl)));
   const orderid = signupOrderId(uid, workshop ? workshop.id : null);
-  if (isPlain(a.crm) && a.crm.status === "sent" && a.crm.orderid === orderid) return { outcome: "already_sent" };
-  const paid = isPlain(a.crmpayments) && Object.values(a.crmpayments).some((p) => isPlain(p) && p.status === "sent" && p.orderid === orderid);
+  const sent = affiliate ? a.crm : user.crm;
+  if (isPlain(sent) && sent.status === "sent" && sent.orderid === orderid) return { outcome: "already_sent", affiliate };
+  const paid = affiliate && isPlain(a.crmpayments) && Object.values(a.crmpayments).some((p) => isPlain(p) && p.status === "sent" && p.orderid === orderid);
   if (paid) {
-    await ref.set({ affiliate: { crm: note("skipped", orderid, "the payment for this order was sent first") } }, { merge: true });
-    return { outcome: "paid_first" };
+    await ref.set(where({ crm: note("skipped", orderid, "the payment for this order was sent first") }), { merge: true });
+    return { outcome: "paid_first", affiliate };
   }
   if (!deps.key) {
-    await ref.set({ affiliate: { crm: note("failed", orderid, "SALESCRM_EIFLIX_KEY is empty") } }, { merge: true });
-    return { outcome: "no_key" };
+    await ref.set(where({ crm: note("failed", orderid, "SALESCRM_EIFLIX_KEY is empty") }), { merge: true });
+    return { outcome: "no_key", affiliate };
   }
-  const body = buildSignupBody({ user, uid, workshop, pipelineid: config.pipelineid, signedupat: isoOf(user.created) || isoOf(event.time) || now.toISOString() });
+  const body = {
+    ...buildSignupBody({ user, uid, workshop, pipelineid, signedupat: isoOf(user.created) || isoOf(event.time) || now.toISOString() }),
+    eiflixmetadata: eiflixMetadataOf(created),
+  };
   const r = await sendToCrm(base, deps.key, body, deps);
-  const record = await finish(ref, (rec) => ({ crm: rec }), orderid, r, event, now, label, deps.final === true);
-  return { outcome: r.ok ? "sent" : "failed", body, record };
+  const email = affiliate ? affiliateEmailOf(r) : null;
+  const profileid = affiliate ? await affiliateProfileidOf(db, r) : null;
+  const record = await finish(ref, (rec) => where({ ...(email ? { email } : {}), ...(profileid ? { profileid } : {}), crm: rec }), orderid, r, event, now, label, deps.final === true);
+  return { outcome: r.ok ? "sent" : "failed", affiliate, body, record };
+}
+
+/**
+ * A new affiliate sign-up → Customer.io, like workshopenrolledwatti. The webhook URL lives in
+ * `classify/eiflixcustomerio.affiliatesegment`; when it's missing or blank we skip. The user doc is read again for the
+ * affiliate's email and profile id the CRM step just saved; the profile id is sent as the affiliate's name
+ * (`participant metadata`). What isn't known is sent as "". Failures are logged, never thrown: no retry, no repeat.
+ */
+async function notifyAffiliateSegment(snap, { db, post = axios.post }) {
+  const label = "eiflixAffiliateSignupToCrm";
+  try {
+    const customerioSnap = await db.collection("classify").doc("eiflixcustomerio").get();
+    const customerioUrl = customerioSnap.exists ? customerioSnap.data().affiliatesegment : null;
+    if (typeof customerioUrl !== "string" || customerioUrl.trim() === "") {
+      console.log(`${label}: customer.io affiliatesegment URL not configured, skipping.`);
+      return;
+    }
+    const fresh = await snap.ref.get();
+    const user = (fresh.exists ? fresh.data() : snap.data()) || {};
+    const affiliate = isPlain(user.affiliate) ? user.affiliate : {};
+    const profileid = docId(affiliate.profileid);
+    const participant = profileid ? await db.collection(PARTICIPANTS).doc(profileid).get() : null;
+    const countrycode = String(user.countryCode || "+91").replace(/\+/g, "").trim();
+    await post(customerioUrl.trim(), {
+      name: user.name || "",
+      email: user.email || "",
+      phone: user.phonenumber ? `+${countrycode}${String(user.phonenumber).trim()}` : "",
+      affiliatecode: user.affiliatecode || "",
+      affiliateemail: affiliate.email || "",
+      affiliatename: (participant && participant.exists && participant.data().name) || "",
+    }, { timeout: REQUEST_TIMEOUT_MS });
+    console.log(`${label}: customer.io notified for ${snap.id}`);
+  } catch (error) {
+    console.error(`${label}: customer.io notify failed for ${snap.id}`, error.response?.data || error.message);
+  }
+}
+
+/** A profile id's name: `participant metadata`, else `new_user_data` (a referrer who signed up on the web). "" if none. */
+async function nameOfProfile(db, profileid) {
+  const id = docId(profileid);
+  if (!id) return "";
+  const pm = await db.collection(PARTICIPANTS).doc(id).get();
+  if (pm.exists && text(pm.data().name, 200)) return text(pm.data().name, 200);
+  const nu = await db.collection(NEW_USERS).doc(id).get();
+  return (nu.exists && text(nu.data().name, 200)) || "";
+}
+
+/** The `referralsegment` body for a sign-up without a code: the contact, and who referred them on EiFlix. */
+async function referralSegmentBody(db, user) {
+  const countrycode = String(user.countryCode || "+91").replace(/\+/g, "").trim();
+  return {
+    name: user.name || "",
+    email: user.email || "",
+    phone: user.phonenumber ? `+${countrycode}${String(user.phonenumber).trim()}` : "",
+    referredby: await nameOfProfile(db, user.refferedprofile),
+  };
+}
+
+/**
+ * A new sign-up WITHOUT an affiliate code → Customer.io (2026-12-18), as notifyAffiliateSegment: the URL in
+ * `classify/eiflixcustomerio.referralsegment` (missing or blank: skipped). Failures are logged, never thrown.
+ */
+async function notifyReferralSegment(snap, { db, post = axios.post }) {
+  const label = "eiflixAffiliateSignupToCrm";
+  try {
+    const customerioSnap = await db.collection("classify").doc("eiflixcustomerio").get();
+    const customerioUrl = customerioSnap.exists ? customerioSnap.data().referralsegment : null;
+    if (typeof customerioUrl !== "string" || customerioUrl.trim() === "") {
+      console.log(`${label}: customer.io referralsegment URL not configured, skipping.`);
+      return;
+    }
+    const fresh = await snap.ref.get();
+    const user = (fresh.exists ? fresh.data() : snap.data()) || {};
+    await post(customerioUrl.trim(), await referralSegmentBody(db, user), { timeout: REQUEST_TIMEOUT_MS });
+    console.log(`${label}: customer.io referralsegment notified for ${snap.id}`);
+  } catch (error) {
+    console.error(`${label}: customer.io referralsegment notify failed for ${snap.id}`, error.response?.data || error.message);
+  }
+}
+
+/**
+ * The trigger: the CRM sign-up, then Customer.io: `affiliatesegment` for an affiliate sign-up, `referralsegment` for any
+ * other. A CRM retry throws before Customer.io, and a redelivered event that was already done is `already_sent`, so
+ * Customer.io hears of a sign-up once. The resend script calls handleSignup only.
+ */
+async function signupThenSegment(event, deps) {
+  const result = await handleSignup(event, deps);
+  if (["no_data", "already_sent"].includes(result.outcome)) return result;
+  if (result.affiliate) await notifyAffiliateSegment(event.data, deps);
+  else await notifyReferralSegment(event.data, deps);
+  return result;
 }
 
 /** The affiliate's new_user_data doc for a payment: by profile id, else by uid. null when it has no code. */
@@ -557,7 +751,7 @@ async function handlePayment(event, deps) {
   const payment = paymentInfo(log, paymentid, event.time);
   const body = buildPaymentBody({ user, uid, workshop, payment, pipelineid: config.pipelineid });
   const r = await sendToCrm(base, deps.key, body, deps);
-  const saved = await finish(ref, record, orderid, r, event, now, label, deps.final === true);
+  const saved = await finish(ref, (rec) => ({ affiliate: record(rec) }), orderid, r, event, now, label, deps.final === true);
   return { outcome: r.ok ? "sent" : "failed", body, record: saved };
 }
 
@@ -582,7 +776,7 @@ async function runWithRetry(label, handler, event) {
 
 exports.eiflixAffiliateSignupToCrm = onDocumentCreated(
   { document: "new_user_data/{docid}", secrets: [CRM_KEY], retry: true, timeoutSeconds: 120, memory: "256MiB", maxInstances: 10 },
-  (event) => runWithRetry("eiflixAffiliateSignupToCrm", handleSignup, event),
+  (event) => runWithRetry("eiflixAffiliateSignupToCrm", signupThenSegment, event),
 );
 
 exports.eiflixAffiliatePaymentToCrm = onDocumentCreated(
@@ -595,4 +789,6 @@ exports._ = {
   CODE_RE, MAX_RETRY_AGE_MS, NEW_USERS, normaliseAffiliateCode, workshopIdFromUrl, isoOf, queryParamsOf, readAffiliateSignup, signupOrderId,
   workshopInfo, splitName, phoneWithCode, contactOf, flatMetadata, buildSignupBody, paymentInfo, buildPaymentBody,
   outcomeOf, sendToCrm, crmRecord, crmBaseFor, handleSignup, handlePayment,
+  notifyAffiliateSegment, notifyReferralSegment, referralSegmentBody, nameOfProfile, signupThenSegment, jsonValue,
+  eiflixMetadataOf, signupPipeline,
 };

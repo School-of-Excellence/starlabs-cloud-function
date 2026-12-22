@@ -108,22 +108,112 @@ without `affiliate.crm`.
 **4. Re-buying the same workshop reuses the orderid.** The second payment updates the same CRM order (new
 `paymentid` and amount). Whether that earns again is the CRM's rule, not ours.
 
+## The affiliate's email and profile id (2026-12-17)
+
+`new_user_data.affiliate.email` = the email of the affiliate who owns the code. EiFlix knows only the code, so it comes
+from the CRM's answer to the sign-up (`affiliate: { email }`, POST /v1/purchases) and `eiflixAffiliateSignupToCrm` saves
+it in the same write as `affiliate.crm`: a few seconds after the account is made, not at creation. Left out when the CRM
+sends none: no affiliate has the code, or theirs is archived (archiving empties the CRM's `affiliates.codes`). The
+resend script does not add it to older sign-ups (it skips what is already `sent`), so the 9 users of active affiliates
+were filled by a one-time script on 2026-12-17; 5 users of archived affiliates (AH-NANDAK-QMS, AH-NAVEEN-SFG) were left
+without. Needs the CRM's `crmApi` of 2026-12-17. The app reads this doc, so the signed-up user can technically see the affiliate's email.
+Deploy: `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project fir-sample-aae4a` (no `--force`:
+the CLI asks about the retry policy only the first time a function gets one). Local test: `functions/test/unit/eiflix-affiliate-email.test.js` (5, gitignored).
+
+`new_user_data.affiliate.profileid` = the affiliate's OWN EiFlix profile id (the user's is the doc id), from the same
+answer. Saved only when `participant metadata/{profileid}` exists: for some affiliates the CRM made the id itself (2 of
+13 on 2026-12-17), and that id is nobody here. A failed check leaves it out and never fails the sign-up. The same 9 users
+were filled. Deploy order as for the email: the CRM's `crmApi`, then this function.
+
+## Sign-ups without a code → Customer.io referralsegment (2026-12-18, later)
+
+`signupThenSegment`: after the CRM step, an affiliate sign-up goes to `classify/eiflixcustomerio.affiliatesegment` (as
+before) and any other to `referralsegment`, with `{ name, email, phone: +<countryCode><phonenumber>, referredby }`.
+`referredby` = the name of the EiFlix user in `refferedprofile` (friend referral; `participant metadata`, else
+`new_user_data`), "" when nobody referred them (1 of 140 sign-ups in the week to 2026-12-18 had one). Once per sign-up,
+skipped without a URL, a Customer.io error is only logged. About 20 a day. Older users: a one-time send after the
+deploy (users created before it). Deploy: `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project
+fir-sample-aae4a`. Local tests: `functions/test/unit/eiflix-affiliate-segment.test.js` (10).
+
+## Backfill: older users → the CRM (2026-12-18, later)
+
+`scripts/eiflix-affiliate-resend.js --never-sent` sends every new_user_data user whose sign-up never reached the CRM (no
+`crm`, no `affiliate.crm`) through `handleSignup`, oldest first: affiliate users to `pipelineid`, the rest to
+`newuserspipelineid`, with eiflixmetadata (the doc as it is then), no Slack for non-affiliates, no AI call. Options:
+`--limit N`, `--skip-moved` (users with `movedtoexist: true`; the user: never send those), `--skip-inactive`,
+`--concurrency N` (default 4), `--verbose`. A dry run prints counts. On 2026-12-18: 1,759 never sent, all without a code;
+82 moved to profile_data; so 1,677 with `--skip-moved`. Needs the CRM change of 2026-12-18 deployed first (leads dated at
+sign-up, persons not marked active now). Run: `gcloud auth application-default login`, then
+`SALESCRM_EIFLIX_KEY="$(gcloud secrets versions access latest --secret SALESCRM_EIFLIX_KEY --project fir-sample-aae4a)"
+node scripts/eiflix-affiliate-resend.js --project fir-sample-aae4a --never-sent --skip-moved [--limit 10] --send`.
+Local test: `functions/test/unit/eiflix-resend-never-sent.test.js` (6, gitignored).
+
+## Two pipelines: affiliate sign-ups and New Users (2026-12-18, later)
+
+The user split the sign-ups: affiliate sign-ups in one pipeline, every other EiFlix sign-up in another.
+- CRM pipelines (names are stored lower case by the CRM): `oWWdIpD86ce7qYtZn07g` renamed "eiflix sign-ups" →
+  **"eiflix affiliate sign-ups"** (affiliate sign-ups and their payments); new **"eiflix new users"**
+  `Ce4mfWaKZ1A4PpHV8Hrt`, made with the CRM's Duplicate (same 15 stages and ids, owner, visibility; AI calls and the
+  new-lead Slack message off).
+- `classify/eiflixcrm` = `{ enabled, pipelineid: oWWdIpD86ce7qYtZn07g, newuserspipelineid: Ce4mfWaKZ1A4PpHV8Hrt }`.
+  `signupPipeline()` picks `pipelineid` for a sign-up with an affiliate code and `newuserspipelineid` for any other;
+  a missing one means that sign-up is recorded `off` (no fallback to the other pipeline).
+- Non-affiliate leads still get `noslack` from the CRM (the user: they never post to Slack, whatever the pipeline's
+  setting).
+- The 2 non-affiliate leads made before the split (Arun Test, prakkash nt) were moved to "eiflix new users" the way the
+  CRM moves a lead (pipelineid + a leadshistory snapshot, login `system`), with their sign-up orders' pipelineid.
+
+## Every sign-up → the CRM, with eiflixmetadata (2026-12-18)
+
+`eiflixAffiliateSignupToCrm` (name kept, it is deployed) now sends EVERY new_user_data doc, not only affiliate ones: the
+same pending sign-up order, the same pipeline (`classify/eiflixcrm`), plus `eiflixmetadata` = the doc as it was created
+(`jsonValue`: times as ISO, references as paths). The CRM keeps it on the person and the lead, once.
+- **Without an affiliate code:** the outcome is `new_user_data.crm` (no `affiliate` map is made for them), no affiliate
+  email / profile id, no Customer.io post, and the CRM makes the lead with `noslack` (Slack for affiliate sign-ups only).
+  The order's workshop is the one in `completeurl` (`/web/workshop/<id>`, also when the link ends in WhatsApp's `*` or
+  a `.`), else `eiflix-<uid>-signup`. An affiliate sign-up keeps its old rule (the link's workshop, no fallback).
+- **eiflixmetadata** leaves out this module's own fields (`crm`, `affiliate.crm/crmpayments/email/profileid`).
+- **Resend:** `scripts/eiflix-affiliate-resend.js` now also resends a sign-up without a code whose `crm` is `failed`,
+  `off` or `retrying` (never older users the trigger never saw); its eiflixmetadata is the doc as it is then.
+- **With a code:** as before (`affiliate.crm`, email, profileid, Customer.io), plus `eiflixmetadata`.
+- **Payments** are still sent for affiliate users only. **Older users:** not sent (a script later).
+- **Deploy the CRM first** (`crmApi` + `leadsassignroundrobin`), then
+  `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project fir-sample-aae4a`.
+- Local tests: `functions/test/unit/eiflix-every-signup.test.js` (10) and `eiflix-resend-every-signup.test.js` (2),
+  gitignored. Reviewed (3 lenses + verify) on 2026-12-18.
+- **Deploying from a working tree with other people's uncommitted changes** ships them too: index.js loads every
+  component, so a half-done file can break this function. Deploy from a clean checkout of what is pushed.
+
+## New affiliate sign-ups → Customer.io (2026-12-17)
+
+`eiflixAffiliateSignupToCrm`, after its CRM step, posts `{ name, email, phone, affiliatecode, affiliateemail,
+affiliatename }` to the webhook in `classify/eiflixcustomerio` → `affiliatesegment` (`api` in the same doc is
+`workshopenrolledwatti`'s). Only users with an affiliate code. `phone` is `+<countryCode><phonenumber>`; `affiliatename` is
+`participant metadata/{affiliate.profileid}.name`. It runs after the CRM because the affiliate's email and profile id come
+from the CRM's answer; both are "" when there are none. Once per sign-up: a CRM retry stops before it, a repeated event
+is skipped. No URL: skipped. A Customer.io error is logged and not retried. The resend script does not send it.
+Deploy: `firebase deploy --only functions:eiflixAffiliateSignupToCrm --project fir-sample-aae4a`. Local test:
+`functions/test/unit/eiflix-affiliate-segment.test.js` (6, gitignored).
+
 ## Forms → SalesCRM (2026-12-04)
 
 In `workshopFormsSubmission` (`components/communication.js`), first thing, before its `workshopref` check:
 `sendFormToCrm` sends a `formsByClient` form to SalesCRM when
 1. its `formid` is in `classify/formstocrm` → `formsid` (array of formid strings): for EVERY user, workshop form or
    not; the contact comes from `profile_data`, else `new_user_data` (`getProfileData`); or
-2. it is a workshop form (`workshopref` set) and `new_user_data/{profileid}` has an `affiliate` map with a `code`.
+2. `new_user_data/{profileid}` exists: ANY form of an EiFlix user, workshop form or not (2026-12-18, since every
+   EiFlix sign-up is a CRM lead; until then only workshop forms of users with an affiliate code).
 
 It POSTs `https://us-central1-salesleadcrm.cloudfunctions.net/crmApi/v1/forms` with
 `{ email, name, phone, formname, formid, submissionid: <formsByClient doc id>, answers: [{ question: fieldname, answer }] }`
 and the CRM's "EiFlix-funnel" key (secret `SALESCRM_EIFLIX_FORMS_KEY`, set in `fir-sample-aae4a` only). Production
 only (`commonService.production`). One try, result logged (`sendFormToCrm: form <id> (formstocrm | AH-…) -> SalesCRM <status>`);
-a CRM error never stops the Slack message, which still runs for workshop forms only. Deploy: `firebase deploy --only functions:workshopFormsSubmission --project
+a CRM error never stops the Slack message, which still runs for workshop forms only. The log says `(formstocrm)`, the affiliate code, or
+`(eiflix user)`. Forms filled before 2026-12-18 are not sent (a one-time script could). About 18 forms a day (127 from
+119 EiFlix users in the week to 2026-12-18). Deploy: `firebase deploy --only functions:workshopFormsSubmission --project
 fir-sample-aae4a`. **Every functions deploy of this codebase now needs that secret in the target project**, so set it
 (a placeholder is fine) in `starlabs-test` before deploying anything there. Local test:
-`functions/test/unit/workshop-forms-affiliate-crm.test.js` (11, gitignored).
+`functions/test/unit/workshop-forms-affiliate-crm.test.js` (13, gitignored).
 
 ## Files
 

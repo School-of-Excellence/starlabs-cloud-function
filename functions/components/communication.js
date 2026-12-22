@@ -19,6 +19,7 @@ const { defineSecret } = require("firebase-functions/params");
 //components imports
 const commonService = require('./service');
 const unreadBadge = require('./unreadbadge');
+const receivingApps = require('./receivingapps');
 const bucket = admin.storage().bucket();
 
 //slack
@@ -108,13 +109,15 @@ exports.notifyMobileApp = onDocumentCreated({
   const metaData = notificationData["metadata"] || {};
   let profileID = notificationData["profileid"] || [];
 
-  // receivingapp routing. Absent → current (breakthroughs) behaviour for
-  // backward compatibility. "eiflixapp" → only EiFlix (EIFLIX_FCM_token, no
-  // FCM_token/AHCRM). "all" → both apps.
-  const receivingApp = notificationData["receivingapp"] || "breakthroughsapp";
-  const sendBreakthroughs = receivingApp === "all" || receivingApp === "breakthroughsapp";
-  const sendEiflix = receivingApp === "all" || receivingApp === "eiflixapp";
-  const sendSolarvoice = receivingApp === "all" || receivingApp === "solarvoiceapp";
+  // receivingapp routing (receivingapps.js). Absent → Breakthroughs only, for
+  // backward compatibility. One app ("eiflixapp" → only EiFlix: EIFLIX_FCM_token,
+  // no FCM_token/AHCRM), "all", or a comma-joined list from StarLabs' app
+  // checkboxes (2026-12-18), e.g. "breakthroughsapp,eiflixapp".
+  const appsToNotify = receivingApps.parse(notificationData["receivingapp"]);
+  const receivingApp = receivingApps.logTag(appsToNotify) || notificationData["receivingapp"] || null;
+  const sendBreakthroughs = appsToNotify.includes("breakthroughsapp");
+  const sendEiflix = appsToNotify.includes("eiflixapp");
+  const sendSolarvoice = appsToNotify.includes("solarvoiceapp");
 
   if (profileID.length === 0) {
     console.log("No profiles to notify");
@@ -243,6 +246,7 @@ exports.notifyMobileApp = onDocumentCreated({
         sticky: notificationData["sticky"],
         metaData,
         receivingapp: receivingApp,
+        receivingapps: appsToNotify,
         recordid: snapshot.data.id
       });
     }
@@ -1341,6 +1345,8 @@ async function storeNotificationLogs(appUsers, data) {
         sticky: data.sticky,
         metadata: data.metaData,
         receivingapp: data.receivingapp || null,
+        // The exact apps (the text above is what the apps read today; see receivingapps.js).
+        ...(Array.isArray(data.receivingapps) ? { receivingapps: data.receivingapps } : {}),
         read: false,
         recordid: data.recordid
       });
@@ -2902,6 +2908,15 @@ async function downloadAndUpload(recordingUrl,docRef) {
 }
 
 //harish
+// Approve on the Email templates screen (and its "Send again") turns `templatevalidated` from off to on with
+// `templatestatus` "created"; that is the only change this function acts on. It creates the template in Postmark (or
+// updates the copy Postmark already has) and marks it active/approved.
+// When Postmark refuses (or the server isn't connected) the reason is saved on the template (`postmarkerror`,
+// `postmarkerrorat`) and the approval is undone (status back to what it was), so the screen shows why and Approve can
+// be pressed again. Before 2026-12-18 refusals only reached the log and the template stayed "approved" without ever
+// existing in Postmark (77 such templates on production). An "update" approve for a template Postmark never created
+// now creates it, instead of editing Postmark template "undefined". The reverting write re-triggers this function but
+// is not an approval, so it stops there.
 exports.createPostMarkEmailTemplate = onDocumentUpdated({
   document:'email templates/{docid}',
   region: 'us-central1',
@@ -2910,83 +2925,101 @@ exports.createPostMarkEmailTemplate = onDocumentUpdated({
   ...commonService.postmarkEgress,
 },async (change) => {
 
-  let previousData = change.data?.before.data();
-  let currentData = change.data?.after.data();
+  const previousData = change.data?.before.data();
+  const currentData = change.data?.after.data();
+  if (!previousData || !currentData || currentData['type'] != "email") return;
 
-  const serversMap = postmarkServersMap();
+  const approvedNow = [null, false].includes(previousData['templatevalidated']) && currentData['templatevalidated'] == true && currentData['templatestatus'] == "created";
+  const fromCreated = approvedNow && previousData['templatestatus'] == "created";
+  const fromUpdated = approvedNow && previousData['templatestatus'] == "updated";
+  if (!fromCreated && !fromUpdated) return;
 
-    const selectedSecret = serversMap[currentData['servername']];
-
-    if (!selectedSecret) {
-      throw new Error(`Invalid server name: ${currentData['servername']}`);
-    }
-
-    const postmarkClient = new postmark.ServerClient(selectedSecret);
-    logPostmarkRawErrors(postmarkClient, { servername: currentData['servername'], templatedocid: currentData['docid'], templatename: currentData['templatename'] });
-
-  if(currentData['type'] == "email"){
-
-    if([null,false].includes(previousData['templatevalidated']) && currentData['templatevalidated'] == true && previousData['templatestatus'] == "created" && currentData['templatestatus'] == "created"){
-
-      console.log("TEMPLATE NAME",currentData['templatename']);
-  
-      await postmarkClient.createTemplate({
-        TextBody : currentData['textbody'],
-        Alias : currentData['templatealias'],
-        LayoutTemplate : currentData['templatelayout'],
-        HtmlBody : currentData['htmlbody'],
-        Name : currentData['templatename'],
-        Subject : currentData['subject'],
-        TemplateType : currentData['templatetype'],
-      }).then(async (res)=>{
-        console.log("RESPONSE",res);
-        await admin.firestore().collection("email templates").doc(currentData['docid']).update({
-          postmarktemplateid : res['TemplateId'],
-          active : res['Active'],
-          postmarkstatus : "approved",
-        }).then(()=>{
-          console.log("TEMPLATE ACTIVE",res['TemplateId']);
-        }).catch((error)=>{
-          console.log("OOPS ERROR WHILE ACTG TEMPLATE");
-        });
-      }).catch((error)=>{
-        console.log("ERROR",error);
+  const templateRef = change.data.after.ref;
+  const recordRefusal = async (reason) => {
+    console.error("POSTMARK_TEMPLATE_REFUSED", JSON.stringify({ templatedocid: templateRef.id, servername: currentData['servername'], templatename: currentData['templatename'], reason }));
+    try {
+      await templateRef.update({
+        templatevalidated: false,
+        templatestatus: previousData['templatestatus'],
+        postmarkerror: String(reason || "Postmark refused the template.").slice(0, 500),
+        postmarkerrorat: admin.firestore.FieldValue.serverTimestamp(),
       });
-  
+    } catch (error) {
+      console.error("Could not save the Postmark refusal on the template:", error);
     }
-  
-    if ([null, false].includes(previousData['templatevalidated']) && currentData['templatevalidated'] == true && previousData['templatestatus'] == "updated" && currentData['templatestatus'] == "created") {
+  };
+  // Success also stamps `postmarksyncedat`: the screen waits for a stamp newer than its own approval to say
+  // "In Postmark" (an update approve can't tell from the id alone, the id was already there).
+  const markSynced = {
+    postmarkerror: admin.firestore.FieldValue.delete(),
+    postmarkerrorat: admin.firestore.FieldValue.delete(),
+    postmarksyncedat: admin.firestore.FieldValue.serverTimestamp(),
+  };
 
-      console.log('Updating Template');
-      
-      let data = {
+  const selectedSecret = postmarkServersMap()[currentData['servername']];
+  if (!selectedSecret) {
+    await recordRefusal(`Invalid server name: ${currentData['servername']}`);
+    return;
+  }
+
+  const postmarkClient = new postmark.ServerClient(selectedSecret);
+  logPostmarkRawErrors(postmarkClient, { servername: currentData['servername'], templatedocid: templateRef.id, templatename: currentData['templatename'] });
+
+  const templateId = currentData['postmarktemplateid'];
+
+  if (fromUpdated && templateId) {
+    console.log('Updating Template');
+    try {
+      await postmarkClient.editTemplate(templateId, {
         Name: currentData['templatename'],
         Subject: currentData['subject'],
         HtmlBody: currentData['htmlbody'],
         TextBody: currentData['textbody'],
         Alias: currentData['templatealias'],
-      }
-
-      const templateId = currentData['postmarktemplateid']
-
-      try {
-
-        const response = await postmarkClient.editTemplate(templateId, data);
-
-        await admin.firestore().collection("email templates").doc(currentData['docid']).update({
-          active: true,
-          postmarkstatus: "approved",
-        }).then(() => {
-          console.log("TEMPLATE EDITED", response.data['TemplateId']);
-        }).catch((error) => {
-          console.log("OOPS ERROR WHILE EDITING TEMPLATE", error);
-        });
-
-      } catch (error) {
-        console.error("Error updating Postmark template:", error.response?.data || error.message);
-      }
-
+      });
+    } catch (error) {
+      console.error("Error updating Postmark template:", error.response?.data || error.message);
+      await recordRefusal(error?.message);
+      return;
     }
+    try {
+      await templateRef.update({ active: true, postmarkstatus: "approved", ...markSynced });
+      console.log("TEMPLATE EDITED", templateId);
+    } catch (error) {
+      console.log("OOPS ERROR WHILE EDITING TEMPLATE", error);
+    }
+    return;
+  }
+
+  // fromCreated, or an "update" approve for a template Postmark never created.
+  console.log("TEMPLATE NAME", currentData['templatename']);
+  let res;
+  try {
+    res = await postmarkClient.createTemplate({
+      TextBody : currentData['textbody'],
+      Alias : currentData['templatealias'],
+      LayoutTemplate : currentData['templatelayout'],
+      HtmlBody : currentData['htmlbody'],
+      Name : currentData['templatename'],
+      Subject : currentData['subject'],
+      TemplateType : currentData['templatetype'],
+    });
+  } catch (error) {
+    console.log("ERROR", error);
+    await recordRefusal(error?.message);
+    return;
+  }
+  console.log("RESPONSE", res);
+  try {
+    await templateRef.update({
+      postmarktemplateid : res['TemplateId'],
+      active : res['Active'],
+      postmarkstatus : "approved",
+      ...markSynced,
+    });
+    console.log("TEMPLATE ACTIVE", res['TemplateId']);
+  } catch (error) {
+    console.log("OOPS ERROR WHILE ACTG TEMPLATE", error);
   }
 });
 
@@ -4995,8 +5028,8 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
 
   // Forms sent to SalesCRM (POST /v1/forms, the CRM's "EiFlix-funnel" key). Production only: the key is the live CRM's.
   //  1. A form whose formid is in classify/formstocrm `formsid`: sent for EVERY user, workshop form or not.
-  //  2. A workshop form (workshopref set) of a user who signed up through an A&H affiliate link: profileid in
-  //     new_user_data, whose `affiliate` map has a code (2026-12-04).
+  //  2. Any form of a user who signed up on EiFlix: profileid in new_user_data (2026-12-18; until then only workshop
+  //     forms of users who came through an A&H affiliate link).
   const SALESCRM_EIFLIX_FORMS_KEY = defineSecret("SALESCRM_EIFLIX_FORMS_KEY");
   const SALESCRM_FORMS_URL = "https://us-central1-salesleadcrm.cloudfunctions.net/crmApi/v1/forms";
 
@@ -5022,13 +5055,13 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
     if (data["formid"] != null && formsid.includes(String(data["formid"]).trim())) {
       profile = await getProfileData(profileid);
       why = "formstocrm";
-    } else if (data["workshopref"] != null) {
-      // 2. A workshop form: the profile id is in new_user_data and its `affiliate` map has the code.
+    } else {
+      // 2. Any form of an EiFlix user: the profile id is in new_user_data (every EiFlix sign-up is a CRM lead).
       const userSnap = await db.collection("new_user_data").doc(profileid).get();
-      const affiliate = userSnap.exists ? userSnap.data()["affiliate"] : null;
-      if (affiliate && typeof affiliate === "object" && affiliate["code"]) {
+      if (userSnap.exists) {
         profile = userSnap.data();
-        why = affiliate["code"];
+        const affiliate = profile["affiliate"];
+        why = affiliate && typeof affiliate === "object" && affiliate["code"] ? affiliate["code"] : "eiflix user";
       }
     }
     if (!profile) return;
@@ -5058,7 +5091,7 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
   exports.workshopFormsSubmission = onDocumentCreated({document: "formsByClient/{docid}", database: "firestore-forms", secrets: [SALESCRM_EIFLIX_FORMS_KEY]}, async (document) => {
     var snapshot = document.data;
     var data = snapshot.data();
-    // SalesCRM first: a form listed in classify/formstocrm goes there even when it is not a workshop form.
+    // SalesCRM first, for every form (listed in classify/formstocrm, or an EiFlix user's), workshop form or not.
     try {
       await sendFormToCrm(snapshot.id, data);
     } catch (e) {
