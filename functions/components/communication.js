@@ -1,5 +1,6 @@
 const admin = require('firebase-admin');
 const process = require("process");
+const { getContacts } = require('@starlabs/audience-engine');
 
 // const projectId = process.env.GCLOUD_PROJECT;
 // const PRODUCTION_PROJECTS = ['fir-sample-aae4a'];
@@ -44,6 +45,7 @@ const APPLE_TEAMID = defineSecret("APPLE_TEAMID");
 const MYOPERATOR_TOKEN = defineSecret("MYOPERATOR_TOKEN");
 
 const postmark = require("postmark");
+const { onSchedule } = require('firebase-functions/scheduler');
 // Postmark server tokens come from Cloud Secret Manager, declared once in service.js. Functions that
 // pick a server by a doc's `servername` field bind all six (`secrets: POSTMARK_SECRETS`); the field
 // must equal one of the secret names.
@@ -5961,3 +5963,177 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
       }
     }
   );
+
+// communication scheudle
+
+exports.communicationPlannerSchedule = onSchedule({ schedule: "every 5 minutes" }, async () => {
+  const now = new Date();
+  const day = String(now.getDate()).padStart(2, '0');
+	const month = String(now.getMonth() + 1).padStart(2, '0');
+	const year = now.getFullYear();
+	const hours = String(now.getHours()).padStart(2, '0');
+	const minutes = String(now.getMinutes()).padStart(2, '0');
+	const seconds = String(now.getSeconds()).padStart(2, '0');
+
+  const fiveMinutesBefore = new Date(now.getTime() - 5 * 60 * 1000);
+  const fiveMinutesAfter = new Date(now.getTime() + 5 * 60 * 1000);
+  
+  try {
+    // query to fetch pending scheduled communications
+    const communicatoinSnap = await admin.firestore().collection('communication planner').where('status' , '==' , 'scheduled').where("scheduledAt", ">=", fiveMinutesBefore).where("scheduledAt", "<=", fiveMinutesAfter).get();
+    const allCommunication = [];
+
+    // fetching email templates 
+    const emailTemplateId = communicatoinSnap.docs.map((c)=> c.data()['emailtemplate']?.['templatealias']).filter((id)=>id);
+    const emailTemplateMap = {};
+
+    if (emailTemplateId.length > 0) {
+      const emailSnap = await admin.firestore().collection('email templates').where('templatealias','in',emailTemplateId).get();
+      for (const templateRef of emailSnap.docs) {
+        const template = templateRef.data();
+        const alias = template['templatealias'];
+        emailTemplateMap[alias] = template;
+      }
+    }
+
+    // loop through the communications
+    for (const communicationRef of communicatoinSnap.docs) {
+      try {
+        const batch = admin.firestore().batch();
+
+        const communication = communicationRef.data();
+        const emailTemplate = communication?.emailtemplate ?? null
+        const watitemplate = communication?.watitemplate ?? null;
+        const savedFilter = communication?.savedfilter ?? null;
+        
+        // check for saved filter
+        if ([null , undefined , ''].includes(savedFilter)) {
+          console.log('no saved filter : ' , communication?.title);
+          continue
+        }
+        
+        const numbers = [];
+        const numbermap = {};
+        const emails = [];
+        const emailMap = {};
+        const profileIds = [];
+  
+        // query participant based on saved filter
+        const participants = await getContacts(admin.firestore(), savedFilter);
+        if(participants.length === 0) continue;
+  
+        
+        // communciation created by
+        const createdBy = (communication?.lastupated ?? [])?.reduce((recent , current )=> {
+          return recent?.date?.toDate() > current?.date?.toDate() ? recent : current 
+        }, null)
+        
+        for (const profile of participants) {
+          if (profile?.profileid) {
+            // for wati
+            if (profile?.number) {
+              numbers.push(profile?.number);
+              numbermap[profile.number] = profile.profileid;
+            }
+            
+            // for email
+            if (profile?.email) {
+              emails.push(profile?.email);
+              emailMap[profile.email] = profile?.profileid;
+            }
+            
+            profileIds.push(profile.profileid)
+          }
+        }
+        
+        // create broadcast name
+        const tag = `${day}_${month}_${year}_${hours}_${minutes}_${seconds}`;
+        const broadCastName = profileIds.length === 1 ? `Individual_${tag}` : `Broadcast_${tag}`;
+  
+        // email configuration
+  
+        if (emailTemplate) {
+          const templateAlias = emailTemplate['templatealias'];
+          const postMarkTemplate = emailTemplateMap[templateAlias];
+          
+          if (postMarkTemplate) {
+            const emailArchiveDocRef = admin.firestore().collection('email archive').doc()
+            // email archive document
+            var emailArchiveDoc = {
+              docid : emailArchiveDocRef.id,
+              body:postMarkTemplate['htmlbody'] ?? '',
+              broadcastname: broadCastName,
+              createdby: createdBy?.updatedby ?? 'automated',
+              datamodel: emailTemplate?.datamodel ?? null,
+              attachments: emailTemplate?.emailattachments ?? [],
+              postmarkAttachments: emailTemplate?.emailattachments ?? [],
+              date: new Date(),
+              emailid: emails,
+              emailmap: emailMap,
+              fileUrl:emailTemplate?.fileuploader ?? '',
+              from:emailTemplate?.from,
+              cc : emailTemplate?.cc ?? "",
+              bcc : emailTemplate?.bcc ?? "",
+              notes:emailTemplate?.notes ?? '',
+              postmarktemplateid: emailTemplate?.postmarktemplateid || null,
+              profileid: profileIds,
+              sent: [],
+              status:'send',
+              servername: postMarkTemplate['servername'] || null,
+              subject: postMarkTemplate['subject'] ?? '',
+              templatedocid:postMarkTemplate['docid'] ?? '',
+              templateid:postMarkTemplate['templateid'] || templateAlias || null,
+              communicationplannerid : communication?.docid ?? null,
+            }
+  
+            batch.set(emailArchiveDocRef , emailArchiveDoc);
+          }
+        }
+  
+        // for wati 
+        if (watitemplate) {
+          const watiArchiveDocRef = admin.firestore().collection('wati archive').doc();
+          const eventWatiServerId = commonService?.eventWatiServerId ?? '101723';
+          // wati arcive doc
+          var watiArchiveDoc = {
+              docid: watiArchiveDocRef.id,
+              body : null,
+              numbers: numbers,
+              createdby: createdBy?.updatedby ?? null,
+              date: new Date(),
+              numbermap: numbermap,
+              broadcastname: broadCastName,
+              paramFillMode: watitemplate?.paramFillMode ?? '',
+              parameterConfig: watitemplate?.parameterConfig ?? [],
+              params: watitemplate?.params ?? [],
+              profileid: profileIds,
+              sentAt : new Date(),
+              serverid: eventWatiServerId,
+              serverurl: `https://live-mt-server.wati.io/${eventWatiServerId}`,
+              status: 'sent',
+              templateid: watitemplate?.templateid ?? null,
+              templatevalidated: true,
+              validated: true,
+              watitemplateid: watitemplate?.watitemplateid ?? null,
+              communicationplannerid : communication?.docid ?? null,
+          };
+  
+          batch.set(watiArchiveDocRef , watiArchiveDoc);
+        }
+  
+        batch.set(communicationRef.ref , { status : 'send' },{merge : true});
+        await batch.commit();
+        allCommunication.push(communication['title']);
+      } catch(error) {
+        console.error('Failed for', communicationRef.id, error);
+      }
+    }
+
+    if (allCommunication.length > 0) {
+      console.log('Successfuly send communication for : ' , allCommunication.toString())
+    }
+
+  } catch (error) {
+    console.log(error) 
+  }
+})

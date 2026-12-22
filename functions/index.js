@@ -345,3 +345,6 @@ exports.getMediaUrls = mediaSignedUrl.getMediaUrls // onCall — {refs} → sign
 
 // big cohorts
 exports.updateTemporaryCohort = bigcohort.updateTemporaryCohort // onschedule every day 12:10 am
+
+// communication planner
+exports.communicationPlannerSchedule = communication.communicationPlannerSchedule // onschedule every 5 mins

@@ -198,6 +198,13 @@
       "codebase": "default"
     },
     {
+      "name": "communicationPlannerSchedule",
+      "type": "onSchedule",
+      "file": "components/communication.js",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
       "name": "communityPostHLS",
       "type": "onDocumentCreated",
       "file": "components/content.js",
@@ -722,7 +729,7 @@
     },
     {
       "name": "productenquiryfromeiflix",
-      "type": "onDocumentCreated",
+      "type": "onSchedule",
       "file": "components/communication.js",
       "triggerPath": "productenquirylog/{docid}",
       "emulatorLoaded": false,
