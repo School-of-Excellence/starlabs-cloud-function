@@ -19,6 +19,7 @@ const { defineSecret } = require("firebase-functions/params");
 const commonService = require('./service');
 const unreadBadge = require('./unreadbadge');
 const receivingApps = require('./receivingapps');
+const { readWatiAnswer, watiText } = require('./wati-answer');
 const bucket = admin.storage().bucket();
 
 //slack
@@ -5424,19 +5425,19 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
       
       console.log('Broadcast response:', response.data);
 
-      // res.status(200).json({
-      //   message: "Broadcast sent successfully",
-      //   successCount: receivers.length,
-      //   failureCount: 0,
-      //   totalProcessed: participants.length,
-      //   broadcastDetails: response.data
-      // });
+      // WATI answers 200 even when it refused people: the screens get who, and why.
+      const outcome = readWatiAnswer(response.data, sendableParticipants);
+      if (!outcome.recognised) {
+        console.warn('WATI answered in a shape we do not know; everyone is counted as sent');
+      }
+
       res.status(200).json({
-        message: "Broadcast sent successfully",
+        message: outcome.failedCount === 0 ? "Broadcast sent successfully" : "Broadcast processed",
         broadcastName: broadcastData.broadcast_name,
         templateName: templateName,
-        successCount: receivers.length,
-        failureCount: 0,
+        successCount: outcome.sentCount,
+        failureCount: outcome.failedCount,
+        watiErrors: outcome.watiErrors,
         heldCount: heldParticipants.length,
         heldProfileIds: heldParticipants.map((p) => p.profileid),
         totalProcessed: participants.length,
@@ -5454,6 +5455,7 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
       res.status(500).json({
         message: "Failed to send broadcast",
         error: error.response?.data || error.message,
+        reason: watiText(error.response?.data) || error.message,
         errorStatus: error.response?.status,
         successCount: 0,
         failureCount: sendableParticipants.length,
