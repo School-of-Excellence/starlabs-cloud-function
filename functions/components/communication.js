@@ -20,6 +20,7 @@ const commonService = require('./service');
 const unreadBadge = require('./unreadbadge');
 const receivingApps = require('./receivingapps');
 const { readWatiAnswer, watiText } = require('./wati-answer');
+const { handleSchedule } = require('./whatsapp-schedule');
 const bucket = admin.storage().bucket();
 
 //slack
@@ -5198,7 +5199,63 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
   }
 );
 
-exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonService.postmarkSecrets.POSTMARK_STARLABS_V1], ...commonService.postmarkEgress }, async (req, res) => {
+// "Schedule" in the Send WhatsApp dialog (whatsapp-schedule.js): everything it needs from outside.
+// Signed-in people only: cancelling a message takes no more than its id.
+async function workshopWhatsappSchedule(req, res) {
+  let uid;
+  try {
+    uid = (await admin.auth().verifyIdToken((req.get('Authorization') || '').replace(/^Bearer /, ''))).uid;
+  } catch (error) {
+    console.warn('WhatsApp schedule without a valid sign-in:', error.code || error.message);
+    res.status(401).json({ ok: false, state: req.body.action === 'cancel' ? 'in' : 'out', reason: 'Sign in again, then try once more.' });
+    return;
+  }
+
+  const serverid = commonService.eventWatiServerId;
+  const callWati = async (method, path, data, timeout) => {
+    // Never throws: a message in several parts must be taken out again when one of them fails.
+    let config;
+    try {
+      config = (await admin.firestore().collection('classify').doc('wati').get()).data()?.[serverid];
+    } catch (error) {
+      console.error('Could not read the WhatsApp settings:', error);
+      return { status: 400, body: { description: 'The WhatsApp settings could not be read' } };
+    }
+    if (!config?.watitoken) return { status: 400, body: { description: 'WhatsApp is not set up here' } };
+    try {
+      const answer = await axios.request({
+        method, url: `https://live-mt-server.wati.io/${serverid}/api/v1/broadcast/${path}`, data, timeout, validateStatus: () => true,
+        headers: { Authorization: `Bearer ${config.watitoken.trim()}`, 'Content-Type': 'application/json', accept: 'application/json' },
+      });
+      return { status: answer.status, body: answer.data };
+    } catch (error) {
+      console.error(`WATI ${method}: no answer`, error.code || error.message);
+      const neverSent = ['ENOTFOUND', 'ECONNREFUSED', 'EAI_AGAIN'].includes(error.code);
+      return neverSent ? { status: 400, body: { description: 'WATI could not be reached' } } : { status: 0, body: null };
+    }
+  };
+
+  try {
+    const answer = await handleSchedule(req.body, {
+      now: () => Date.now(),
+      heldIds: () => commonService.getDeliveryHeldProfileIds(),
+      // WATI took 20 to 60 s for 130 people
+      schedule: (data) => callWati('POST', 'scheduleBroadcast', data, 240000),
+      cancel: (id) => callWati('DELETE', `deleteScheduledBroadcast/${encodeURIComponent(id)}`, undefined, 60000),
+    });
+    // who and what: nothing is stored, so this log is the only record on our side
+    console.log('WhatsApp schedule:', {
+      action: req.body.action, uid, name: req.body.broadcastName, at: req.body.scheduledAt, id: req.body.id,
+      state: answer.state, people: answer.people, made: answer.made?.map((m) => m.id), reason: answer.reason,
+    });
+    res.json(answer);
+  } catch (error) {
+    console.error('WhatsApp schedule failed:', error);
+    res.status(500).json({ ok: false, state: 'unsure', reason: '' });
+  }
+}
+
+exports.workshopprogressmessage = onRequest({ cors: true, timeoutSeconds: 1800, secrets: [commonService.postmarkSecrets.POSTMARK_STARLABS_V1], ...commonService.postmarkEgress }, async (req, res) => {
   if (req.method !== 'POST') {
     res.status(405).send('Method Not Allowed');
     return;
@@ -5206,6 +5263,11 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
 
   const { type } = req.body;
   console.log("Request type:", type);
+
+  if (type === 'whatsapp-schedule') {
+    await workshopWhatsappSchedule(req, res);
+    return;
+  }
 
   // Delivery on hold (operator 2026-10-13): nobody whose profile_data or
   // new_user_data doc has deliveryonhold == true is sent this communication —
