@@ -1304,13 +1304,6 @@
       "codebase": "default"
     },
     {
-      "name": "workshopprogressmessagev2",
-      "type": "onRequest",
-      "file": "components/communication.js",
-      "emulatorLoaded": false,
-      "codebase": "default"
-    },
-    {
       "name": "workshopQandA",
       "type": "onDocumentCreated",
       "file": "components/communication.js",
