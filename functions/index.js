@@ -345,3 +345,6 @@ exports.getMediaUrls = mediaSignedUrl.getMediaUrls // onCall — {refs} → sign
 //Segment Board lists (segmentboardlist) that follow the participants by themselves
 exports.segmentListsOnParticipant = segmentLists.segmentListsOnParticipant // w - "participant metadata/{profileid}" — re-checks that one person
 exports.segmentListsNightly = segmentLists.segmentListsNightly // schedule "30 00 * * *" Asia/Kolkata — re-checks everyone (birthdays, anything missed)
+
+// communication planner
+exports.communicationPlannerSchedule = communication.communicationPlannerSchedule // onSchedule every 1 minute — sends planner items when due (2-hour catch-up); needs @starlabs/audience-engine

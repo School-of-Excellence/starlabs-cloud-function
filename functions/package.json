@@ -45,6 +45,7 @@
     "@google-cloud/logging": "^11.2.1",
     "@slack/client": "^5.0.2",
     "@sparticuz/chromium": "^147.0.0",
+    "@starlabs/audience-engine": "file:packages/starlabs-audience-engine-0.3.0-f42a9954.tgz",
     "apn": "^2.2.0",
     "aws-sdk": "^2.1693.0",
     "axios": "^1.10.0",
