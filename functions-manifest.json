@@ -727,7 +727,7 @@
     },
     {
       "name": "productenquiryfromeiflix",
-      "type": "onSchedule",
+      "type": "onDocumentCreated",
       "file": "components/communication.js",
       "triggerPath": "productenquirylog/{docid}",
       "emulatorLoaded": false,
