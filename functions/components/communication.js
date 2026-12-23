@@ -1,5 +1,6 @@
 const admin = require('firebase-admin');
 const process = require("process");
+const { getContacts } = require('@starlabs/audience-engine');
 
 // const projectId = process.env.GCLOUD_PROJECT;
 // const PRODUCTION_PROJECTS = ['fir-sample-aae4a'];
@@ -47,6 +48,7 @@ const APPLE_TEAMID = defineSecret("APPLE_TEAMID");
 const MYOPERATOR_TOKEN = defineSecret("MYOPERATOR_TOKEN");
 
 const postmark = require("postmark");
+const { onSchedule } = require('firebase-functions/scheduler');
 // Postmark server tokens come from Cloud Secret Manager, declared once in service.js. Functions that
 // pick a server by a doc's `servername` field bind all six (`secrets: POSTMARK_SECRETS`); the field
 // must equal one of the secret names.
@@ -5640,3 +5642,210 @@ exports.workshopprogressmessage = onRequest({ cors: true, timeoutSeconds: 1800, 
       }
     }
   );
+
+// communication scheudle
+
+// Sends each planner item at (or just after) its scheduledAt, never before. Rules (2026-12-23, starlabs-test run):
+//  - due      = status 'scheduled' and scheduledAt <= now. One-field query, so no composite index is needed.
+//  - catch-up = an item up to 2 hours overdue (a late or skipped run) is still sent; older ones become 'missed'.
+//  - runs every minute (operator, 2026-12-23), so a send lands within about a minute of its slot.
+//  - claim    = a transaction moves it scheduled -> 'sending' first, so overlapping runs never send it twice.
+//  - outcome  = 'send' (sentAt, resolvedcount) or 'failed' (error). Nothing is left 'scheduled' after its slot.
+// timeoutSeconds 300: getContacts reads participant metadata per item; a timeout mid-run would strand 'sending' items.
+const PLANNER_CATCH_UP_MS = 2 * 60 * 60 * 1000;
+
+exports.communicationPlannerSchedule = onSchedule({ schedule: "every 1 minutes", timeoutSeconds: 300 }, async () => {
+  const now = new Date();
+  const day = String(now.getDate()).padStart(2, '0');
+	const month = String(now.getMonth() + 1).padStart(2, '0');
+	const year = now.getFullYear();
+	const hours = String(now.getHours()).padStart(2, '0');
+	const minutes = String(now.getMinutes()).padStart(2, '0');
+	const seconds = String(now.getSeconds()).padStart(2, '0');
+
+  try {
+    // every scheduled item (a handful at most), then due / too-late / not-yet decided here
+    const scheduledSnap = await admin.firestore().collection('communication planner').where('status' , '==' , 'scheduled').get();
+    const dueDocs = [];
+    for (const d of scheduledSnap.docs) {
+      const at = d.data()?.scheduledAt?.toDate?.();
+      if (!at || at.getTime() > now.getTime()) continue;            // not due yet (never early)
+      if (now.getTime() - at.getTime() > PLANNER_CATCH_UP_MS) {     // more than 2 hours late: do not send
+        await d.ref.set({ status: 'missed', missedAt: now, error: 'Not sent: more than 2 hours past the scheduled time' }, { merge: true });
+        console.log('missed (over 2 hours late):', d.id, d.data()?.title);
+        continue;
+      }
+      dueDocs.push(d);
+    }
+    const allCommunication = [];
+
+    // fetching email templates 
+    const emailTemplateId = dueDocs.map((c)=> c.data()['emailtemplate']?.['templatealias']).filter((id)=>id);
+    const emailTemplateMap = {};
+
+    if (emailTemplateId.length > 0) {
+      const emailSnap = await admin.firestore().collection('email templates').where('templatealias','in',emailTemplateId).get();
+      for (const templateRef of emailSnap.docs) {
+        const template = templateRef.data();
+        const alias = template['templatealias'];
+        emailTemplateMap[alias] = template;
+      }
+    }
+
+    // loop through the communications
+    for (const communicationRef of dueDocs) {
+      // claim it: only the run that moves it scheduled -> sending sends it
+      const claimed = await admin.firestore().runTransaction(async (tx) => {
+        const fresh = await tx.get(communicationRef.ref);
+        if (fresh.data()?.status !== 'scheduled') return false;
+        tx.update(communicationRef.ref, { status: 'sending', claimedAt: new Date() });
+        return true;
+      }).catch((e) => { console.error('claim failed', communicationRef.id, e); return false; });
+      if (!claimed) continue;
+
+      const fail = (error) => communicationRef.ref.set({ status: 'failed', failedAt: new Date(), error }, { merge: true })
+        .catch((e) => console.error('could not mark failed', communicationRef.id, e));
+      try {
+        const batch = admin.firestore().batch();
+
+        const communication = communicationRef.data();
+        const emailTemplate = communication?.emailtemplate ?? null
+        const watitemplate = communication?.watitemplate ?? null;
+        const savedFilter = communication?.savedfilter ?? null;
+        
+        // check for saved filter
+        if ([null , undefined , ''].includes(savedFilter)) {
+          console.log('no saved filter : ' , communication?.title);
+          await fail('No saved filter on this communication');
+          continue
+        }
+        
+        const numbers = [];
+        const numbermap = {};
+        const emails = [];
+        const emailMap = {};
+        const profileIds = [];
+  
+        // query participant based on saved filter
+        const participants = await getContacts(admin.firestore(), savedFilter);
+        if(participants.length === 0) {
+          await fail('No one matched the saved filter at send time (delivery hold included)');
+          continue;
+        }
+  
+        
+        // communciation created by
+        const createdBy = (communication?.lastupated ?? [])?.reduce((recent , current )=> {
+          return recent?.date?.toDate() > current?.date?.toDate() ? recent : current 
+        }, null)
+        
+        for (const profile of participants) {
+          if (profile?.profileid) {
+            // for wati
+            if (profile?.number) {
+              numbers.push(profile?.number);
+              numbermap[profile.number] = profile.profileid;
+            }
+            
+            // for email
+            if (profile?.email) {
+              emails.push(profile?.email);
+              emailMap[profile.email] = profile?.profileid;
+            }
+            
+            profileIds.push(profile.profileid)
+          }
+        }
+        
+        // create broadcast name
+        const tag = `${day}_${month}_${year}_${hours}_${minutes}_${seconds}`;
+        const broadCastName = profileIds.length === 1 ? `Individual_${tag}` : `Broadcast_${tag}`;
+  
+        // email configuration
+  
+        if (emailTemplate) {
+          const templateAlias = emailTemplate['templatealias'];
+          const postMarkTemplate = emailTemplateMap[templateAlias];
+          
+          if (postMarkTemplate) {
+            const emailArchiveDocRef = admin.firestore().collection('email archive').doc()
+            // email archive document
+            var emailArchiveDoc = {
+              docid : emailArchiveDocRef.id,
+              body:postMarkTemplate['htmlbody'] ?? '',
+              broadcastname: broadCastName,
+              createdby: createdBy?.updatedby ?? 'automated',
+              datamodel: emailTemplate?.datamodel ?? null,
+              attachments: emailTemplate?.emailattachments ?? [],
+              postmarkAttachments: emailTemplate?.emailattachments ?? [],
+              date: new Date(),
+              emailid: emails,
+              emailmap: emailMap,
+              fileUrl:emailTemplate?.fileuploader ?? '',
+              from:emailTemplate?.from,
+              cc : emailTemplate?.cc ?? "",
+              bcc : emailTemplate?.bcc ?? "",
+              notes:emailTemplate?.notes ?? '',
+              postmarktemplateid: emailTemplate?.postmarktemplateid || null,
+              profileid: profileIds,
+              sent: [],
+              status:'send',
+              servername: postMarkTemplate['servername'] || null,
+              subject: postMarkTemplate['subject'] ?? '',
+              templatedocid:postMarkTemplate['docid'] ?? '',
+              templateid:postMarkTemplate['templateid'] || templateAlias || null,
+              communicationplannerid : communication?.docid ?? null,
+            }
+  
+            batch.set(emailArchiveDocRef , emailArchiveDoc);
+          }
+        }
+  
+        // for wati 
+        if (watitemplate) {
+          const watiArchiveDocRef = admin.firestore().collection('wati archive').doc();
+          const eventWatiServerId = commonService?.eventWatiServerId ?? '101723';
+          // wati arcive doc
+          var watiArchiveDoc = {
+              docid: watiArchiveDocRef.id,
+              body : null,
+              numbers: numbers,
+              createdby: createdBy?.updatedby ?? null,
+              date: new Date(),
+              numbermap: numbermap,
+              broadcastname: broadCastName,
+              paramFillMode: watitemplate?.paramFillMode ?? '',
+              parameterConfig: watitemplate?.parameterConfig ?? [],
+              params: watitemplate?.params ?? [],
+              profileid: profileIds,
+              sentAt : new Date(),
+              serverid: eventWatiServerId,
+              serverurl: `https://live-mt-server.wati.io/${eventWatiServerId}`,
+              status: 'sent',
+              templateid: watitemplate?.templateid ?? null,
+              templatevalidated: true,
+              validated: true,
+              watitemplateid: watitemplate?.watitemplateid ?? null,
+              communicationplannerid : communication?.docid ?? null,
+          };
+  
+          batch.set(watiArchiveDocRef , watiArchiveDoc);
+        }
+  
+        batch.set(communicationRef.ref , { status : 'send', sentAt: new Date(), resolvedcount: profileIds.length, error: null },{merge : true});
+        await batch.commit();
+        allCommunication.push(communication['title']);
+      } catch(error) {
+        console.error('Failed for', communicationRef.id, error);
+        await fail(error?.message || String(error));
+      }
+    }
+
+    if (allCommunication.length > 0) {
+      console.log('Successfuly send communication for : ' , allCommunication.toString())
+    }
+
+  } catch (error) {
+    console.log(error) 
+  }
+})

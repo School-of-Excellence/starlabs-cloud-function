@@ -196,6 +196,13 @@
       "codebase": "default"
     },
     {
+      "name": "communicationPlannerSchedule",
+      "type": "onSchedule",
+      "file": "components/communication.js",
+      "emulatorLoaded": false,
+      "codebase": "default"
+    },
+    {
       "name": "communityPostHLS",
       "type": "onDocumentWritten",
       "file": "components/content.js",
