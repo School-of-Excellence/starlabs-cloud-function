@@ -5652,9 +5652,12 @@ exports.workshopprogressmessage = onRequest({ cors: true, timeoutSeconds: 1800, 
 //  - claim    = a transaction moves it scheduled -> 'sending' first, so overlapping runs never send it twice.
 //  - outcome  = 'send' (sentAt, resolvedcount) or 'failed' (error). Nothing is left 'scheduled' after its slot.
 // timeoutSeconds 300: getContacts reads participant metadata per item; a timeout mid-run would strand 'sending' items.
+// memory 1GiB (2026-12-23, production): getContacts loads ALL of participant metadata (~3.5k), queue_token (~8.6k)
+// and the reference collections, then filters in memory. At the 256MiB default every due item crashed the run
+// (OOM after the claim), leaving it stuck in 'sending'. Idle runs stay ~0.2s, so the cost difference is negligible.
 const PLANNER_CATCH_UP_MS = 2 * 60 * 60 * 1000;
 
-exports.communicationPlannerSchedule = onSchedule({ schedule: "every 1 minutes", timeoutSeconds: 300 }, async () => {
+exports.communicationPlannerSchedule = onSchedule({ schedule: "every 1 minutes", timeoutSeconds: 300, memory: "1GiB" }, async () => {
   const now = new Date();
   const day = String(now.getDate()).padStart(2, '0');
 	const month = String(now.getMonth() + 1).padStart(2, '0');
