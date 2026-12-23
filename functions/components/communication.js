@@ -20,6 +20,8 @@ const { defineSecret } = require("firebase-functions/params");
 const commonService = require('./service');
 const unreadBadge = require('./unreadbadge');
 const receivingApps = require('./receivingapps');
+const { readWatiAnswer, watiText } = require('./wati-answer');
+const { handleSchedule } = require('./whatsapp-schedule');
 const bucket = admin.storage().bucket();
 
 //slack
@@ -5199,425 +5201,63 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
   }
 );
 
-exports.workshopprogressmessagev2 = onRequest({ 
-  cors: true,
-  timeoutSeconds: 300,
-  memory: '512MiB',
-  secrets: [commonService.postmarkSecrets.POSTMARK_STARLABS_V1],
-  ...commonService.postmarkEgress,
-}, async (req, res) => {
-  if (req.method !== 'POST') {
-    res.status(405).send('Method Not Allowed');
+// "Schedule" in the Send WhatsApp dialog (whatsapp-schedule.js): everything it needs from outside.
+// Signed-in people only: cancelling a message takes no more than its id.
+async function workshopWhatsappSchedule(req, res) {
+  let uid;
+  try {
+    uid = (await admin.auth().verifyIdToken((req.get('Authorization') || '').replace(/^Bearer /, ''))).uid;
+  } catch (error) {
+    console.warn('WhatsApp schedule without a valid sign-in:', error.code || error.message);
+    res.status(401).json({ ok: false, state: req.body.action === 'cancel' ? 'in' : 'out', reason: 'Sign in again, then try once more.' });
     return;
   }
-  const { type } = req.body;
-  console.log("Request type:", type);
-  if (type === 'mail') {
-    const { subject, message, recipients } = req.body;
-    console.log("Bulk email request:", { subject, recipientsCount: recipients?.length });
 
-    if (!subject || !message || !recipients || !Array.isArray(recipients) || recipients.length === 0) {
-      res.status(400).send("Missing required fields for bulk email send");
-      return;
-    }
-    
-    let successCount = 0;
-    let failureCount = 0;
-    const results = [];
-    const errors = [];
-    
-    const sendEmailBulk = recipients.map(async (recipient) => {
-      const { email, name } = recipient;
-
-      if (!email || !name) {
-        return { success: false, email, error: 'Missing required fields' };
-      }
-
-      try {
-
-        await commonService.postmarkClient.sendEmailWithTemplate({
-          From: "starlabs@excellenceinstallation.com",
-          To: email,
-          TemplateAlias: "workshopprogressmessage",
-          TemplateModel: {
-            name: name,
-            subject: subject,
-            message: message
-          }
-        });
-
-        // var dataModel = {
-        //   name: name,
-        //   subject: subject,
-        //   message: message
-        // }
-        // await commonService.createEmailArchiveDocument({
-        //   emailData : dataModel,
-        //   datamodel : dataModel,
-        //   attachments : [],
-        //   emailTo : [email],
-        //   emailMap : [{[email] : }],
-        //   fileURL : '',
-        //   from:'starlabs@excellenceinstallation.com',
-        //   notes : '',
-        //   profileId : [],
-        //   postmarkTemplateId: '42136886',
-        //   templateAlias:'workshopprogressmessage'
-        // });
-
-        console.log(`Email sent to ${name} (${email})`);
-        return { success: true, email, name };
-
-      } catch (error) {
-        console.error(`Failed to send email to ${email}:`, error);
-        return {
-          success: false,
-          email,
-          name,
-          error: error.message || 'Unknown error'
-        };
-      }
-    });
-    
-    const emailResult = await Promise.allSettled(sendEmailBulk);
-    emailResult.forEach((result) => {
-      if (result.status === 'fulfilled') {
-        const value = result.value;
-        results.push(value);
-        if (value.success) {
-          successCount++;
-        } else {
-          failureCount++;
-          if (value.error) {
-            errors.push(`${value.email}: ${value.error}`);
-          }
-        }
-      } else {
-        failureCount++;
-        results.push({ success: false, error: result.reason });
-        errors.push(`Unknown recipient: ${result.reason}`);
-      }
-    });
-
-    console.log(`Bulk email send completed: ${successCount} success, ${failureCount} failed`);
-    res.status(200).json({
-      message: "Bulk email send completed",
-      successCount,
-      failureCount,
-      totalProcessed: recipients.length,
-      results: results,
-      errors: errors
-    });
-  }
-  
-  else if (type === 'whatsapp') {
-    const { templateName, participants, chunkInfo } = req.body;
-    
-    console.log("WhatsApp bulk request:", { 
-      templateName, 
-      participantsCount: participants?.length,
-      chunkInfo 
-    });
-
-    if (!templateName || !participants || !Array.isArray(participants) || participants.length === 0) {
-      res.status(400).json({
-        message: "Missing required fields for WhatsApp bulk send",
-        successCount: 0,
-        failureCount: 0,
-        totalProcessed: 0,
-        errors: ["Missing templateName or participants"]
-      });
-      return;
-    }
-
-    var apikey = null;
-    var serverid = null;
-    await admin.firestore().collection("classify").doc("wati").get().then((wati) => {
-      if(wati.exists) {
-        const watiServerId = commonService.eventWatiServerId || '101723';
-        const watiData = wati.data()[watiServerId]
-        apikey = watiData['watitoken'];
-        serverid = watiServerId;
-      }
-    })
-
-    const WATI_BASE_URL = `https://live-mt-server.wati.io/${serverid}`;
-    const WATI_API_TOKEN = apikey;
-
-    const errors = [];
-    let successCount = 0;
-    let failureCount = 0;
-
+  const serverid = commonService.eventWatiServerId;
+  const callWati = async (method, path, data, timeout) => {
+    // Never throws: a message in several parts must be taken out again when one of them fails.
+    let config;
     try {
-      const validReceivers = [];
-      const invalidParticipants = [];
-      participants.forEach((participant, index) => {
-        const phone = participant.phonenumber?.toString().trim();
-        if (!phone || phone.length < 10) {
-          invalidParticipants.push({
-            index,
-            name: participant.name,
-            phone,
-            reason: 'Invalid phone number format'
-          });
-          return;
-        }
-
-        validReceivers.push({
-          whatsappNumber: phone,
-          customParams: participant.customParams.map(param => ({
-            name: param.name,
-            value: param.value
-          }))
-        });
-      });
-
-      if (invalidParticipants.length > 0) {
-        console.log('Invalid participants:', invalidParticipants);
-        invalidParticipants.forEach(p => {
-          errors.push(`Invalid phone for ${p.name}: ${p.phone || 'empty'}`);
-        });
-        failureCount += invalidParticipants.length;
-      }
-
-      if (validReceivers.length === 0) {
-        res.status(200).json({
-          message: "No valid recipients to send",
-          successCount: 0,
-          failureCount: participants.length,
-          totalProcessed: participants.length,
-          errors: errors
-        });
-        return;
-      }
-
-      const endpoint = `${WATI_BASE_URL}/api/v1/sendTemplateMessages`;
-      
-      const headers = {
-        'Authorization': `Bearer ${WATI_API_TOKEN}`,
-        'Content-Type': 'application/json-patch+json',
-      };
-
-      const broadcastName = chunkInfo 
-        ? `Workshop_${Date.now()}_chunk${chunkInfo.chunkIndex}`
-        : `Workshop_${Date.now()}`;
-
-      const broadcastData = {
-        template_name: templateName,
-        broadcast_name: broadcastName,
-        receivers: validReceivers
-      };
-
-      console.log('Sending broadcast:', {
-        template_name: broadcastData.template_name,
-        broadcast_name: broadcastData.broadcast_name,
-        receiversCount: validReceivers.length,
-        chunkInfo
-      });
-      let response;
-      let retryCount = 0;
-      const maxRetries = 2;
-
-      while (retryCount <= maxRetries) {
-        try {
-          response = await axios.post(endpoint, broadcastData, { 
-            headers,
-            timeout: 60000
-          });
-          break;
-        } catch (error) {
-          retryCount++;
-          if (error.response?.status === 429) {
-            if (retryCount <= maxRetries) {
-              console.log(`Rate limited, retrying in ${retryCount * 2} seconds...`);
-              await new Promise(resolve => setTimeout(resolve, retryCount * 2000));
-              continue;
-            }
-          }
-          if ((error.response?.status === 401 || error.response?.status === 404) && retryCount === 1) {
-            const endpointV2 = `${WATI_BASE_URL}/api/v2/sendTemplateMessages`;
-            console.log('Trying v2 endpoint...');
-            response = await axios.post(endpointV2, broadcastData, { 
-              headers,
-              timeout: 60000 
-            });
-            break;
-          }
-          
-          if (retryCount > maxRetries) {
-            throw error;
-          }
-        }
-      }
-      console.log('WATI Broadcast response:', JSON.stringify(response.data, null, 2));
-      const watiResult = response.data;
-      const watiErrors = [];
-      if (watiResult.result === true || watiResult.result === 'true') {
-        successCount += validReceivers.length;
-      } else if (watiResult.result === false) {
-        if (watiResult.invalidContacts && Array.isArray(watiResult.invalidContacts)) {
-          watiResult.invalidContacts.forEach(contact => {
-            failureCount++;
-            const errorInfo = {
-              phone: contact.whatsappNumber || contact.number || contact,
-              name: contact.name || contact.contactName,
-              reason: contact.reason || contact.error || 'Invalid contact'
-            };
-            watiErrors.push(errorInfo);
-            errors.push(`${errorInfo.phone}: ${errorInfo.reason}`);
-          });
-          successCount += (validReceivers.length - watiResult.invalidContacts.length);
-        }
-        if (watiResult.failedMessages && Array.isArray(watiResult.failedMessages)) {
-          watiResult.failedMessages.forEach(failed => {
-            failureCount++;
-            const errorInfo = {
-              phone: failed.whatsappNumber || failed.number,
-              name: failed.name || failed.contactName,
-              reason: failed.reason || failed.failureReason || failed.error || 'Message failed'
-            };
-            watiErrors.push(errorInfo);
-            errors.push(`${errorInfo.phone}: ${errorInfo.reason}`);
-          });
-        }
-        if (watiResult.contacts && Array.isArray(watiResult.contacts)) {
-          watiResult.contacts.forEach(contact => {
-            if (contact.status === 'failed' || contact.status === 'error') {
-              failureCount++;
-              const errorInfo = {
-                phone: contact.whatsappNumber || contact.number,
-                name: contact.name,
-                reason: contact.reason || contact.error || contact.statusMessage || 'Delivery failed'
-              };
-              watiErrors.push(errorInfo);
-              errors.push(`${errorInfo.phone}: ${errorInfo.reason}`);
-            } else {
-              successCount++;
-            }
-          });
-        }
-        if (watiResult.errors && Array.isArray(watiResult.errors)) {
-          watiResult.errors.forEach(err => {
-            const errorInfo = {
-              phone: err.whatsappNumber || err.number || err.phone,
-              name: err.name || err.contactName,
-              reason: err.message || err.reason || err.error || 'Unknown error'
-            };
-            watiErrors.push(errorInfo);
-            errors.push(`${errorInfo.phone || 'Unknown'}: ${errorInfo.reason}`);
-            failureCount++;
-          });
-        }
-        if (watiErrors.length === 0 && failureCount === 0) {
-          failureCount = validReceivers.length;
-          const errorReason = watiResult.info || watiResult.message || watiResult.error || 'Broadcast failed';
-          errors.push(`Broadcast failed: ${errorReason}`);
-          watiErrors.push({
-            phone: null,
-            name: null,
-            reason: errorReason
-          });
-        }
-      } else {
-        if (watiResult.data && watiResult.data.contacts) {
-          watiResult.data.contacts.forEach(contact => {
-            if (contact.status === 'failed' || contact.errorMessage) {
-              failureCount++;
-              const errorInfo = {
-                phone: contact.whatsappNumber,
-                name: contact.name,
-                reason: contact.errorMessage || contact.reason || 'Delivery failed'
-              };
-              watiErrors.push(errorInfo);
-              errors.push(`${errorInfo.phone}: ${errorInfo.reason}`);
-            } else {
-              successCount++;
-            }
-          });
-        } else {
-          successCount += validReceivers.length;
-        }
-      }
-      const categorizedWatiErrors = watiErrors.map(err => {
-        let errorType = 'unknown';
-        const reasonLower = (err.reason || '').toLowerCase();
-        
-        if (reasonLower.includes('missing customer attributes') || 
-            reasonLower.includes('custom attributes have not been set') ||
-            reasonLower.includes('check contact information')) {
-          errorType = 'attribute';
-        } else if (reasonLower.includes('undeliverable') || 
-                   reasonLower.includes('not on whatsapp') ||
-                   reasonLower.includes('delivery failed')) {
-          errorType = 'delivery';
-        } else if (reasonLower.includes('invalid') || 
-                   reasonLower.includes('phone number')) {
-          errorType = 'validation';
-        }
-        
-        return { ...err, errorType };
-      });
-
-      res.status(200).json({
-        message: "Broadcast processed",
-        broadcastName: broadcastName,
-        templateName: templateName,
-        successCount: successCount,
-        failureCount: failureCount,
-        totalProcessed: participants.length,
-        validReceivers: validReceivers.length,
-        invalidReceivers: invalidParticipants.length,
-        chunkInfo: chunkInfo,
-        errors: errors,
-        watiErrors: categorizedWatiErrors,
-        watiResponse: {
-          result: watiResult.result,
-          info: watiResult.info
-        }
-      });
-
+      config = (await admin.firestore().collection('classify').doc('wati').get()).data()?.[serverid];
     } catch (error) {
-      console.error('Failed to send broadcast:', {
-        status: error.response?.status,
-        statusText: error.response?.statusText,
-        data: error.response?.data,
-        message: error.message
-      });
-      let errorMessage = error.message;
-      if (error.response?.data) {
-        if (typeof error.response.data === 'string') {
-          errorMessage = error.response.data;
-        } else if (error.response.data.message) {
-          errorMessage = error.response.data.message;
-        } else if (error.response.data.info) {
-          errorMessage = error.response.data.info;
-        }
-      }
-
-      errors.push(`API Error: ${errorMessage}`);
-      
-      res.status(200).json({
-        message: "Broadcast failed",
-        broadcastName: null,
-        templateName: templateName,
-        successCount: 0,
-        failureCount: participants.length,
-        totalProcessed: participants.length,
-        chunkInfo: chunkInfo,
-        errors: errors,
-        errorDetails: {
-          status: error.response?.status,
-          message: errorMessage
-        }
-      });
+      console.error('Could not read the WhatsApp settings:', error);
+      return { status: 400, body: { description: 'The WhatsApp settings could not be read' } };
     }
-  }
-  else {
-    res.status(400).send("Invalid type");
-  }
-});
+    if (!config?.watitoken) return { status: 400, body: { description: 'WhatsApp is not set up here' } };
+    try {
+      const answer = await axios.request({
+        method, url: `https://live-mt-server.wati.io/${serverid}/api/v1/broadcast/${path}`, data, timeout, validateStatus: () => true,
+        headers: { Authorization: `Bearer ${config.watitoken.trim()}`, 'Content-Type': 'application/json', accept: 'application/json' },
+      });
+      return { status: answer.status, body: answer.data };
+    } catch (error) {
+      console.error(`WATI ${method}: no answer`, error.code || error.message);
+      const neverSent = ['ENOTFOUND', 'ECONNREFUSED', 'EAI_AGAIN'].includes(error.code);
+      return neverSent ? { status: 400, body: { description: 'WATI could not be reached' } } : { status: 0, body: null };
+    }
+  };
 
-exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonService.postmarkSecrets.POSTMARK_STARLABS_V1], ...commonService.postmarkEgress }, async (req, res) => {
+  try {
+    const answer = await handleSchedule(req.body, {
+      now: () => Date.now(),
+      heldIds: () => commonService.getDeliveryHeldProfileIds(),
+      // WATI took 20 to 60 s for 130 people
+      schedule: (data) => callWati('POST', 'scheduleBroadcast', data, 240000),
+      cancel: (id) => callWati('DELETE', `deleteScheduledBroadcast/${encodeURIComponent(id)}`, undefined, 60000),
+    });
+    // who and what: nothing is stored, so this log is the only record on our side
+    console.log('WhatsApp schedule:', {
+      action: req.body.action, uid, name: req.body.broadcastName, at: req.body.scheduledAt, id: req.body.id,
+      state: answer.state, people: answer.people, made: answer.made?.map((m) => m.id), reason: answer.reason,
+    });
+    res.json(answer);
+  } catch (error) {
+    console.error('WhatsApp schedule failed:', error);
+    res.status(500).json({ ok: false, state: 'unsure', reason: '' });
+  }
+}
+
+exports.workshopprogressmessage = onRequest({ cors: true, timeoutSeconds: 1800, secrets: [commonService.postmarkSecrets.POSTMARK_STARLABS_V1], ...commonService.postmarkEgress }, async (req, res) => {
   if (req.method !== 'POST') {
     res.status(405).send('Method Not Allowed');
     return;
@@ -5625,6 +5265,11 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
 
   const { type } = req.body;
   console.log("Request type:", type);
+
+  if (type === 'whatsapp-schedule') {
+    await workshopWhatsappSchedule(req, res);
+    return;
+  }
 
   // Delivery on hold (operator 2026-10-13): nobody whose profile_data or
   // new_user_data doc has deliveryonhold == true is sent this communication —
@@ -5844,19 +5489,19 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
       
       console.log('Broadcast response:', response.data);
 
-      // res.status(200).json({
-      //   message: "Broadcast sent successfully",
-      //   successCount: receivers.length,
-      //   failureCount: 0,
-      //   totalProcessed: participants.length,
-      //   broadcastDetails: response.data
-      // });
+      // WATI answers 200 even when it refused people: the screens get who, and why.
+      const outcome = readWatiAnswer(response.data, sendableParticipants);
+      if (!outcome.recognised) {
+        console.warn('WATI answered in a shape we do not know; everyone is counted as sent');
+      }
+
       res.status(200).json({
-        message: "Broadcast sent successfully",
+        message: outcome.failedCount === 0 ? "Broadcast sent successfully" : "Broadcast processed",
         broadcastName: broadcastData.broadcast_name,
         templateName: templateName,
-        successCount: receivers.length,
-        failureCount: 0,
+        successCount: outcome.sentCount,
+        failureCount: outcome.failedCount,
+        watiErrors: outcome.watiErrors,
         heldCount: heldParticipants.length,
         heldProfileIds: heldParticipants.map((p) => p.profileid),
         totalProcessed: participants.length,
@@ -5874,6 +5519,7 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
       res.status(500).json({
         message: "Failed to send broadcast",
         error: error.response?.data || error.message,
+        reason: watiText(error.response?.data) || error.message,
         errorStatus: error.response?.status,
         successCount: 0,
         failureCount: sendableParticipants.length,
@@ -5999,7 +5645,19 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
 
 // communication scheudle
 
-exports.communicationPlannerSchedule = onSchedule({ schedule: "every 5 minutes" }, async () => {
+// Sends each planner item at (or just after) its scheduledAt, never before. Rules (2026-12-23, starlabs-test run):
+//  - due      = status 'scheduled' and scheduledAt <= now. One-field query, so no composite index is needed.
+//  - catch-up = an item up to 2 hours overdue (a late or skipped run) is still sent; older ones become 'missed'.
+//  - runs every minute (operator, 2026-12-23), so a send lands within about a minute of its slot.
+//  - claim    = a transaction moves it scheduled -> 'sending' first, so overlapping runs never send it twice.
+//  - outcome  = 'send' (sentAt, resolvedcount) or 'failed' (error). Nothing is left 'scheduled' after its slot.
+// timeoutSeconds 300: getContacts reads participant metadata per item; a timeout mid-run would strand 'sending' items.
+// memory 1GiB (2026-12-23, production): getContacts loads ALL of participant metadata (~3.5k), queue_token (~8.6k)
+// and the reference collections, then filters in memory. At the 256MiB default every due item crashed the run
+// (OOM after the claim), leaving it stuck in 'sending'. Idle runs stay ~0.2s, so the cost difference is negligible.
+const PLANNER_CATCH_UP_MS = 2 * 60 * 60 * 1000;
+
+exports.communicationPlannerSchedule = onSchedule({ schedule: "every 1 minutes", timeoutSeconds: 300, memory: "1GiB" }, async () => {
   const now = new Date();
   const day = String(now.getDate()).padStart(2, '0');
 	const month = String(now.getMonth() + 1).padStart(2, '0');
@@ -6008,16 +5666,24 @@ exports.communicationPlannerSchedule = onSchedule({ schedule: "every 5 minutes" 
 	const minutes = String(now.getMinutes()).padStart(2, '0');
 	const seconds = String(now.getSeconds()).padStart(2, '0');
 
-  const fiveMinutesBefore = new Date(now.getTime() - 5 * 60 * 1000);
-  const fiveMinutesAfter = new Date(now.getTime() + 5 * 60 * 1000);
-  
   try {
-    // query to fetch pending scheduled communications
-    const communicatoinSnap = await admin.firestore().collection('communication planner').where('status' , '==' , 'scheduled').where("scheduledAt", ">=", fiveMinutesBefore).where("scheduledAt", "<=", fiveMinutesAfter).get();
+    // every scheduled item (a handful at most), then due / too-late / not-yet decided here
+    const scheduledSnap = await admin.firestore().collection('communication planner').where('status' , '==' , 'scheduled').get();
+    const dueDocs = [];
+    for (const d of scheduledSnap.docs) {
+      const at = d.data()?.scheduledAt?.toDate?.();
+      if (!at || at.getTime() > now.getTime()) continue;            // not due yet (never early)
+      if (now.getTime() - at.getTime() > PLANNER_CATCH_UP_MS) {     // more than 2 hours late: do not send
+        await d.ref.set({ status: 'missed', missedAt: now, error: 'Not sent: more than 2 hours past the scheduled time' }, { merge: true });
+        console.log('missed (over 2 hours late):', d.id, d.data()?.title);
+        continue;
+      }
+      dueDocs.push(d);
+    }
     const allCommunication = [];
 
     // fetching email templates 
-    const emailTemplateId = communicatoinSnap.docs.map((c)=> c.data()['emailtemplate']?.['templatealias']).filter((id)=>id);
+    const emailTemplateId = dueDocs.map((c)=> c.data()['emailtemplate']?.['templatealias']).filter((id)=>id);
     const emailTemplateMap = {};
 
     if (emailTemplateId.length > 0) {
@@ -6030,7 +5696,18 @@ exports.communicationPlannerSchedule = onSchedule({ schedule: "every 5 minutes" 
     }
 
     // loop through the communications
-    for (const communicationRef of communicatoinSnap.docs) {
+    for (const communicationRef of dueDocs) {
+      // claim it: only the run that moves it scheduled -> sending sends it
+      const claimed = await admin.firestore().runTransaction(async (tx) => {
+        const fresh = await tx.get(communicationRef.ref);
+        if (fresh.data()?.status !== 'scheduled') return false;
+        tx.update(communicationRef.ref, { status: 'sending', claimedAt: new Date() });
+        return true;
+      }).catch((e) => { console.error('claim failed', communicationRef.id, e); return false; });
+      if (!claimed) continue;
+
+      const fail = (error) => communicationRef.ref.set({ status: 'failed', failedAt: new Date(), error }, { merge: true })
+        .catch((e) => console.error('could not mark failed', communicationRef.id, e));
       try {
         const batch = admin.firestore().batch();
 
@@ -6042,6 +5719,7 @@ exports.communicationPlannerSchedule = onSchedule({ schedule: "every 5 minutes" 
         // check for saved filter
         if ([null , undefined , ''].includes(savedFilter)) {
           console.log('no saved filter : ' , communication?.title);
+          await fail('No saved filter on this communication');
           continue
         }
         
@@ -6053,7 +5731,10 @@ exports.communicationPlannerSchedule = onSchedule({ schedule: "every 5 minutes" 
   
         // query participant based on saved filter
         const participants = await getContacts(admin.firestore(), savedFilter);
-        if(participants.length === 0) continue;
+        if(participants.length === 0) {
+          await fail('No one matched the saved filter at send time (delivery hold included)');
+          continue;
+        }
   
         
         // communciation created by
@@ -6154,11 +5835,12 @@ exports.communicationPlannerSchedule = onSchedule({ schedule: "every 5 minutes" 
           batch.set(watiArchiveDocRef , watiArchiveDoc);
         }
   
-        batch.set(communicationRef.ref , { status : 'send' },{merge : true});
+        batch.set(communicationRef.ref , { status : 'send', sentAt: new Date(), resolvedcount: profileIds.length, error: null },{merge : true});
         await batch.commit();
         allCommunication.push(communication['title']);
       } catch(error) {
         console.error('Failed for', communicationRef.id, error);
+        await fail(error?.message || String(error));
       }
     }
 

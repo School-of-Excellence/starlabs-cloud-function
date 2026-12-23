@@ -252,7 +252,6 @@ exports.workshopenrolledwatti = workshop.workshopenrolledwatti
 exports.claimWorkshopCallPopup = workshop.claimWorkshopCallPopup // onCall - zoom call recording popup button: WhatsApp once per person
 exports.eiflixStoreInstalls = workshop.eiflixStoreInstalls // schedule 21:30 IST - Play + App Store installs -> eiflixinstalls/{yyyy-MM-dd}
 exports.workshopprogressmessage = communication.workshopprogressmessage
-exports.workshopprogressmessagev2 = communication.workshopprogressmessagev2
 exports.workshopconfiguration = workshop.workshopconfiguration
 exports.workshopautocommunicationschedule = workshop.workshopautocommunicationschedule
 exports.eiflixadscommunicationschedule = workshop.eiflixadscommunicationschedule
@@ -351,4 +350,4 @@ exports.segmentListsNightly = segmentLists.segmentListsNightly // schedule "30 0
 exports.updateTemporaryCohort = bigcohort.updateTemporaryCohort // onschedule every day 12:10 am
 
 // communication planner
-exports.communicationPlannerSchedule = communication.communicationPlannerSchedule // onschedule every 5 mins
+exports.communicationPlannerSchedule = communication.communicationPlannerSchedule // onSchedule every 1 minute — sends planner items when due (2-hour catch-up); needs @starlabs/audience-engine
