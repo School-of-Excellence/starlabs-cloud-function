@@ -417,6 +417,18 @@ async function getProfileData(profileId) {
   console.log("loggg", profileId);
   return null;
 }
+/**
+ * A WhatsApp template variable value WATI will accept. WhatsApp rejects any
+ * value with a line break, a tab or more than 4 spaces in a row (WATI answers
+ * 400 and nothing is sent) — so CMS text written as paragraphs, like a
+ * workshop's `enrollwattimessage`, is joined into one line: every run of
+ * whitespace becomes a single space.
+ */
+function watiTemplateValue(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+exports.watiTemplateValue = watiTemplateValue;
+
 async function sendWatiWorkshopMessage({ profileID, profileName, workshopName, workshopId, message, message2 }) {
   var apikey = null;
   var serverid = null;
@@ -447,13 +459,15 @@ async function sendWatiWorkshopMessage({ profileID, profileName, workshopName, w
   };
   const data = {
     // template_name: 'vantage__poin_confirmation_message',
-    template_name : 'workshop_auto_3variable',
-    broadcast_name: 'WorkshopEvergreen2',
+    template_name : 'workshop_evergreen_auto_3variable_reminder',
+    // template_name : 'workshop_auto_3variable',
+    broadcast_name: 'WorkshopEvergreenEiflix',
+    // The day's texts are typed in text boxes: WhatsApp refuses a value with a line break.
     parameters: [
-      { name: 'name', value: profileName || '' },
-      { name: 'message', value: message },
-      { name: '1', value: message2 },
-      { name: '2', value: workshopurl },
+      { name: 'name', value: watiTemplateValue(profileName) },
+      { name: 'message', value: watiTemplateValue(message) },
+      { name: '1', value: watiTemplateValue(message2) },
+      { name: 'link', value: watiTemplateValue(workshopurl) },
     ]
   };
 
@@ -516,24 +530,19 @@ exports.workshopenrolledwatti = onDocumentCreated(
         let workshopName = "Workshop";
         let messageText = "";
         let workshopurl = "";
-        let mailsubject = "";
-        let maildescription = "";
-        let mailliveCallText = "";
+        let workshopId = "";
+        // The workshopconfiguration doc id: workshopsettings/{it} holds the chosen enrolment email.
+        let workshopDocId = "";
         let slackchannel = "";
-        let categorybased = false;
-        let evergreenWorkshop = false;
         if (newData['workshopref']) {
           const workshopSnap = await newData['workshopref'].get();
           if (workshopSnap.exists) {
             const workshopData = workshopSnap.data();
             workshopName = workshopData?.detailpage?.title || "Workshop";
             messageText = workshopData?.enrollwattimessage || "";
-            mailsubject = workshopData?.mailTemplate['subject'] || "";
-            maildescription = workshopData?.mailTemplate['description'] || "";  
-            mailliveCallText = workshopData?.mailTemplate['liveCallText'] || "";  
-            categorybased = workshopData?.categorybased || false;
-            evergreenWorkshop = workshopData?.evergreenWorkshop || false;
             slackchannel = workshopData?.workshopactivitychannel || null;
+            workshopId = workshopData?.docid || workshopSnap.id;
+            workshopDocId = workshopSnap.id;
             workshopurl = commonService.production
               ? `https://eiflix.com/web/workshop/${workshopData?.docid}`
               : `https://eiflix-workshop.web.app/workshop/${workshopData?.docid}`;
@@ -570,68 +579,78 @@ exports.workshopenrolledwatti = onDocumentCreated(
           'Content-Type': 'application/json',
         };
 
+        // Every value through watiTemplateValue: a line break in the
+        // workshop's enrollwattimessage made WATI refuse the whole message.
         const data = {
           template_name: 'eiflixworkshopv7',
           broadcast_name: 'Workshop Enrolled',
           parameters: [
-            { name: 'name', value: profile['name'] || '' },
-            { name: 'workshopname', value: workshopName },
-            { name: 'link', value: workshopurl },
-            { name: '1', value: messageText },
+            { name: 'name', value: watiTemplateValue(profile['name']) },
+            { name: 'workshopname', value: watiTemplateValue(workshopName) },
+            { name: 'link', value: watiTemplateValue(workshopurl) },
+            { name: '1', value: watiTemplateValue(messageText) },
           ]
         };
+        // The enrolment email: the template chosen in StarLabs' Settings → Mail
+        // template (queueEnrolmentEmail). No template chosen → no email (operator
+        // 2026-12-10). The WhatsApp below is sent either way.
         try {
-          console.log(evergreenWorkshop,'consoleee evergreenWorkshop')
-          const templateAlias = evergreenWorkshop
-            ? "WorkshopEnrolledMessageEvergreen"
-            : categorybased
-              ? "WorkshopEnrolledMessage1"
-              : "WorkshopEnrolledMessage";
-          const postmarktemplateId = evergreenWorkshop
-            ? '45591602'
-            : categorybased
-              ? '43859890'
-              : '42135513';
-          // await commonService.postmarkClient.sendEmailWithTemplate({
-          //   From: "starlabs@excellenceinstallation.com",
-          //   To: profile['email'],
-          //   TemplateAlias: templateAlias,
-          //   TemplateModel: {
-          //     name: profile['name'],
-          //     email: profile['email'],
-          //     subject: mailsubject,
-          //     workshopName:workshopName,
-          //     maildescription : maildescription,
-          //     mailliveCallText : mailliveCallText,
-          //     workshopurl : workshopurl,
-          //   },
-          // });
-
-          var dataModel = {
-          name: profile['name'],
-          email: profile['email'],
-          subject: mailsubject,
-          workshopName:workshopName,
-          maildescription : maildescription,
-          mailliveCallText : mailliveCallText,
-          workshopurl : workshopurl,
-          }
-          await commonService.createEmailArchiveDocument({
-            emailData : dataModel,
-            datamodel : dataModel,
-            attachments : [],
-            emailTo : [profile['email']],
-            emailMap : [{[profile['email']] : newData.profileid}],
-            fileURL : '',
-            from:'starlabs@excellenceinstallation.com',
-            notes : '',
-            profileId : [newData.profileid],
-            postmarkTemplateId: postmarktemplateId,
-            templateAlias:templateAlias
+          const mailResult = await queueEnrolmentEmail({
+            db: admin.firestore(),
+            workshopId: workshopDocId,
+            profile,
+            profileId: newData.profileid,
+            enrolledId: snapshot.id,
+            workshopName,
+            workshopurl,
           });
-
+          if (mailResult.status === "queued") {
+            console.log("workshopenrolledwatti: enrolment email queued", newData.profileid, workshopDocId, mailResult);
+          } else if (mailResult.status === "notchosen") {
+            console.log("workshopenrolledwatti: no email template chosen — no enrolment email, WhatsApp only", newData.profileid, workshopDocId);
+          } else {
+            console.warn("workshopenrolledwatti: enrolment email not sent", newData.profileid, workshopDocId, mailResult);
+          }
         } catch (emailError) {
-          console.error('Error sending welcome email:', emailError);
+          console.error("workshopenrolledwatti: enrolment email failed", newData.profileid, workshopDocId, emailError?.message || emailError);
+        }
+
+        // Forward the enrolment to Customer.io. The webhook URL lives in
+        // `classify/eiflixcustomerio.api`; when it's missing or blank we skip.
+        // Failures are caught so they never block the WATI message below.
+        try {
+          const customerioSnap = await admin.firestore().collection("classify").doc("eiflixcustomerio").get();
+          const customerioUrl = customerioSnap.exists ? customerioSnap.data().api : null;
+          if (typeof customerioUrl === "string" && customerioUrl.trim() !== "") {
+            // profile_data uses `countrycode`, new_user_data uses `countryCode`.
+            const countrycode = String(profile['countrycode'] || profile['countryCode'] || '+91').replace(/\+/g, '').trim();
+            await axios.post(customerioUrl.trim(), {
+              name: profile['name'] || '',
+              email: profile['email'] || '',
+              phone: phonenumber ? `+${countrycode}${String(phonenumber).trim()}` : '',
+              workshopid: workshopId,
+            });
+            console.log(`workshopenrolledwatti: customer.io notified for ${snapshot.id}`);
+          } else {
+            console.log("workshopenrolledwatti: customer.io URL not configured, skipping.");
+          }
+        } catch (error) {
+          console.error("workshopenrolledwatti: customer.io notify failed", error.response?.data || error.message);
+        }
+        // Delivery hold — no WhatsApp for a profile whose profile_data or
+        // new_user_data doc has deliveryonhold === true. (The enrolment email above
+        // goes through the email archive, whose sender skips held profiles itself.)
+        // Fail CLOSED: if the hold can't be read, the WhatsApp isn't sent.
+        let heldIds;
+        try {
+          heldIds = await commonService.getDeliveryHeldProfileIds();
+        } catch (error) {
+          console.error("workshopenrolledwatti: could not check delivery hold — WhatsApp not sent", newData.profileid, error.message);
+          return;
+        }
+        if (heldIds.has(String(newData.profileid))) {
+          console.log("workshopenrolledwatti: delivery on hold — WhatsApp skipped", newData.profileid);
+          return;
         }
         console.log("endpoint", endpoint);
         console.log("data", data);
@@ -649,7 +668,35 @@ exports.workshopenrolledwatti = onDocumentCreated(
     }
   }
 );
-exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *", region: "asia-south1", timeZone: "Asia/Kolkata"},async (context)=>{
+/**
+ * Whether an evergreen workshop sends its daily WhatsApp: live anywhere — Workshop
+ * Active, Workshop Active Web or Workshop EiFlix Mobile, any one is enough (operator
+ * 2026-12-21) — or in test mode, as before.
+ */
+function sendsDailyCommunication(workshop) {
+  return ['active', 'webactive', 'eiflixmobileactive', 'testmode'].some((key) => workshop?.[key] === true);
+}
+
+/** Whether any day of a daily message list (array, or map keyed by day) has a text. */
+function hasDailyText(messages) {
+  return Object.values(messages ?? {}).some(Boolean);
+}
+
+// Reads every participant of every live evergreen workshop, then sends one by one: the
+// default 256MiB / 60 s is too small for that.
+exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *", region: "asia-south1", timeZone: "Asia/Kolkata", memory: "1GiB", timeoutSeconds: 540},async (context)=>{
+  const stopAt = Date.now() + AUTO_COMMUNICATION_STOP_MS;
+  await sendDailyWorkshopCommunication();
+  // Settings → Auto communication: runs whatever happened to the daily message above.
+  try {
+    await sendChallengeAutoCommunication({ stopAt });
+  } catch (error) {
+    console.error('auto communication: nothing sent', error.message);
+  }
+})
+
+/** The daily WhatsApp of every live evergreen workshop (evergreenWorkshopMeta.dailyCommunication). */
+async function sendDailyWorkshopCommunication() {
   try {
     console.log('started');
     const snapshot = await admin.firestore().collection("workshopconfiguration").where('evergreenWorkshop','==',true).get();
@@ -657,18 +704,31 @@ exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *"
     for (let i = 0; i < snapshot.docs.length; i++) {
       const doc = snapshot.docs[i];
       const data = doc.data()
-      if (data['active'] == true || data['testmode'] == true) {
+      if (sendsDailyCommunication(data)) {
         activeWorkshops.push ({
           id:doc.id,
           ref:doc.ref,
           evergreenMeta:data['evergreenWorkshopMeta'],
-          workshopName : data['detailpage']['title'],
+          workshopName : data['detailpage']?.['title'],
           ...data
         });
       }
     }
     if (activeWorkshops.length === 0) return null;
-    console.log(activeWorkshops,'activeWorkshops console');
+    // Ids only: the whole config holds the payment secret (paymentmap.id).
+    console.log('workshopautocommunicationschedule: workshops', activeWorkshops.map((workshop) => workshop.ref.id));
+    // Delivery hold — no WhatsApp for a profile whose profile_data or new_user_data
+    // doc has deliveryonhold === true. Read once per run. Fail CLOSED: if it can't
+    // be read, nothing is sent tonight.
+    let heldIds;
+    try {
+      heldIds = await commonService.getDeliveryHeldProfileIds();
+    } catch (error) {
+      console.error('workshopautocommunicationschedule: could not check delivery hold — nothing sent', error.message);
+      return null;
+    }
+    let sent = 0;
+    let failed = 0;
     for (let i = 0; i < activeWorkshops.length; i++) {
       const workshop = activeWorkshops[i];
       const workshopName = workshop.workshopName ?? '';
@@ -676,7 +736,7 @@ exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *"
       const workshopDays = workshop.evergreenMeta?.workshopDays;
       const dailyCommunication = workshop.evergreenMeta?.dailyCommunication;
       const dailyCommunication2 = workshop.evergreenMeta?.dailyCommunication2;
-      if (!workshopDays || !dailyCommunication || !dailyCommunication2) continue;
+      if (!workshopDays || !hasDailyText(dailyCommunication) || !hasDailyText(dailyCommunication2)) continue;
       const participantSnapshot = await admin.firestore().collection("participant workshop").where('workshopref','==',workshop['ref']).get();
       for (let j = 0; j < participantSnapshot.docs.length; j++) {
         const participantDoc = participantSnapshot.docs[j];
@@ -685,6 +745,10 @@ exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *"
         if(!created) continue;
         const profileID = participantData['profileid'];
         if (!profileID) continue;
+        if (heldIds.has(String(profileID))) {
+          console.log('workshopautocommunicationschedule: delivery on hold — skipping', profileID);
+          continue;
+        }
         // Completion gate — mirror the participant completion page
         // (`_showCompletion`): a participant who has COMPLETED the workshop gets
         // no further daily communication. Two of the page's three signals are
@@ -738,17 +802,444 @@ exports.workshopautocommunicationschedule = onSchedule({schedule : "00 21 * * *"
           //     day: dayNumber
           //   }
           // });
-          // profile_data first, then new_user_data (new users live there).
-          const profileData = await getProfileData(profileID);
-          const profileName = profileData?.["name"] ?? "";
-          await sendWatiWorkshopMessage({ profileID, profileName, workshopName, workshopId, message, message2 });
+          // One person's failed send never stops the people after them.
+          try {
+            // profile_data first, then new_user_data (new users live there).
+            const profileData = await getProfileData(profileID);
+            const profileName = profileData?.["name"] ?? "";
+            await sendWatiWorkshopMessage({ profileID, profileName, workshopName, workshopId, message, message2 });
+            sent++;
+          } catch (error) {
+            failed++;
+            console.error('workshopautocommunicationschedule: send failed', workshop.ref.id, participantDoc.id, error.response?.data || error.message);
+          }
         }
       }     
     }
+    console.log('workshopautocommunicationschedule: finished, sent', sent, 'failed', failed);
   } catch (error) {
     console.error(error,'Error')
   }
-})
+}
+
+// ── Auto communication: a reminder per main challenge ─────────────────────
+//
+// StarLabs' workshop editor, Settings → Auto communication (operator 2026-12-21), saves
+// `workshopsettings/{workshop id}.autocommunication`:
+//   { enabled, challenges: { <challengeid>: { inprogress: <rule>, notstarted: <rule> } } }
+//   rule = { hours, repeat: 'once' | 'nightly', nights,
+//            watitemplate, watimessage: { <variable>: <source> },
+//            emailtemplate (`email templates` doc id), emailmessage: { <variable>: <source> } }
+//   source = { type: 'name' | 'workshopname' | 'workshopurl' } | { type: 'static', value }
+//            (the enrolment email's sources, see enrolmentEmailModel).
+//
+// workshopautocommunicationschedule runs it every night after the daily message, for every
+// workshop that is live (sendsDailyCommunication) and not marked completed, evergreen or not.
+// A person gets the reminder of the ONE main challenge they are on, never of later ones; zoom
+// calls are left out (autoCommunicationState). The hours count:
+//  - In progress (at least one activity done): from their last completed activity;
+//  - Not started: from the last completed main challenge, or from the enrolment for the first
+//    one, but never from before the challenge's own start date.
+// Everyone who is already past the hours when it is switched on gets it that night (operator).
+//
+// What was sent is kept in `workshopautocommunicationlogs/{participant workshop id}_{challengeid}_{status}`,
+// counted per channel, so "once" is once and "nightly" ends after `nights`. It is written BEFORE
+// the send: a run that starts twice or stops half way never sends the same message twice.
+
+const AUTO_COMMUNICATION_LOGS = "workshopautocommunicationlogs";
+const AUTO_COMMUNICATION_LABEL = "Workshop Auto Communication";
+const AUTO_COMMUNICATION_SENDS_AT_ONCE = 5;
+/** No new send starts this long after the run began (the function is stopped at 540 s); the rest go the next night. */
+const AUTO_COMMUNICATION_STOP_MS = 480000;
+const HOUR_MS = 3600000;
+const DAY_MS = 24 * HOUR_MS;
+const IST_MS = 5.5 * HOUR_MS;
+
+/** A Firestore Timestamp / Date in ms, or null ('' and missing dates). */
+function autoCommunicationMs(value) {
+  const date = value && typeof value.toDate === "function" ? value.toDate() : value;
+  return date instanceof Date && Number.isFinite(date.getTime()) ? date.getTime() : null;
+}
+
+/** The IST calendar day of [ms], as a number of days. */
+const istDay = (ms) => Math.floor((ms + IST_MS) / DAY_MS);
+
+/**
+ * When a challenge opens: the day of `startdate` at the time of day of `starttime` (both picked in
+ * India, so both read in IST; no time = midnight), as the apps do. null = no start date, always open.
+ */
+function challengeOpensAt(set) {
+  const date = autoCommunicationMs(set && set.startdate);
+  if (date === null) {
+    return null;
+  }
+  const time = autoCommunicationMs(set.starttime);
+  return istDay(date) * DAY_MS + (time === null ? 0 : (time + IST_MS) % DAY_MS) - IST_MS;
+}
+
+/**
+ * Whether an evergreen workshop has ended for this person: `workshopDays` whole days since they
+ * enrolled, unless their last extension (`extenduntill`, a date) still runs. The apps then show the
+ * completion page instead of the challenges, so a reminder would lead nowhere.
+ */
+function evergreenEndedFor(workshop, participant, nowMs) {
+  const days = Number(workshop.evergreenWorkshopMeta && workshop.evergreenWorkshopMeta.workshopDays);
+  const created = autoCommunicationMs(participant.created);
+  if (workshop.evergreenWorkshop !== true || created === null || !(days > 0) || nowMs - created < days * DAY_MS) {
+    return false;
+  }
+  const extensions = participant.evergreenaccessto && participant.evergreenaccessto.extendworkshop;
+  const last = Array.isArray(extensions) && extensions.length ? extensions[extensions.length - 1] : null;
+  const until = autoCommunicationMs(last && last.extenduntill);
+  return until === null || istDay(nowMs) > istDay(until);
+}
+
+/** Whether a set or activity is shown to this person (category based workshops only), as in the apps. */
+function shownToParticipant(item, workshop, participant, isSet) {
+  if (workshop.categorybased !== true || participant.facilitatorparticipant === true) {
+    return true;
+  }
+  if (item.facilitatoronly === true) {
+    return false;
+  }
+  const category = String(participant.workshopcategory || "").trim();
+  if (participant.cohortparticipant === true || !category) {
+    return true;
+  }
+  const categories = Array.isArray(item.workshopcategory) ? item.workshopcategory : [];
+  return categories.includes(category) || (!isSet && categories.length === 0);
+}
+
+/**
+ * The main challenge this person is on: { challengeid, status: 'inprogress' | 'notstarted', since }
+ * (`since` = when the hours start, in ms), or null when there is nothing to remind them of: all
+ * done, or the next challenge's start date has not come yet. The statuses are the StarLabs
+ * dashboard's; its "Ready to Start" is 'notstarted' here, and people who still have an earlier
+ * challenge to finish are on that one.
+ */
+function autoCommunicationState(workshop, participant, nowMs) {
+  let doneAt = autoCommunicationMs(participant.created);
+  if (doneAt === null) {
+    return null;
+  }
+  const live = Array.isArray(workshop.challenges) ? workshop.challenges : [];
+  const sets = Array.isArray(participant.challenges) ? participant.challenges : [];
+  const lastTime = (activities) => {
+    const times = activities.flatMap((a) => [autoCommunicationMs(a.completed), autoCommunicationMs(a.finished)]);
+    return times.reduce((max, t) => (t !== null && (max === null || t > max) ? t : max), null);
+  };
+  for (const set of sets) {
+    if (!set || set.type !== "challenge" || !shownToParticipant(set, workshop, participant, true)) {
+      continue;
+    }
+    const activities = (Array.isArray(set.challenges) ? set.challenges : [])
+      .filter((a) => a && typeof a === "object" && shownToParticipant(a, workshop, participant, false));
+    if (!activities.length) {
+      continue; // nothing in it to start or finish yet
+    }
+    if (set.status === "completed" || activities.every((a) => a.status === "completed")) {
+      doneAt = Math.max(doneAt, autoCommunicationMs(set.completed) ?? lastTime(activities) ?? doneAt);
+      continue;
+    }
+    const opensAt = challengeOpensAt(live.find((c) => c && c.challengeid && c.challengeid === set.challengeid) || set);
+    if (opensAt !== null && opensAt > nowMs) {
+      return null;
+    }
+    const reachedAt = Math.max(doneAt, opensAt ?? doneAt);
+    const started = activities.some((a) => a.status && a.status !== "notstarted");
+    return {
+      challengeid: String(set.challengeid || ""),
+      status: started ? "inprogress" : "notstarted",
+      since: started ? (lastTime(activities) ?? reachedAt) : reachedAt,
+    };
+  }
+  return null;
+}
+
+/** The saved rule for a challenge and status: { hours, times, whatsapp, email }, or null when it sends nothing. */
+function autoCommunicationRule(config, challengeid, status) {
+  const challenge = config && config.challenges && challengeid ? config.challenges[challengeid] : null;
+  const rule = challenge && challenge[status];
+  if (!rule || typeof rule !== "object" || typeof rule.hours !== "number" || !(rule.hours >= 0)) {
+    return null;
+  }
+  const template = (value) => (typeof value === "string" && value.trim() && !value.includes("/") ? value.trim() : "");
+  const whatsapp = template(rule.watitemplate);
+  const email = template(rule.emailtemplate);
+  if (!whatsapp && !email) {
+    return null;
+  }
+  const nights = Math.floor(Number(rule.nights));
+  return {
+    hours: rule.hours,
+    times: rule.repeat === "nightly" && nights > 1 ? nights : 1,
+    whatsapp: whatsapp ? { template: whatsapp, message: rule.watimessage } : null,
+    email: email ? { template: email, message: rule.emailmessage } : null,
+  };
+}
+
+/** Counts one send of [channel] before it happens; false when it was already sent tonight or often enough. */
+async function claimAutoCommunication(db, logRef, base, channel, template, times, today) {
+  return db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(logRef);
+    const sent = (snap.exists && snap.data()[channel]) || {};
+    const count = Number(sent.count) || 0;
+    if (count >= times || sent.lastday === today) {
+      return false;
+    }
+    transaction.set(logRef, {
+      ...base,
+      [channel]: { count: count + 1, lastday: today, lastat: admin.firestore.FieldValue.serverTimestamp(), template, status: "sending", error: null },
+    }, { merge: true });
+    return true;
+  });
+}
+
+/**
+ * Sends one WhatsApp reminder. {status: 'sent' | 'nonumber' | 'failed', error?, again?}: `again`
+ * means WATI answered that it did not send it for a reason that can pass (a template not approved
+ * yet, no credit), so the next night may try. No answer at all is not tried again: it may have gone.
+ */
+async function sendAutoCommunicationWhatsApp({ wati, profile, rule, values }) {
+  const phone = callPopupWhatsAppNumber(profile);
+  if (!phone) {
+    return { status: "nonumber" };
+  }
+  const model = enrolmentEmailModel(rule.message, values);
+  const post = () => axios.post(
+    `https://live-mt-server.wati.io/${wati.serverid}/api/v1/sendTemplateMessage?whatsappNumber=${phone}`,
+    {
+      template_name: rule.template,
+      broadcast_name: AUTO_COMMUNICATION_LABEL,
+      parameters: Object.entries(model).map(([name, value]) => ({ name, value: watiTemplateValue(value) })),
+    },
+    { headers: { Authorization: `Bearer ${wati.apikey}`, "Content-Type": "application/json" }, timeout: 20000 }
+  );
+  try {
+    let response;
+    for (const wait of [3000, 10000, null]) {
+      try {
+        response = await post();
+        break;
+      } catch (error) {
+        if (wait === null || !error.response || error.response.status !== 429) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, wait)); // WATI: too many at once
+      }
+    }
+    const body = response.data || {};
+    if (body.validWhatsAppNumber === false) {
+      return { status: "failed", error: "Not a WhatsApp number" };
+    }
+    if (body.result === false) {
+      return { status: "failed", error: String(body.info || body.message || "WATI refused the message").slice(0, 300), again: true };
+    }
+    return { status: "sent" };
+  } catch (error) {
+    // Never the error itself: it carries the request, with the WATI key in its headers.
+    const answer = error.response ? `WATI answered ${error.response.status}` : `WATI not reached: ${error.code || "no answer"}`;
+    return { status: "failed", error: answer, again: !!error.response };
+  }
+}
+
+/** Queues one email reminder: an `email archive` row like the enrolment email's. Same results as the WhatsApp. */
+async function sendAutoCommunicationEmail({ db, templateDoc, profile, profileId, participantId, workshopId, state, rule, values }) {
+  const email = String(profile.email || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { status: "noemail" };
+  }
+  if (!callPopupEmailTemplateReady(templateDoc)) {
+    return { status: "failed", error: "Email template is not active, approved and validated.", again: true };
+  }
+  const archiveRef = db.collection("email archive").doc();
+  await archiveRef.set({
+    docid: archiveRef.id,
+    body: templateDoc.htmlbody ?? null,
+    broadcastname: AUTO_COMMUNICATION_LABEL,
+    createdby: "automated",
+    datamodel: enrolmentEmailModel(rule.message, values),
+    ...callPopupEmailAttachments(templateDoc),
+    date: new Date(),
+    emailid: [email],
+    emailmap: [{ [email]: profileId }],
+    fileUrl: "",
+    from: workshopEmailFrom(templateDoc),
+    notes: "",
+    postmarktemplateid: templateDoc.postmarktemplateid || null,
+    profileid: [profileId],
+    sent: [],
+    status: "send",
+    servername: templateDoc.servername || null,
+    subject: templateDoc.subject ?? null,
+    templatedocid: templateDoc.docid || rule.template,
+    templateid: templateDoc.templateid || templateDoc.templatealias || null,
+    variableoption: "automated",
+    type: "workshopautocommunication",
+    metadata: { workshopid: workshopId, participantworkshopid: participantId, challengeid: state.challengeid, challengestatus: state.status },
+  });
+  return { status: "sent" };
+}
+
+/** Profiles by id: profile_data first, then new_user_data for the rest. */
+async function autoCommunicationProfiles(db, ids) {
+  const found = new Map();
+  for (const collection of ["profile_data", "new_user_data"]) {
+    const missing = ids.filter((id) => !found.has(id));
+    for (let i = 0; i < missing.length; i += 300) {
+      const snaps = await db.getAll(...missing.slice(i, i + 300).map((id) => db.collection(collection).doc(id)));
+      snaps.filter((snap) => snap.exists).forEach((snap) => found.set(snap.id, snap.data()));
+    }
+  }
+  return found;
+}
+
+/** One workshop's reminders for tonight. Returns the counts for the log. */
+async function sendWorkshopAutoCommunication({ db, workshopId, workshop, config, wati, heldIds, nowMs, stopAt, emailTemplates }) {
+  const counts = { people: 0, due: 0, whatsapp: 0, email: 0, failed: 0, nocontact: 0, left: 0 };
+  const workshopRef = db.collection("workshopconfiguration").doc(workshopId);
+  const [people, waiting, logs] = await Promise.all([
+    db.collection("participant workshop").where("workshopref", "==", workshopRef).get(),
+    // Queued for another evergreen workshop, or no category chosen yet: they can't open it.
+    db.collection("workshop participant enrolled").where("workshopref", "==", workshopRef).where("status", "==", "enrollednotstarted").get(),
+    db.collection(AUTO_COMMUNICATION_LOGS).where("workshopid", "==", workshopId).get(),
+  ]);
+  counts.people = people.size;
+  const waitingIds = new Set(waiting.docs.map((doc) => (doc.data().participantworkshopref || {}).id));
+  const sentBefore = new Map(logs.docs.map((doc) => [doc.id, doc.data()]));
+  const today = new Date(nowMs + IST_MS).toISOString().slice(0, 10);
+
+  // Someone enrolled twice is on their newest enrolment, and gets one message.
+  const enrolledAt = (doc) => autoCommunicationMs(doc.data().created) ?? 0;
+  const seen = new Set();
+  const due = [];
+  for (const doc of [...people.docs].sort((a, b) => enrolledAt(b) - enrolledAt(a))) {
+    const participant = doc.data();
+    const profileId = String(participant.profileid || "").trim();
+    if (!profileId || profileId.includes("/") || seen.has(profileId)) {
+      continue;
+    }
+    seen.add(profileId);
+    if (heldIds.has(profileId) || waitingIds.has(doc.id)) {
+      continue;
+    }
+    if (evergreenEndedFor(workshop, participant, nowMs)) {
+      continue;
+    }
+    const state = autoCommunicationState(workshop, participant, nowMs);
+    const rule = state && autoCommunicationRule(config, state.challengeid, state.status);
+    if (!rule || nowMs - state.since < rule.hours * HOUR_MS) {
+      continue;
+    }
+    const logId = `${doc.id}_${state.challengeid}_${state.status}`;
+    const before = sentBefore.get(logId) || {};
+    const channels = ["whatsapp", "email"].filter((channel) => rule[channel] &&
+      (Number(before[channel] && before[channel].count) || 0) < rule.times && (before[channel] || {}).lastday !== today);
+    if (channels.length) {
+      due.push({ participantId: doc.id, profileId, state, rule, channels, logId });
+    }
+  }
+  counts.due = due.length;
+  if (!due.length) {
+    return counts;
+  }
+
+  const profiles = await autoCommunicationProfiles(db, [...new Set(due.map((person) => person.profileId))]);
+  for (const id of new Set(due.filter((person) => person.channels.includes("email")).map((person) => person.rule.email.template))) {
+    if (!emailTemplates.has(id)) {
+      const snap = await db.collection("email templates").doc(id).get();
+      emailTemplates.set(id, (snap.exists && snap.data()) || null);
+    }
+  }
+  const workshopname = (workshop.detailpage && workshop.detailpage.title) || "";
+  const workshopurl = commonService.production
+    ? `https://eiflix.com/web/workshop/${workshopId}`
+    : `https://eiflix-workshop.web.app/workshop/${workshopId}`;
+
+  const sendOne = async ({ participantId, profileId, state, rule, channels, logId }) => {
+    const profile = profiles.get(profileId);
+    if (!profile || profile.accountdeleted === true) {
+      counts.nocontact++;
+      return;
+    }
+    const logRef = db.collection(AUTO_COMMUNICATION_LOGS).doc(logId);
+    const base = { workshopid: workshopId, participantworkshopid: participantId, profileid: profileId, challengeid: state.challengeid, challengestatus: state.status };
+    const values = { name: String(profile.name ?? "").trim(), workshopname, workshopurl };
+    for (const channel of channels) {
+      // One person's failed send never stops the people after them.
+      try {
+        if (!(await claimAutoCommunication(db, logRef, base, channel, rule[channel].template, rule.times, today))) {
+          continue;
+        }
+        const result = channel === "whatsapp"
+          ? await sendAutoCommunicationWhatsApp({ wati, profile, rule: rule.whatsapp, values })
+          : await sendAutoCommunicationEmail({ db, templateDoc: emailTemplates.get(rule.email.template), profile, profileId, participantId, workshopId, state, rule: rule.email, values });
+        if (result.status === "sent") {
+          counts[channel]++;
+        } else if (result.status === "failed") {
+          counts.failed++;
+          console.warn(`auto communication: ${channel} not sent`, workshopId, participantId, result.error);
+        } else {
+          counts.nocontact++;
+        }
+        await logRef.set({
+          [channel]: {
+            status: result.status,
+            error: result.error || null,
+            ...(result.again ? { count: admin.firestore.FieldValue.increment(-1) } : {}),
+          },
+        }, { merge: true });
+      } catch (error) {
+        counts.failed++;
+        console.error(`auto communication: ${channel} failed`, workshopId, participantId, error.message);
+      }
+    }
+  };
+  let next = 0;
+  await Promise.all(Array.from({ length: AUTO_COMMUNICATION_SENDS_AT_ONCE }, async () => {
+    while (next < due.length && Date.now() < stopAt) {
+      await sendOne(due[next++]);
+    }
+  }));
+  counts.left = due.length - next;
+  return counts;
+}
+
+/** Tonight's challenge reminders for every workshop with Auto communication on. [stopAt]: see AUTO_COMMUNICATION_STOP_MS. */
+async function sendChallengeAutoCommunication({ now = new Date(), stopAt = Date.now() + AUTO_COMMUNICATION_STOP_MS } = {}) {
+  const db = admin.firestore();
+  const settings = await db.collection("workshopsettings").where("autocommunication.enabled", "==", true).get();
+  if (!settings.docs.length) {
+    return;
+  }
+  // Delivery hold, as for the daily message. Can't be read → throws → nothing is sent tonight.
+  const heldIds = await commonService.getDeliveryHeldProfileIds();
+  const watiSnap = await db.collection("classify").doc("eventwati").get();
+  const wati = (watiSnap.exists && watiSnap.data()) || {};
+  if (!wati.apikey || !wati.serverid) {
+    throw new Error("classify/eventwati has no apikey/serverid");
+  }
+  const emailTemplates = new Map();
+  for (const doc of settings.docs) {
+    try {
+      const snap = await db.collection("workshopconfiguration").doc(doc.id).get();
+      const workshop = snap.exists ? snap.data() : null;
+      if (!workshop || workshop.workshopcompleted === true || !sendsDailyCommunication(workshop)) {
+        console.log("auto communication: workshop not live or completed, nothing sent", doc.id);
+        continue;
+      }
+      const counts = await sendWorkshopAutoCommunication({
+        db, workshopId: doc.id, workshop, config: doc.data().autocommunication, wati, heldIds, nowMs: now.getTime(), stopAt, emailTemplates,
+      });
+      console.log("auto communication: finished", doc.id, JSON.stringify(counts));
+    } catch (error) {
+      console.error("auto communication: workshop failed", doc.id, error.message);
+    }
+  }
+}
+exports.challengeOpensAt = challengeOpensAt;
+exports.autoCommunicationState = autoCommunicationState;
+exports.sendChallengeAutoCommunication = sendChallengeAutoCommunication;
 
 //schedule eiflix ads auto communication
 exports.eiflixadscommunicationschedule = onSchedule({schedule : "00 19 * * *", region: "asia-south1", timeZone: "Asia/Kolkata", timeoutSeconds: 540},async (context)=>{
@@ -773,6 +1264,8 @@ exports.eiflixadscommunicationschedule = onSchedule({schedule : "00 19 * * *", r
     const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
     const istDayIndex = (date) => Math.floor((date.getTime() + IST_OFFSET_MS) / (24 * 60 * 60 * 1000));
     const now = new Date();
+    // Delivery hold ids, read the first time an ad sends WhatsApp (see below).
+    let heldIds = null;
     for (let i = 0; i < eiflisads.length; i++) {
       const ads = eiflisads[i];
       const notifyto = ads['notifyto'] ?? [];
@@ -839,13 +1332,105 @@ exports.eiflixadscommunicationschedule = onSchedule({schedule : "00 19 * * *", r
         });
       }
       if (dayWati) {
-        const contacts = await resolveEiflixAdsContacts(audience, profileIds);
-        const result = await sendEiflixAdsWatiMessages({ dayWati, profileIds, contacts });
-        console.log('wati result', adsId, adsName, 'template', dayWati.templateName, 'sent:', result.sent, 'failed:', result.failed);
+        // Delivery hold — no WhatsApp for a profile whose profile_data or
+        // new_user_data doc has deliveryonhold === true. Fail CLOSED: if the hold
+        // can't be read, this ad's WhatsApp isn't sent (the app notification above
+        // is unaffected; notifyMobileApp applies the hold to pushes itself).
+        if (!heldIds) {
+          try {
+            heldIds = await commonService.getDeliveryHeldProfileIds();
+          } catch (error) {
+            console.error('could not check delivery hold — wati not sent', adsId, adsName, error.message);
+          }
+        }
+        if (heldIds) {
+          const watiProfileIds = profileIds.filter((profileId) => !heldIds.has(String(profileId)));
+          if (watiProfileIds.length < profileIds.length) {
+            console.log('delivery on hold — wati skipped for', profileIds.length - watiProfileIds.length, 'profiles', adsId, adsName);
+          }
+          if (watiProfileIds.length > 0) {
+            const contacts = await resolveEiflixAdsContacts(audience, watiProfileIds);
+            const result = await sendEiflixAdsWatiMessages({ dayWati, profileIds: watiProfileIds, contacts });
+            console.log('wati result', adsId, adsName, 'template', dayWati.templateName, 'sent:', result.sent, 'failed:', result.failed);
+          }
+        }
       }
     }
   } catch (error) {
     console.error(error,'Error')
+  }
+})
+
+// `content analytics`.totaltimespend is in seconds (the players add their timer tick: 2, 3 or 15 s).
+const NEW_USER_AI_CALL_MIN_SECONDS = 2 * 60 * 60;
+const NEW_USER_AI_CALL_FIELDS = [['Name', 'name'], ['Email', 'email'], ['Phone', 'phone']];
+
+//schedule new user AI call — every 3 hours between 11 AM and 9 PM IST: 11 AM, 2 PM, 5 PM, 8 PM
+// New users (new_user_data, movedtoexist not true, not deleted/blocked/disabled, not already in classify/newuseraicall.triggeredprofiles)
+// whose content analytics totaltimespend adds up to more than 2 hours are posted to the EiFlix hot-leads
+// Slack channel (the one eiflixtouchpointslack posts to), then added to triggeredprofiles so they're
+// never posted twice. Users under 2 hours aren't added, so they're checked again on the next run.
+exports.newuseraicall = onSchedule({schedule : "00 11,14,17,20 * * *", region: "asia-south1", timeZone: "Asia/Kolkata", timeoutSeconds: 540},async (context)=>{
+  try {
+    console.log('newuseraicall started');
+    const db = admin.firestore();
+    const triggeredRef = db.collection('classify').doc('newuseraicall');
+    const triggeredSnap = await triggeredRef.get();
+    const triggered = new Set(triggeredSnap.exists ? (triggeredSnap.data().triggeredprofiles || []) : []);
+
+    // Not `where('movedtoexist', '!=', true)`: Firestore leaves out documents that don't have the field,
+    // and most of the users we want don't have it. So read the collection and filter here.
+    // Deleted, blocked and not-enabled accounts are skipped too (same rule as isNotifiableNewUser in communication.js).
+    const usersSnap = await db.collection('new_user_data')
+      .select('name', 'email', 'phonenumber', 'countryCode', 'movedtoexist', 'accountdeleted', 'block', 'enable').get();
+    const candidates = usersSnap.docs.filter((doc) => doc.get('movedtoexist') !== true &&
+      doc.get('accountdeleted') !== true &&
+      doc.get('block') !== true &&
+      doc.get('enable') === true &&
+      !triggered.has(doc.id));
+    console.log('newuseraicall candidates', candidates.length, 'of', usersSnap.size, 'new users');
+
+    const qualified = [];
+    for (const batch of commonService.chunkArray(candidates, 20)) {
+      const totals = await Promise.all(batch.map((doc) =>
+        db.collection('content analytics').where('profileid', '==', doc.id).select('totaltimespend').get()
+          .then((snap) => snap.docs.reduce((sum, d) => sum + (Number(d.get('totaltimespend')) || 0), 0))
+          .catch((error) => {
+            // Skip this profile for this run only; it's checked again next run.
+            console.error('newuseraicall content analytics read failed', doc.id, error.message);
+            return 0;
+          })));
+      batch.forEach((doc, i) => {
+        if (totals[i] > NEW_USER_AI_CALL_MIN_SECONDS) qualified.push(doc);
+      });
+    }
+    console.log('newuseraicall over 2 hours', qualified.length);
+    if (!qualified.length) return;
+
+    const hookDoc = commonService.production === true ? 'eiflixhotleads' : 'slackDevTest';
+    const hookSnap = await db.collection('slack webhookurls').doc(hookDoc).get();
+    const hook = hookSnap.exists ? hookSnap.data() : {};
+    if (!hook.webhookurl) {
+      console.error('newuseraicall: no Slack webhook set up', hookDoc);
+      return;
+    }
+
+    const people = qualified.map((doc) => {
+      const phonenumber = String(doc.get('phonenumber') ?? '').trim();
+      const countrycode = String(doc.get('countryCode') || '+91').replace(/\+/g, '').trim();
+      return { name: doc.get('name'), email: doc.get('email'), phone: phonenumber ? `+${countrycode}${phonenumber}` : '' };
+    });
+    const messages = eiflixTouchpointSlackMessages(people, 'New users for AI call', 'Watched more than 2 hours', NEW_USER_AI_CALL_FIELDS);
+    const chunks = commonService.chunkArray(qualified, TOUCHPOINT_PEOPLE_PER_MESSAGE);
+    // Record each message's profiles only after Slack accepts it: if a post fails, the rest stay
+    // out of triggeredprofiles and go out on the next run.
+    for (let i = 0; i < messages.length; i++) {
+      await axios.post(hook.webhookurl, messages[i]);
+      await triggeredRef.set({ triggeredprofiles: FieldValue.arrayUnion(...chunks[i].map((doc) => doc.id)) }, { merge: true });
+    }
+    console.log('newuseraicall sent', qualified.length, 'profiles to', hookDoc);
+  } catch (error) {
+    console.error('newuseraicall failed', error?.response?.data || error?.message || error);
   }
 })
 
@@ -2416,10 +3001,15 @@ exports.authorizeTvDevice = onCall(
   }
 );
 
-// Discover-page activity → Slack. The web app writes one doc per Discover
-// visit (create = "entered", debounced merges append to `events`). Every new
-// index in `events` becomes its own Slack message; merges that only bump
-// lastactiveat / leftat send nothing.
+// Discover-page activity → Slack. The apps write one doc per Discover visit
+// (create = "entered", debounced merges append to `events`). Every new index
+// in `events` becomes its own Slack message. When `leftat` first appears the
+// person left: how long they stayed, from `durationseconds` (time on screen,
+// saved by the website since 2026-12-17; a visit without it, e.g. from an older
+// app, sends no "left" message). Merges that only bump lastactiveat /
+// durationseconds send nothing. Every message carries the email and phone,
+// because different people's messages mix in the channel.
+// Wording approved 2026-12-17.
 const DISCOVER_SECTION_NAMES = {
   orientation: "Orientation",
   scienceinaction: "The Science In Action",
@@ -2436,16 +3026,48 @@ exports.discoverpagelog = onDocumentWritten("discoverpagelogs/{docid}",async (sn
   try {
     if (!newData) return null; // doc deleted — nothing to report
 
-    const name = newData.name || "Unknown";
-    const email = newData.email || "-";
-    const phonenumber = newData.phonenumber || "-";
-    const who = `*${name}* (${email}, ${phonenumber})`;
+    // Slack reads & < > as its own code.
+    const text = (v) => String(v ?? "").trim()
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    // A bold label, opening `url` when there is one.
+    const bold = (label, url) => /^https?:\/\//i.test(url || "")
+      ? `*<${text(url).replace(/\|/g, "%7C")}|${text(label)}>*`
+      : `*${text(label)}*`;
+    const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+    const guest = newData.usertype === "guest";
+    const name = `*${text((guest && newData.realname) || newData.name) || "Unknown"}*${guest ? " (Guest)" : ""}`;
+    const contact = `📧 ${text(newData.email) || "-"}  |  📞 ${text(newData.phonenumber) || "-"}`;
 
     const messages = [];
 
     // Doc created → the user just entered /discover.
     if (!oldData) {
-      messages.push(`${who} entered the Discover page`);
+      const os = newData.os || "";
+      const type = newData.devicetype || "";
+      const apple = /^(iOS|iPadOS)$/.test(os);
+      const device = type === "desktop"
+        ? `${text(os === "macOS" ? "Mac" : os)} computer`.trim()
+        : type === "tablet"
+          ? (apple ? "iPad" : `${text(os)} tablet`.trim())
+          : type === "mobile"
+            ? (apple ? "iPhone" : `${text(os)} phone`.trim())
+            : "";
+      const where = [
+        newData.platform === "eiflixapp" ? "EiFlix app" : "Website",
+        device,
+        newData.browser === "Other" ? "" : text(newData.browser),
+      ].filter(Boolean).join(", ");
+      let from = "";
+      try {
+        from = guest ? new URL(newData.completeurl).searchParams.get("from") || "" : "";
+      } catch { /* no link to read */ }
+      messages.push([
+        `🟢 ${name} entered the Discover page`,
+        contact,
+        `${type === "desktop" ? "💻" : "📱"} ${where}`,
+        ...(from ? [`🔗 Came from: ${bold(from)}`] : []),
+      ].join("\n"));
     }
 
     // Every index newly appended to `events` gets its own message. The app
@@ -2455,22 +3077,62 @@ exports.discoverpagelog = onDocumentWritten("discoverpagelogs/{docid}",async (sn
     for (let i = oldEvents.length; i < newEvents.length; i++) {
       const event = newEvents[i] || {};
       if (event.type === "buttonclick") {
-        messages.push(`${who} clicked *${event.button || ""}*`);
+        const button = String(event.button || "");
+        // The share card's own buttons: "Share WhatsApp" → "Share on WhatsApp".
+        // Their link is the share text itself, so it is left out.
+        const share = /^Share( (WhatsApp|Telegram|Email|Copy Link))?$/.exec(button);
+        const label = { WhatsApp: "Share on WhatsApp", Telegram: "Share on Telegram", Email: "Share by Email", "Copy Link": "Copy link" };
+        messages.push([
+          share
+            ? `📤 ${name} clicked ${bold(label[share[2]] || "Share")}`
+            : `👆 ${name} clicked ${bold(button || "a button", event.link)}`,
+          contact,
+        ].join("\n"));
       } else if (event.type === "videoplay") {
-        // Embedded link: videoname as the label when present, else the
-        // literal label "videourl" — never the raw URL as text.
-        const label = event.videoname || "videourl";
-        const link = event.videourl ? `<${event.videourl}|${label}>` : label;
         const section = DISCOVER_SECTION_NAMES[event.section] || event.section || "";
-        messages.push(
-          section
-            ? `${who} played ${link} in *${section}* section`
-            : `${who} played ${link}`
-        );
+        // No video name: the section's name carries the link instead.
+        messages.push((event.videoname
+          ? [
+            `▶️ ${name} played ${bold(event.videoname, event.videourl)}`,
+            ...(section ? [`🎬 Section: ${text(section)}`] : []),
+            contact,
+          ]
+          : [
+            section
+              ? `▶️ ${name} played a video in ${bold(section, event.videourl)}`
+              : `▶️ ${name} played ${bold("a video", event.videourl)}`,
+            contact,
+          ]).join("\n"));
       }
     }
 
-    if (messages.length === 0) return null; // lastactiveat / leftat merge only
+    // Left: `leftat` is new in this write, so a later write can't repeat it.
+    const seconds = newData.durationseconds;
+    if (newData.leftat && !oldData?.leftat && Number.isFinite(seconds)) {
+      const total = Math.max(1, Math.round(seconds));
+      const duration = [
+        [Math.floor(total / 3600), "hr"],
+        [Math.floor((total % 3600) / 60), "min"],
+        [total % 60, "sec"],
+      ]
+        .filter(([amount]) => amount > 0)
+        .map(([amount, unit]) => `${amount} ${unit}`)
+        .join(" ");
+      const clicks = newEvents.filter((e) => e?.type === "buttonclick").length;
+      const plays = newEvents.filter((e) => e?.type === "videoplay").length;
+      const did = [
+        ...(clicks ? [count(clicks, "button click", "button clicks")] : []),
+        ...(plays ? [count(plays, "video played", "videos played")] : []),
+      ].join(", ");
+      messages.push([
+        `🔴 ${name} left the Discover page`,
+        `⏱️ Stayed: *${duration}*`,
+        `📋 ${did || "No clicks, no videos played"}`,
+        contact,
+      ].join("\n"));
+    }
+
+    if (messages.length === 0) return null; // only a time was saved
 
     const url = commonService.production
       ? await commonService.getWebhookUrl("eiflixuseractivity")
@@ -2478,14 +3140,9 @@ exports.discoverpagelog = onDocumentWritten("discoverpagelogs/{docid}",async (sn
 
     const webhook = new commonService.IncomingWebhook(url);
 
+    // One at a time keeps their order; no previews under the links.
     for (const message of messages) {
-      await webhook.send(message, (err, header, statusCode, body) => {
-        if (err) {
-          console.error("Error", err);
-        } else {
-          console.log("Message sent", statusCode);
-        }
-      });
+      await webhook.send({ text: message, unfurl_links: false, unfurl_media: false });
     }
     return null;
   } catch (error){
@@ -3481,10 +4138,6 @@ exports.createTvCastGrant = onCall(
     const db = getFirestore();
     const col = db.collection(TV_LOGIN_COLLECTION);
     const now = Date.now();
-
-    // 2. The approver's profile, by email, as approveTvLogin records it.
-    //    Best-effort: a failure logs a warning and stores nulls; the grant
-    //    itself never waits on it (the TV's gate resolves the account again).
     let profileId = null;
     let profileCollection = null;
     try {
@@ -3503,12 +4156,6 @@ exports.createTvCastGrant = onCall(
         `createTvCastGrant: profile lookup failed for uid ${uid}: ${error.message}`
       );
     }
-
-    // 3. The grant: 32 CSPRNG bytes → base64url (43 chars), stored as its
-    //    SHA-256 only — redeemTvLogin's lookup key. Born approved for the
-    //    caller, with every field the three lookups key on present (a null
-    //    userCodeHash can never match a code) and the request kind's whole
-    //    field set, so the Console shows one schema.
     const secret = base64url(crypto.randomBytes(32));
     const secretHash = sha256hex(secret);
     const docRef = col.doc();
@@ -3535,11 +4182,6 @@ exports.createTvCastGrant = onCall(
       throw new HttpsError("internal", "Could not prepare the cast. Please try again.");
     }
 
-    // 4. Best-effort cleanup, the same ONE query createTvLoginRequest runs
-    //    (expiresAt more than an hour past, any kind, limit 20): a phone
-    //    casts far more often than a TV asks for a code, so the sweep has
-    //    to ride on this call too or spent grants would only ever be swept
-    //    by a signed-out TV. Errors are swallowed.
     try {
       const stale = await col
         .where("expiresAt", "<", Timestamp.fromMillis(now - 3600000))
@@ -3567,3 +4209,1196 @@ exports.createTvCastGrant = onCall(
     };
   }
 );
+
+/**
+ * EiFlix touchpoints -> Slack (operator 2026-10-28).
+ *
+ * The EiFlix operations dashboard's "Send to Slack" (Hot Leads Today) writes ONE `eiflixtouchpoints`
+ * document per send:
+ *   { docid, webhookdoc, heading, subheading, people: [{ name, email, phone, journey }], count, sentby,
+ *     senton, status: 'pending' }
+ * `heading` / `subheading` are whatever the screen that opened the dialog shows (e.g. the Hot Leads
+ * side panel's title and caption) — nothing in the Slack message is fixed text, because the same
+ * dialog is used from many screens.
+ * This posts it to the webhook named by `webhookdoc` in `slack webhookurls` — in production only;
+ * anywhere else it goes to `slackDevTest`, like every other Slack function here — and writes the
+ * outcome back onto the same document, which the dashboard is watching:
+ *   status 'sent' (+ channel, messages, webhookused) | 'failed' (+ error), processedon.
+ * The webhook URL stays server-side. Each person is a label | value block (Name / Email / Phone /
+ * Journey), easy to read and copy; 48 people per message (Slack caps a message at 50 blocks).
+ */
+exports.eiflixtouchpointslack = onDocumentCreated("eiflixtouchpoints/{docid}", async (event) => {
+  const snap = event.data;
+  if (!snap) return;
+  const data = snap.data() || {};
+  if (data.status && data.status !== 'pending') return;
+  const finish = (fields) => snap.ref.update({ ...fields, processedon: FieldValue.serverTimestamp() });
+
+  const people = Array.isArray(data.people) ? data.people : [];
+  if (!people.length) return finish({ status: 'failed', error: 'Nobody to send' });
+
+  const hookDoc = commonService.production === true ? (data.webhookdoc || 'eiflixhotleads') : 'slackDevTest';
+  try {
+    const hookSnap = await admin.firestore().collection('slack webhookurls').doc(hookDoc).get();
+    const hook = hookSnap.exists ? hookSnap.data() : {};
+    if (!hook.webhookurl) return finish({ status: 'failed', error: `No Slack webhook set up (${hookDoc})` });
+
+    const messages = eiflixTouchpointSlackMessages(people, data.heading, data.subheading);
+    for (const message of messages) await axios.post(hook.webhookurl, message);
+    return finish({ status: 'sent', channel: hook.channel || '', messages: messages.length, webhookused: hookDoc });
+  } catch (err) {
+    const detail = err?.response?.data || err?.message || String(err);
+    console.log('[eiflixtouchpointslack] failed', docidOf(event), detail);
+    return finish({ status: 'failed', error: String(detail).slice(0, 300) });
+  }
+});
+
+function docidOf(event) {
+  return event?.params?.docid || '';
+}
+
+const TOUCHPOINT_FIELDS = [['Name', 'name'], ['Email', 'email'], ['Phone', 'phone'], ['Journey', 'journey']];
+const TOUCHPOINT_PEOPLE_PER_MESSAGE = 48;
+const slackEsc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/**
+ * The Slack payloads for one touchpoint send — pure, so it can be checked without Slack.
+ * The caller's heading, the summary (subheading · head-count) in bold, then one block per person laid
+ * out as two columns, label | value, one field per row:
+ *   Name     Manoj Mm
+ *   Email    mmmanoj@gmail.com
+ *   Phone    +91 9980581119
+ *   Journey  CPM upgrade
+ * (section fields fill left-to-right, so alternating label/value gives exactly that). Nothing in the
+ * message is fixed text. 48 people per message: header + summary + 48 sections = Slack's 50-block cap.
+ * `fields` picks the rows per person (default Name / Email / Phone / Journey).
+ */
+function eiflixTouchpointSlackMessages(people, heading, subheading, fields = TOUCHPOINT_FIELDS) {
+  const chunks = commonService.chunkArray(people, TOUCHPOINT_PEOPLE_PER_MESSAGE);
+  const total = `${people.length} ${people.length === 1 ? 'person' : 'people'}`;
+  const sub = String(subheading ?? '').trim();
+  const summary = sub ? `${sub} · ${total}` : total;
+  return chunks.map((chunk, i) => {
+    const title = `${String(heading ?? '').trim() || 'Touchpoint'}${chunks.length > 1 ? ` (${i + 1}/${chunks.length})` : ''}`;
+    return {
+      text: `${title} — ${summary}`,
+      blocks: [
+        { type: 'header', text: { type: 'plain_text', text: title.slice(0, 150), emoji: true } },
+        { type: 'section', text: { type: 'mrkdwn', text: `*${slackEsc(summary)}*` } },
+        ...chunk.map((p) => ({
+          type: 'section',
+          fields: fields.flatMap(([label, key]) => [
+            { type: 'mrkdwn', text: `*${label}*` },
+            { type: 'mrkdwn', text: slackEsc(String(p[key] ?? '').trim()) || '—' },
+          ]),
+        })),
+      ],
+    };
+  });
+}
+exports.eiflixTouchpointSlackMessages = eiflixTouchpointSlackMessages;
+
+// ── Zoom-call recording popup ─────────────────────────────────────────────
+//
+// A completed zoom call's recording can show a popup at a set second: the
+// call's set in `workshopconfiguration.challenges[]` carries `showpopup`,
+// `showpopupat` (seconds into the recording) and `popup` {title, description,
+// buttonname, link, ...}. The app shows it and opens `popup.link` when the
+// button is tapped, then calls `claimWorkshopCallPopup`. The FIRST tap marks
+// the call claimed in the person's own copy of the workshop — `claimed: true`
+// on that zoomcall set in `participant workshop/{id}.challenges[]` — and sends
+// the popup's messages; any later tap finds it claimed and sends nothing.
+// Send results are not stored (Cloud Functions logs only; the email's
+// `email archive` row says whether Postmark sent it).
+//
+// The app only says WHICH call was claimed. What is sent, and to whom, is read
+// here from the workshop and the profile, so the WATI key never leaves the
+// server and nobody can send their own text or pick another number/address.
+//
+// Channels (CALL_POPUP_CHANNELS), each sent when the popup sets it up:
+//  - whatsapp: `popup.watitemplate` + `popup.watimessage`, sent to WATI here.
+//  - email: `popup.emailtemplate` (an `email templates` doc id) +
+//    `popup.emailmessage`, handed to the `email archive` sender
+//    (communication.sendBatchEmailTest sends it through Postmark).
+//
+// Offer "Enable send message" (same function): an `offer` activity in a set's
+// `challenges[]` carries `sendmessage` (bool) and `offermessage` {watitemplate,
+// watimessage, emailtemplate, emailmessage} — the popup's four channel keys.
+// The app calls with `activityChallengeId` (the offer) next to `challengeId`
+// (its set) when the person taps the offer. Once per person = `claimed: true`
+// on the offer activity in their own copy (claimActivityOnce). Unlike the
+// popup, nothing is claimed while the toggle is off or no channel is set up.
+// Without `activityChallengeId` the call is the popup's, as before.
+//
+// Video popup (same function): a `video` activity in a set's `challenges[]`
+// carries the zoom call's three keys (`showpopup`, `showpopupat`, `popup`),
+// with the same channels. The app calls as for an offer: `activityChallengeId`
+// = the video, `challengeId` = its set. It is claimed and sent as the zoom
+// call's popup is, with `claimed: true` on the video activity in the person's
+// own copy. Whether the id is an offer or a video is read from the live
+// workshop, never taken from the app.
+
+/** Platforms the app may report (kept on the email's archive row); anything else is ''. */
+const CALL_POPUP_PLATFORMS = ["eiflixweb", "eiflixapp"];
+
+/** WATI's label for these sends. */
+const CALL_POPUP_WATI_BROADCAST = "Workshop Call Popup";
+
+/** The popup email's Postmark tag (`broadcastname`). Its sender: workshopEmailFrom. */
+const CALL_POPUP_EMAIL_BROADCAST = "Workshop Call Popup";
+
+/**
+ * The sender of an automatic workshop email (enrolment, call / video / offer popup) comes
+ * from its template's Postmark server: a template on the EiFlix Workshop server
+ * (POSTMARK_STARLABS_V6) is sent from EiFlix, anything else from StarLabs (operator
+ * 2026-12-19). Only the address is set here: Postmark adds the display name and the
+ * Reply-To saved on that sender ("Team EiFlix", replies to eiflix@antanoharini.com).
+ * Emails sent by hand keep the From picked on StarLabs' Send screen.
+ */
+const WORKSHOP_EMAIL_FROM = "starlabs@excellenceinstallation.com";
+const WORKSHOP_EMAIL_FROM_BY_SERVER = Object.freeze({
+  POSTMARK_STARLABS_V6: "eiflix@antanoharini.com",
+});
+function workshopEmailFrom(templateDoc) {
+  const server = String((templateDoc && templateDoc.servername) || "").trim();
+  return Object.prototype.hasOwnProperty.call(WORKSHOP_EMAIL_FROM_BY_SERVER, server)
+    ? WORKSHOP_EMAIL_FROM_BY_SERVER[server]
+    : WORKSHOP_EMAIL_FROM;
+}
+
+/**
+ * What a send is, so call, video and offer sends can be told apart: `log` starts the
+ * Cloud Functions log lines, `watiBroadcast` is WATI's label, `emailBroadcast`
+ * the email's Postmark tag (`broadcastname`), `archiveType` the `email archive`
+ * row's `type`. The senders default to the popup's.
+ */
+const CALL_POPUP_KIND = {
+  log: "claimWorkshopCallPopup:",
+  watiBroadcast: CALL_POPUP_WATI_BROADCAST,
+  emailBroadcast: CALL_POPUP_EMAIL_BROADCAST,
+  archiveType: "workshopcallpopup",
+};
+const VIDEO_POPUP_KIND = {
+  log: "claimWorkshopCallPopup: video",
+  watiBroadcast: "Workshop Video Popup",
+  emailBroadcast: "Workshop Video Popup",
+  archiveType: "workshopvideopopup",
+};
+const OFFER_MESSAGE_KIND = {
+  log: "claimWorkshopCallPopup: offer",
+  watiBroadcast: "Workshop Offer Message",
+  emailBroadcast: "Workshop Offer Message",
+  archiveType: "workshopoffermessage",
+};
+
+
+/**
+ * Whether the signed-in caller ([auth] of the onCall request) is the owner of
+ * [profile] (a `profile_data` / `new_user_data` doc). The profile → uid bridge
+ * is `user_ref`, then `firebaseuserref`, then `uid`; the apps themselves find
+ * the profile by the sign-in email, so a matching email counts too.
+ */
+function callerOwnsProfile(auth, profile) {
+  if (!auth || !auth.uid || !profile) {
+    return false;
+  }
+  const uid = auth.uid;
+  for (const key of ["user_ref", "firebaseuserref"]) {
+    const ref = profile[key];
+    if (ref && typeof ref === "object" && ref.id === uid) {
+      return true;
+    }
+    if (typeof ref === "string" && ref.split("/").pop() === uid) {
+      return true;
+    }
+  }
+  if (profile.uid === uid) {
+    return true;
+  }
+  const tokenEmail = String((auth.token && auth.token.email) || "").trim().toLowerCase();
+  const profileEmail = String(profile.email || "").trim().toLowerCase();
+  return tokenEmail !== "" && tokenEmail === profileEmail;
+}
+
+/**
+ * The WhatsApp number for [profile] with its country code (digits only, as
+ * WATI wants it), or null when there is no number.
+ * `number` (profile_data) else `phonenumber` (new_user_data); `countrycode`
+ * else `countryCode`, else +91 like the ads sender (resolveEiflixAdsContacts).
+ * A number written with a leading + is already complete, and so is a long one
+ * that already starts with the country code.
+ */
+function callPopupWhatsAppNumber(profile) {
+  const raw = String((profile && (profile.number ?? profile.phonenumber)) ?? "").trim();
+  const digits = raw.replace(/\D/g, "");
+  if (!digits) {
+    return null;
+  }
+  if (raw.startsWith("+")) {
+    return digits;
+  }
+  const code = String(profile.countrycode || profile.countryCode || "+91").replace(/\D/g, "") || "91";
+  if (digits.length > 10 && digits.startsWith(code)) {
+    return digits;
+  }
+  return code + digits;
+}
+
+/**
+ * WATI template parameters from the popup's `watimessage` map (template slot
+ * → value). `{{name}}` becomes [name]; every other value is sent exactly as
+ * written, only made WhatsApp-safe by watiTemplateValue (no line breaks).
+ * No map (a template without variables) → no parameters.
+ */
+function callPopupWhatsAppParameters(watimessage, name) {
+  const person = String(name ?? "").trim();
+  const slots = watimessage && typeof watimessage === "object" && !Array.isArray(watimessage) ? watimessage : {};
+  return Object.entries(slots).map(([slot, value]) => ({
+    name: slot,
+    value: watiTemplateValue(String(value ?? "").replace(/\{\{\s*name\s*\}\}/gi, person)),
+  }));
+}
+
+/** Mustache path segments that must never become object keys. */
+const CALL_POPUP_UNSAFE_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
+/**
+ * The Postmark TemplateModel from the popup's `emailmessage` map (template
+ * variable → value), filled like WhatsApp: `{{name}}` becomes [name]; every
+ * other value is sent exactly as written. A dotted variable (`person.name`)
+ * is nested (`{person: {name}}`), which is how Postmark looks it up; a name
+ * that clashes with one already set (`a` and `a.b`) keeps the first.
+ * No map (a template without variables) → an empty model.
+ */
+function callPopupEmailModel(emailmessage, name) {
+  const person = String(name ?? "").trim();
+  const slots = emailmessage && typeof emailmessage === "object" && !Array.isArray(emailmessage) ? emailmessage : {};
+  const model = {};
+  for (const [variable, value] of Object.entries(slots)) {
+    const path = String(variable).split(".").map((part) => part.trim());
+    if (path.some((part) => part === "" || CALL_POPUP_UNSAFE_KEYS.has(part))) {
+      continue;
+    }
+    let node = model;
+    let clash = false;
+    for (const part of path.slice(0, -1)) {
+      if (!Object.prototype.hasOwnProperty.call(node, part)) {
+        node[part] = {};
+      } else if (typeof node[part] !== "object") {
+        clash = true;
+        break;
+      }
+      node = node[part];
+    }
+    const last = path[path.length - 1];
+    if (clash || Object.prototype.hasOwnProperty.call(node, last)) {
+      continue;
+    }
+    node[last] = String(value ?? "").replace(/\{\{\s*name\s*\}\}/gi, person);
+  }
+  return model;
+}
+
+/**
+ * Whether an `email templates` doc can be sent as it stands — the rule the
+ * StarLabs picker uses, and the StarLabs email composer's (`templatevalidated`
+ * true, `templatestatus` not 'rejected'): `active`, Postmark-`approved`, and
+ * not edited since (an edit sets `templatevalidated` false until it is
+ * approved again; until then Postmark still has the old alias/server/body).
+ */
+function callPopupEmailTemplateReady(t) {
+  return !!t && t.active === true && t.postmarkstatus === "approved" &&
+    t.templatevalidated === true && t.templatestatus !== "rejected";
+}
+
+/**
+ * The template's own attachments, as the StarLabs composer copies them into
+ * the archive row: `attachments` as stored ({name, url, type, size}) and
+ * `postmarkAttachments` in Postmark's shape, which the archive sender fetches
+ * and encodes (buildPostmarkAttachmentsFromUrls). Entries with no name or url
+ * are left out.
+ */
+function callPopupEmailAttachments(t) {
+  const list = (Array.isArray(t && t.attachments) ? t.attachments : []).filter(
+    (a) => a && typeof a === "object" && a.name && a.url
+  );
+  return {
+    attachments: list,
+    postmarkAttachments: list.map((a) => ({
+      Name: a.name,
+      ContentType: a.type || "application/octet-stream",
+      ContentUrl: a.url,
+      ContentSize: a.size || 0,
+    })),
+  };
+}
+
+/**
+ * Hands the popup's (or offer's) email, [ctx.message], to the `email archive`
+ * sender: one archive row for
+ * this person, in the same shape as the StarLabs composer and
+ * commonService.createEmailArchiveDocument write (written here so a missing
+ * or unready template is reported, not just logged). The template must pass
+ * callPopupEmailTemplateReady; its attachments go with it. Delivery hold as
+ * for WhatsApp (fails CLOSED); the archive sender checks it again before
+ * sending. Tag and `type` come from [ctx.kind] (default: the popup's).
+ */
+async function sendCallPopupEmail(ctx) {
+  const kind = ctx.kind || CALL_POPUP_KIND;
+  const template = String(ctx.message.emailtemplate || "").trim();
+  const heldIds = await commonService.getDeliveryHeldProfileIds();
+  if (heldIds.has(String(ctx.profileId))) {
+    return { status: "onhold", template };
+  }
+  const email = String((ctx.profile && ctx.profile.email) || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { status: "noemail", template };
+  }
+  const templateSnap = await ctx.db.collection("email templates").doc(template).get();
+  const templateDoc = (templateSnap.exists && templateSnap.data()) || null;
+  if (!templateDoc) {
+    return { status: "failed", template, error: "Email template not found." };
+  }
+  if (!callPopupEmailTemplateReady(templateDoc)) {
+    return { status: "failed", template, error: "Email template is not active, approved and validated." };
+  }
+  const archiveRef = ctx.db.collection("email archive").doc();
+  await archiveRef.set({
+    docid: archiveRef.id,
+    body: templateDoc.htmlbody ?? null,
+    broadcastname: kind.emailBroadcast,
+    createdby: "automated",
+    datamodel: callPopupEmailModel(ctx.message.emailmessage, ctx.profile.name),
+    ...callPopupEmailAttachments(templateDoc),
+    date: new Date(),
+    emailid: [email],
+    emailmap: [{ [email]: ctx.profileId }],
+    fileUrl: "",
+    from: workshopEmailFrom(templateDoc),
+    notes: "",
+    postmarktemplateid: templateDoc.postmarktemplateid || null,
+    profileid: [ctx.profileId],
+    sent: [],
+    status: "send",
+    servername: templateDoc.servername || null,
+    subject: templateDoc.subject ?? null,
+    templatedocid: templateDoc.docid || templateSnap.id,
+    templateid: templateDoc.templateid || templateDoc.templatealias || null,
+    variableoption: "automated",
+    type: kind.archiveType,
+    metadata: {
+      participantworkshopid: ctx.participantRef.id,
+      challengeid: ctx.challengeId,
+      ...(ctx.activityChallengeId ? { activitychallengeid: ctx.activityChallengeId } : {}),
+      platform: ctx.platform,
+    },
+  });
+  return { status: "queued", template, archiveid: archiveRef.id };
+}
+
+/**
+ * Sends the popup's (or offer's) WhatsApp template, from [ctx.message], to the
+ * participant, labelled with [ctx.kind]'s broadcast (default: the popup's).
+ * Delivery hold is
+ * the system-wide rule (commonService.getDeliveryHeldProfileIds: a true
+ * `deliveryonhold` on the profile_data OR the new_user_data doc) and fails
+ * CLOSED: a hold that can't be read throws, so nothing is sent or marked.
+ */
+async function sendCallPopupWhatsApp(ctx) {
+  const kind = ctx.kind || CALL_POPUP_KIND;
+  const template = String(ctx.message.watitemplate || "").trim();
+  const heldIds = await commonService.getDeliveryHeldProfileIds();
+  if (heldIds.has(String(ctx.profileId))) {
+    return { status: "onhold", template };
+  }
+  const phone = callPopupWhatsAppNumber(ctx.profile);
+  if (!phone) {
+    return { status: "nonumber", template };
+  }
+  const watiSnap = await ctx.db.collection("classify").doc("eventwati").get();
+  const wati = (watiSnap.exists && watiSnap.data()) || {};
+  if (!wati.apikey || !wati.serverid) {
+    throw new Error("classify/eventwati has no apikey/serverid");
+  }
+  const response = await axios.post(
+    `https://live-mt-server.wati.io/${wati.serverid}/api/v1/sendTemplateMessage?whatsappNumber=${phone}`,
+    {
+      template_name: template,
+      broadcast_name: kind.watiBroadcast,
+      parameters: callPopupWhatsAppParameters(ctx.message.watimessage, ctx.profile.name),
+    },
+    {
+      headers: { Authorization: `Bearer ${wati.apikey}`, "Content-Type": "application/json" },
+      timeout: 20000,
+    }
+  );
+  const body = response.data || {};
+  if (body.result === false || body.validWhatsAppNumber === false) {
+    return { status: "failed", template, error: String(body.info || body.message || "WATI refused the message").slice(0, 300) };
+  }
+  return { status: "sent", template };
+}
+
+/**
+ * The popup's message channels (an offer's `offermessage` uses the same keys).
+ * `configured(popup)` says whether the CMS set
+ * the channel up; `send(ctx)` sends it and returns {status, ...}: `sent`
+ * (WhatsApp: WATI took it), `queued` (email: handed to the archive sender),
+ * or why not (`onhold`, `nonumber`, `noemail`, `failed`).
+ */
+const CALL_POPUP_CHANNELS = {
+  whatsapp: {
+    // A template is enough: one with no variables is sent with no parameters.
+    configured: (popup) => String(popup.watitemplate || "").trim() !== "",
+    send: sendCallPopupWhatsApp,
+  },
+  email: {
+    // The template's doc id; ids never contain "/" (it would be a path).
+    configured: (popup) => {
+      const id = String(popup.emailtemplate || "").trim();
+      return id !== "" && !id.includes("/");
+    },
+    send: sendCallPopupEmail,
+  },
+};
+
+/**
+ * Marks call [ctx.challengeId] claimed in the person's own copy of the
+ * workshop: `claimed: true` on that zoomcall set in
+ * `participant workshop/{id}.challenges[]`. In a transaction, so two quick
+ * taps can't both claim it. Firestore can't update one array element, so the
+ * array is written back whole from the transaction's fresh read, every other
+ * set and key as it was. Returns `claimed` (this tap), `alreadyclaimed`, or
+ * `nocall` (the copy has no such call — nothing is sent then).
+ */
+async function claimCallPopupOnce(ctx) {
+  return ctx.db.runTransaction(async (tx) => {
+    const snap = await tx.get(ctx.participantRef);
+    const sets = snap.exists && Array.isArray(snap.get("challenges")) ? snap.get("challenges") : [];
+    const index = sets.findIndex(
+      (set) => set && typeof set === "object" && set.challengeid === ctx.challengeId && set.type === "zoomcall"
+    );
+    if (index < 0) {
+      return "nocall";
+    }
+    if (sets[index].claimed === true) {
+      return "alreadyclaimed";
+    }
+    const next = sets.slice();
+    next[index] = { ...sets[index], claimed: true };
+    tx.update(ctx.participantRef, { challenges: next });
+    return "claimed";
+  });
+}
+
+/**
+ * Sends one channel; returns its status for the log and the reply. Nothing is
+ * stored: the claim is already made, so a failure is not tried again. Log
+ * lines start with [ctx.kind]'s `log` (default: the popup's).
+ */
+async function sendCallPopupChannel(ctx, channel, send) {
+  const kind = ctx.kind || CALL_POPUP_KIND;
+  try {
+    const outcome = await send(ctx);
+    if (outcome.status !== "sent" && outcome.status !== "queued") {
+      console.warn(`${kind.log} ${channel} not sent`, outcome);
+    }
+    return outcome.status;
+  } catch (error) {
+    const detail = (error && error.response && error.response.data) || (error && error.message) || String(error);
+    console.error(`${kind.log} ${channel} send failed`, detail);
+    return "failed";
+  }
+}
+
+/**
+ * Sends every channel [ctx.message] sets up, in CALL_POPUP_CHANNELS order
+ * (WhatsApp, then email), after this tap's claim: `result[channel]` = its
+ * send status, or `notconfigured`.
+ */
+async function sendClaimedChannels(ctx, result) {
+  for (const [channel, { configured, send }] of Object.entries(CALL_POPUP_CHANNELS)) {
+    result[channel] = configured(ctx.message) ? await sendCallPopupChannel(ctx, channel, send) : "notconfigured";
+  }
+  return result;
+}
+
+/** The `popup` map of [holder] (a zoomcall set or a video activity) while its "Show popup" is on, else null. */
+function shownPopup(holder) {
+  const popup = holder && holder.showpopup === true ? holder.popup : null;
+  return popup && typeof popup === "object" ? popup : null;
+}
+
+/**
+ * The popup path: zoomcall set [ctx.challengeId] in the live config
+ * [workshop]. Popup off, or not a zoom call → `notconfigured` and nothing
+ * claimed; otherwise claimCallPopupOnce, then the popup's channels on the
+ * first tap.
+ */
+async function claimCallPopup(ctx, workshop) {
+  const call = (Array.isArray(workshop.challenges) ? workshop.challenges : []).find(
+    (set) => set && set.challengeid === ctx.challengeId && set.type === "zoomcall"
+  );
+  const popup = shownPopup(call);
+  if (!popup) {
+    return { status: "notconfigured" };
+  }
+  const popupCtx = { ...ctx, message: popup, kind: CALL_POPUP_KIND };
+  const result = { status: await claimCallPopupOnce(popupCtx) };
+  if (result.status === "claimed") {
+    await sendClaimedChannels(popupCtx, result);
+  }
+  return result;
+}
+
+/**
+ * The offer / video activity id the app sent ([value] = `activityChallengeId`),
+ * checked like `challengeId`. "" when it sent none (absent, null or blank):
+ * that call is the zoom call popup's.
+ */
+function sentActivityChallengeId(value) {
+  if (value === undefined || value === null || (typeof value === "string" && value.trim() === "")) {
+    return "";
+  }
+  const id = requireString(value, "activityChallengeId");
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) {
+    throw new HttpsError("invalid-argument", "Bad id.");
+  }
+  return id;
+}
+
+/**
+ * Where the [type] ('offer' / 'video') activity [activityId] of set [setId]
+ * sits in [sets] (a workshop's `challenges[]`): the first set with that
+ * `challengeid` that has a `challenges` array, then the first activity in it
+ * with that `challengeid` and type. {setIndex, activityIndex, activity}, or
+ * null. The same rule for the live config and the person's copy.
+ */
+function findActivity(sets, setId, activityId, type) {
+  const list = Array.isArray(sets) ? sets : [];
+  const setIndex = list.findIndex(
+    (set) => set && typeof set === "object" && set.challengeid === setId && Array.isArray(set.challenges)
+  );
+  if (setIndex < 0) {
+    return null;
+  }
+  const activityIndex = list[setIndex].challenges.findIndex(
+    (act) => act && typeof act === "object" && act.challengeid === activityId && act.type === type
+  );
+  return activityIndex < 0 ? null : { setIndex, activityIndex, activity: list[setIndex].challenges[activityIndex] };
+}
+
+/**
+ * The live config's say on an offer ([found] by findActivity), before
+ * anything is claimed: {message} (its `offermessage`) when "Enable send
+ * message" is on and a channel is set up; otherwise {status}: `nooffer`,
+ * `disabled` (`sendmessage` is not the bool true) or `notconfigured` (no
+ * `offermessage` map, or no channel in it). Nobody is claimed for these, so a
+ * tap before the setup is finished still gets the message once it is.
+ */
+function offerMessageFromConfig(found) {
+  if (!found) {
+    return { status: "nooffer" };
+  }
+  if (found.activity.sendmessage !== true) {
+    return { status: "disabled" };
+  }
+  const message = found.activity.offermessage;
+  const isMap = !!message && typeof message === "object" && !Array.isArray(message);
+  if (!isMap || !Object.values(CALL_POPUP_CHANNELS).some(({ configured }) => configured(message))) {
+    return { status: "notconfigured" };
+  }
+  return { message };
+}
+
+/**
+ * Marks the [type] ('offer' / 'video') activity [ctx.activityChallengeId] of
+ * set [ctx.challengeId] claimed in the person's own copy: `claimed: true` on
+ * that activity, inside its set's `challenges[]`, in
+ * `participant workshop/{id}.challenges[]`. In a
+ * transaction from a fresh read, so two quick taps can't both claim it. Both
+ * arrays are written back whole, every other set, activity and key as it
+ * was. Returns `claimed` (this tap), `alreadyclaimed`, or `nooffer` /
+ * `novideo` (the copy has no such activity — nothing is sent then).
+ */
+async function claimActivityOnce(ctx, type) {
+  return ctx.db.runTransaction(async (tx) => {
+    const snap = await tx.get(ctx.participantRef);
+    const sets = snap.exists && Array.isArray(snap.get("challenges")) ? snap.get("challenges") : [];
+    const found = findActivity(sets, ctx.challengeId, ctx.activityChallengeId, type);
+    if (!found) {
+      return `no${type}`;
+    }
+    if (found.activity.claimed === true) {
+      return "alreadyclaimed";
+    }
+    const activities = sets[found.setIndex].challenges.slice();
+    activities[found.activityIndex] = { ...found.activity, claimed: true };
+    const next = sets.slice();
+    next[found.setIndex] = { ...sets[found.setIndex], challenges: activities };
+    tx.update(ctx.participantRef, { challenges: next });
+    return "claimed";
+  });
+}
+
+/**
+ * The offer path: offer [ctx.activityChallengeId] of set [ctx.challengeId] as
+ * the live config [workshop] has it (never the app's word or the person's
+ * copy). Not ready (offerMessageFromConfig) → that status, nothing written.
+ * Otherwise claimActivityOnce, then the offer's channels on the first
+ * tap, sent as "Workshop Offer Message".
+ */
+async function claimOfferMessage(ctx, workshop) {
+  const found = findActivity(workshop.challenges, ctx.challengeId, ctx.activityChallengeId, "offer");
+  const config = offerMessageFromConfig(found);
+  if (!config.message) {
+    return { status: config.status };
+  }
+  const offerCtx = { ...ctx, message: config.message, kind: OFFER_MESSAGE_KIND };
+  const result = { status: await claimActivityOnce(offerCtx, "offer") };
+  if (result.status === "claimed") {
+    await sendClaimedChannels(offerCtx, result);
+  }
+  return result;
+}
+
+/**
+ * The video popup path: [video] is the activity [ctx.activityChallengeId] as
+ * the live config has it. The same rules as claimCallPopup: popup off →
+ * `notconfigured` and nothing claimed; otherwise claimActivityOnce, then the
+ * popup's channels on the first tap, sent as "Workshop Video Popup".
+ */
+async function claimVideoPopup(ctx, video) {
+  const popup = shownPopup(video);
+  if (!popup) {
+    return { status: "notconfigured" };
+  }
+  const popupCtx = { ...ctx, message: popup, kind: VIDEO_POPUP_KIND };
+  const result = { status: await claimActivityOnce(popupCtx, "video") };
+  if (result.status === "claimed") {
+    await sendClaimedChannels(popupCtx, result);
+  }
+  return result;
+}
+
+/**
+ * The participant tapped the zoom-call recording popup's button, or (with
+ * `activityChallengeId`) a video popup's button or an offer whose "Enable send
+ * message" is on.
+ * Input:  { participantWorkshopId, challengeId, activityChallengeId?, platform? }
+ *         — for a video or an offer, `challengeId` is its set's id.
+ * Output: { status: "claimed", whatsapp?: ..., email?: ... } on the first tap
+ *         (each channel's send status, or "notconfigured"); otherwise
+ *         popup: { status: "alreadyclaimed" | "nocall" | "notconfigured" },
+ *         video: { status: "alreadyclaimed" | "novideo" | "notconfigured" },
+ *         offer: { status: "alreadyclaimed" | "nooffer" | "disabled" | "notconfigured" }.
+ */
+exports.claimWorkshopCallPopup = onCall({ region: "us-central1" }, async (request) => {
+  requireAuth(request);
+  const data = request.data || {};
+  const participantWorkshopId = requireString(data.participantWorkshopId, "participantWorkshopId");
+  const challengeId = requireString(data.challengeId, "challengeId");
+  if (!/^[A-Za-z0-9_-]+$/.test(challengeId) || participantWorkshopId.includes("/")) {
+    throw new HttpsError("invalid-argument", "Bad id.");
+  }
+  const activityChallengeId = sentActivityChallengeId(data.activityChallengeId);
+  const platform = CALL_POPUP_PLATFORMS.includes(data.platform) ? data.platform : "";
+
+  const db = admin.firestore();
+  const participantRef = db.collection("participant workshop").doc(participantWorkshopId);
+  const participantSnap = await participantRef.get();
+  if (!participantSnap.exists) {
+    throw new HttpsError("not-found", "Workshop not found.");
+  }
+  const participant = participantSnap.data() || {};
+  const profileId = String(participant.profileid || "");
+  const profile = await getProfileData(profileId);
+  if (!callerOwnsProfile(request.auth, profile)) {
+    throw new HttpsError("permission-denied", "This is not your workshop.");
+  }
+
+  const workshopRef = participant.workshopref;
+  const workshopSnap = workshopRef && typeof workshopRef.get === "function" ? await workshopRef.get() : null;
+  const workshop = (workshopSnap && workshopSnap.exists && workshopSnap.data()) || {};
+
+  const ctx = { db, participantRef, challengeId, profileId, profile, platform };
+  const video = activityChallengeId
+    ? findActivity(workshop.challenges, challengeId, activityChallengeId, "video")
+    : null;
+  let result;
+  let target;
+  if (video) {
+    result = await claimVideoPopup({ ...ctx, activityChallengeId }, video.activity);
+    target = `video ${challengeId}/${activityChallengeId}`;
+  } else if (activityChallengeId) {
+    result = await claimOfferMessage({ ...ctx, activityChallengeId }, workshop);
+    target = `offer ${challengeId}/${activityChallengeId}`;
+  } else {
+    result = await claimCallPopup(ctx, workshop);
+    target = `call ${challengeId}`;
+  }
+  console.log(
+    `claimWorkshopCallPopup: profile ${profileId} workshop ${workshopSnap ? workshopSnap.id : "?"} ` +
+      `${target} → ${JSON.stringify(result)}`
+  );
+  return result;
+});
+exports.callerOwnsProfile = callerOwnsProfile;
+exports.callPopupWhatsAppNumber = callPopupWhatsAppNumber;
+exports.callPopupWhatsAppParameters = callPopupWhatsAppParameters;
+exports.callPopupEmailModel = callPopupEmailModel;
+exports.callPopupEmailTemplateReady = callPopupEmailTemplateReady;
+exports.callPopupEmailAttachments = callPopupEmailAttachments;
+
+// ── Enrolment email: the template chosen in Settings → Mail template ──────
+//
+// StarLabs' workshop editor, Settings → Mail template → "Email template", saves
+// `workshopsettings/{workshop id}.mail` = { templateid: <email templates doc id>,
+// emailData: { <variable>: {type: 'name'|'workshopname'|'workshopurl'} |
+// {type: 'static', value} } }. workshopenrolledwatti sends THAT template to each
+// person who enrols. No template chosen → no enrolment email (operator
+// 2026-12-10, "Send no email"); the old fixed templates and the workshop's
+// mailTemplate subject/description/liveCallText are no longer used.
+
+const ENROL_EMAIL_BROADCAST = "Workshop Enrolled";
+
+/**
+ * The Postmark TemplateModel from the workshop's saved `emailData`: each
+ * variable's source → its value ('name' → the person's name, 'workshopname' →
+ * the workshop's title, 'workshopurl' → its link, 'static' → the typed text).
+ * An unknown or malformed source is left out. Nested and {{name}}-filled by
+ * callPopupEmailModel, so a dotted variable (`person.name`) works as for the
+ * popup, and `{{name}}` typed into a static text becomes the person's name.
+ */
+function enrolmentEmailModel(emailData, values) {
+  const data = emailData && typeof emailData === "object" && !Array.isArray(emailData) ? emailData : {};
+  const v = values || {};
+  const flat = {};
+  for (const [variable, source] of Object.entries(data)) {
+    const type = source && typeof source === "object" ? source.type : null;
+    if (type === "name") {
+      flat[variable] = String(v.name ?? "");
+    } else if (type === "workshopname") {
+      flat[variable] = String(v.workshopname ?? "");
+    } else if (type === "workshopurl") {
+      flat[variable] = String(v.workshopurl ?? "");
+    } else if (type === "static") {
+      flat[variable] = String(source.value ?? "");
+    }
+  }
+  return callPopupEmailModel(flat, v.name);
+}
+
+/**
+ * Queues the enrolment email for one person with the template chosen for the
+ * workshop: one `email archive` row, the same shape the zoom popup's email
+ * writes (sendCallPopupEmail), which the archive sender sends through Postmark
+ * and which it skips for a delivery-held profile. Returns {status, ...}:
+ *  - `notchosen`: the workshop has no template chosen → no email;
+ *  - `noemail`: the person has no usable email address;
+ *  - `failed`: the chosen template is gone, or not active + approved +
+ *    validated (callPopupEmailTemplateReady) → no email;
+ *  - `queued`: the archive row was written.
+ */
+async function queueEnrolmentEmail({ db, workshopId, profile, profileId, enrolledId, workshopName, workshopurl }) {
+  if (!workshopId || String(workshopId).includes("/")) {
+    return { status: "notchosen" };
+  }
+  const settingsSnap = await db.collection("workshopsettings").doc(String(workshopId)).get();
+  const mail = settingsSnap.exists ? (settingsSnap.data() || {}).mail : null;
+  const template = String((mail && typeof mail === "object" && mail.templateid) || "").trim();
+  if (!template || template.includes("/")) {
+    return { status: "notchosen" };
+  }
+  const email = String((profile && profile.email) || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { status: "noemail", template };
+  }
+  const templateSnap = await db.collection("email templates").doc(template).get();
+  const templateDoc = (templateSnap.exists && templateSnap.data()) || null;
+  if (!templateDoc) {
+    return { status: "failed", template, error: "Email template not found." };
+  }
+  if (!callPopupEmailTemplateReady(templateDoc)) {
+    return { status: "failed", template, error: "Email template is not active, approved and validated." };
+  }
+  const archiveRef = db.collection("email archive").doc();
+  await archiveRef.set({
+    docid: archiveRef.id,
+    body: templateDoc.htmlbody ?? null,
+    broadcastname: ENROL_EMAIL_BROADCAST,
+    createdby: "automated",
+    datamodel: enrolmentEmailModel(mail.emailData, {
+      name: profile.name,
+      workshopname: workshopName,
+      workshopurl,
+    }),
+    ...callPopupEmailAttachments(templateDoc),
+    date: new Date(),
+    emailid: [email],
+    emailmap: [{ [email]: profileId }],
+    fileUrl: "",
+    from: workshopEmailFrom(templateDoc),
+    notes: "",
+    postmarktemplateid: templateDoc.postmarktemplateid || null,
+    profileid: [profileId],
+    sent: [],
+    status: "send",
+    servername: templateDoc.servername || null,
+    subject: templateDoc.subject ?? null,
+    templatedocid: templateDoc.docid || templateSnap.id,
+    templateid: templateDoc.templateid || templateDoc.templatealias || null,
+    variableoption: "automated",
+    type: "workshopenrolled",
+    metadata: { workshopid: String(workshopId), enrolledid: enrolledId || null },
+  });
+  return { status: "queued", template, archiveid: archiveRef.id };
+}
+exports.enrolmentEmailModel = enrolmentEmailModel;
+exports.workshopEmailFrom = workshopEmailFrom;
+exports.queueEnrolmentEmail = queueEnrolmentEmail;
+
+// ── EiFlix store installs (marketing KPI dashboard) ───────────────────────
+// Once a day, the official store numbers → eiflixinstalls/{yyyy-MM-dd}:
+//  • Google Play: the bulk "installs overview" reports Play writes to its bucket
+//    (this function's service account has the Play Console account permission
+//    "View app information and download bulk reports"). One gzip'd UTF-16 CSV per
+//    app per month; Play fills it about 4 days late.
+//  • App Store: the daily Sales summary report (App Store Connect API team key
+//    "EiFlix store reports", Sales access). Its days are Apple's (Pacific time).
+// `installs` = Android new users (Daily User Installs) + iPhone first-time
+// downloads, only on a day both stores have reported. Android TV is kept apart
+// (`androidtv`) and is not counted in `installs`.
+// The first run fills history (Play from Oct 2025, Apple about a year back);
+// later runs re-read the recent days plus any day still missing.
+// Secrets, set by the owner (never in code):
+//   firebase functions:secrets:set APPSTORE_REPORTS_KEY_P8 --data-file AuthKey_<id>.p8
+//   firebase functions:secrets:set APPSTORE_REPORTS_KEY_ID | _ISSUER_ID | _VENDOR_NUMBER
+const zlib = require("zlib");
+const APPSTORE_REPORTS_KEY_P8 = defineSecret("APPSTORE_REPORTS_KEY_P8");
+const APPSTORE_REPORTS_KEY_ID = defineSecret("APPSTORE_REPORTS_KEY_ID");
+const APPSTORE_REPORTS_ISSUER_ID = defineSecret("APPSTORE_REPORTS_ISSUER_ID");
+const APPSTORE_REPORTS_VENDOR_NUMBER = defineSecret("APPSTORE_REPORTS_VENDOR_NUMBER");
+
+const STORE_INSTALLS = {
+  collection: "eiflixinstalls",
+  playBucket: "pubsite_prod_6364925830162527020",
+  playPackages: { android: "com.soe.eiflix", androidtv: "com.soe.eiflixtv" },
+  appleAppId: "6775523184",
+  historyStart: "2025-10-01", // the first month Play has reports for
+  playSettledDays: 6, // Play's month file is complete up to ~4 days ago
+  appleRecentDays: 10, // always re-read (late or restated reports)
+  appleMaxDays: 360, // Apple keeps daily reports for about a year
+  appleSettledDays: 3, // no report for an older day = no downloads that day
+  appleConcurrency: 4,
+  appleVersions: ["1_1", "1_0"], // Sales SUMMARY report versions, newest first
+};
+const APPLE_FIRST_TIME_TYPES = ["1", "1F", "1T"];
+const APPLE_REDOWNLOAD_TYPES = ["3", "3F", "3T"];
+const APPLE_UPDATE_TYPES = ["7", "7F", "7T"];
+
+const storeDay = (date) => date.toISOString().slice(0, 10);
+const storeAddDays = (day, n) => storeDay(new Date(Date.parse(`${day}T00:00:00Z`) + n * 86400000));
+
+/** A report's text: un-gzips if needed; Play's CSVs are UTF-16 LE. */
+function storeReportText(data, encoding) {
+  let buf = Buffer.from(data);
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) buf = zlib.gunzipSync(buf);
+  return buf.toString(encoding).replace(/^﻿/, "");
+}
+
+/** Play "installs overview" CSV → [{date, newusers, installevents, ...}]. */
+function parsePlayInstallsCsv(data) {
+  const lines = storeReportText(data, "utf16le").split(/\r?\n/).filter((l) => l.trim());
+  if (!lines.length) return [];
+  const cells = (line) => line.split(",").map((c) => c.trim().replace(/^"(.*)"$/, "$1"));
+  const head = cells(lines[0]).map((h) => h.toLowerCase());
+  const at = (name) => head.indexOf(name.toLowerCase());
+  const cols = {
+    newusers: at("Daily User Installs"),
+    installevents: at("Install events"),
+    deviceinstalls: at("Daily Device Installs"),
+    useruninstalls: at("Daily User Uninstalls"),
+    activedevices: at("Active Device Installs"),
+    updateevents: at("Update events"),
+    uninstallevents: at("Uninstall events"),
+  };
+  const iDate = at("Date");
+  if (iDate < 0 || cols.newusers < 0) throw new Error(`Play installs report: unexpected columns "${lines[0]}"`);
+  const rows = [];
+  for (const line of lines.slice(1)) {
+    const c = cells(line);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(c[iDate] || "")) continue;
+    const row = { date: c[iDate] };
+    for (const [key, i] of Object.entries(cols)) row[key] = i < 0 ? 0 : Number(c[i]) || 0;
+    rows.push(row);
+  }
+  return rows;
+}
+
+/** App Store Sales summary TSV → this app's downloads for the day. */
+function parseAppleSalesTsv(data, appId) {
+  const ios = { firsttimedownloads: 0, redownloads: 0, updates: 0, bycountry: {} };
+  const lines = storeReportText(data, "utf8").split(/\r?\n/).filter((l) => l.trim());
+  if (!lines.length) return ios;
+  const head = lines[0].split("\t").map((h) => h.trim());
+  const iApp = head.indexOf("Apple Identifier");
+  const iType = head.indexOf("Product Type Identifier");
+  const iUnits = head.indexOf("Units");
+  const iCountry = head.indexOf("Country Code");
+  if (iApp < 0 || iType < 0 || iUnits < 0) throw new Error(`App Store sales report: unexpected columns "${lines[0]}"`);
+  for (const line of lines.slice(1)) {
+    const c = line.split("\t").map((x) => x.trim());
+    if (c[iApp] !== String(appId)) continue;
+    const units = Number(c[iUnits]) || 0;
+    if (APPLE_FIRST_TIME_TYPES.includes(c[iType])) {
+      ios.firsttimedownloads += units;
+      const country = iCountry < 0 ? "" : c[iCountry];
+      if (country) ios.bycountry[country] = (ios.bycountry[country] || 0) + units;
+    } else if (APPLE_REDOWNLOAD_TYPES.includes(c[iType])) {
+      ios.redownloads += units;
+    } else if (APPLE_UPDATE_TYPES.includes(c[iType])) {
+      ios.updates += units;
+    }
+  }
+  return ios;
+}
+
+/** ES256 token for the App Store Connect API (team key), valid 19 minutes. */
+function appleReportsToken({ keyP8, keyId, issuerId }, nowMs) {
+  const part = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const iat = Math.floor(nowMs / 1000);
+  const input = `${part({ alg: "ES256", kid: keyId, typ: "JWT" })}.` +
+    `${part({ iss: issuerId, iat, exp: iat + 19 * 60, aud: "appstoreconnect-v1" })}`;
+  const signature = crypto.sign("sha256", Buffer.from(input), { key: keyP8, dsaEncoding: "ieee-p1363" });
+  return `${input}.${signature.toString("base64url")}`;
+}
+
+function appleErrorText(data) {
+  try {
+    const body = JSON.parse(Buffer.from(data).toString("utf8"));
+    return (body.errors || []).map((e) => `${e.code}: ${e.title}${e.detail ? ` (${e.detail})` : ""}`).join("; ");
+  } catch (_) {
+    return "";
+  }
+}
+
+/** One day's Sales summary report: {day, ios} | {day, none} (404) | {day, error}; 401/403 throw. */
+async function fetchAppleSalesDay(day, ctx) {
+  for (let attempt = 0; ; attempt += 1) {
+    const version = ctx.versions[0];
+    const res = await ctx.http.get("https://api.appstoreconnect.apple.com/v1/salesReports", {
+      params: {
+        "filter[frequency]": "DAILY",
+        "filter[reportType]": "SALES",
+        "filter[reportSubType]": "SUMMARY",
+        "filter[vendorNumber]": ctx.vendor,
+        "filter[reportDate]": day,
+        "filter[version]": version,
+      },
+      headers: { Authorization: `Bearer ${ctx.token}`, Accept: "application/a-gzip" },
+      responseType: "arraybuffer",
+      timeout: 30000,
+      validateStatus: () => true,
+    });
+    if (res.status === 200) return { day, ios: parseAppleSalesTsv(res.data, ctx.appId) };
+    const detail = appleErrorText(res.data);
+    if (res.status === 404) return { day, none: true };
+    if (res.status === 401 || res.status === 403) {
+      const e = new Error(`App Store Connect answered ${res.status}: ${detail || "not allowed"}`);
+      e.fatal = true;
+      throw e;
+    }
+    if (res.status === 400 && /version/i.test(detail) && attempt < 2) {
+      // This report version isn't accepted: use the next one for the rest of the run.
+      if (ctx.versions[0] === version && ctx.versions.length > 1) ctx.versions.shift();
+      if (ctx.versions[0] !== version) continue;
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+      await new Promise((r) => setTimeout(r, ctx.retryMs * (attempt + 1)));
+      continue;
+    }
+    return { day, error: `${res.status} ${detail}`.trim() };
+  }
+}
+
+/** The Play month files ("YYYYMM") to read: the last two months, plus any month with a settled day still missing. */
+function playMonthsToRead(today, existing) {
+  const months = [];
+  for (let d = STORE_INSTALLS.historyStart; d <= today; d = storeAddDays(d, 1)) {
+    const month = d.slice(0, 7).replace("-", "");
+    if (months[months.length - 1] !== month) months.push(month);
+  }
+  const want = new Set(months.slice(-2));
+  const settled = storeAddDays(today, -STORE_INSTALLS.playSettledDays);
+  for (let d = STORE_INSTALLS.historyStart; d <= settled; d = storeAddDays(d, 1)) {
+    if (!(existing.get(d) || {}).android) want.add(d.slice(0, 7).replace("-", ""));
+  }
+  return months.filter((m) => want.has(m));
+}
+
+/** The App Store days to read, newest first: the recent days, plus older days still missing. */
+function appleDaysToRead(today, existing) {
+  const cfg = STORE_INSTALLS;
+  const oldestAllowed = storeAddDays(today, -cfg.appleMaxDays);
+  const oldest = oldestAllowed > cfg.historyStart ? oldestAllowed : cfg.historyStart;
+  const recentFrom = storeAddDays(today, -cfg.appleRecentDays);
+  const days = [];
+  for (let d = storeAddDays(today, -1); d >= oldest; d = storeAddDays(d, -1)) {
+    if (d >= recentFrom || !(existing.get(d) || {}).ios) days.push(d);
+  }
+  return days;
+}
+
+/** JSON with sorted keys, to tell whether a stored part changed. */
+function storeStableJson(v) {
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${storeStableJson(v[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v === undefined ? null : v);
+}
+
+/**
+ * One run: reads both stores and writes the changed days. Deps are passed in so
+ * tests can use fakes. Throws at the end (after writing) if anything failed.
+ */
+async function runStoreInstalls({ db, bucket, http, apple, now = new Date(), retryMs = 2000 }) {
+  const cfg = STORE_INSTALLS;
+  const today = storeDay(now);
+  const col = db.collection(cfg.collection);
+  const existing = new Map();
+  (await col.where("date", ">=", cfg.historyStart).get()).forEach((snap) => existing.set(snap.id, snap.data() || {}));
+
+  const parts = new Map(); // day → { android?, androidtv?, ios? }
+  const put = (day, key, value) => {
+    if (day < cfg.historyStart || day >= today) return;
+    const p = parts.get(day) || {};
+    p[key] = value;
+    parts.set(day, p);
+  };
+  const errors = [];
+  const play = {};
+
+  // Google Play
+  for (const month of playMonthsToRead(today, existing)) {
+    for (const [key, pkg] of Object.entries(cfg.playPackages)) {
+      const name = `stats/installs/installs_${pkg}_${month}_overview.csv`;
+      try {
+        const [data] = await bucket.file(name).download();
+        const rows = parsePlayInstallsCsv(data);
+        for (const { date, ...numbers } of rows) put(date, key, numbers);
+        play[`${key} ${month}`] = rows.length;
+      } catch (e) {
+        if (e && e.code === 404) {
+          play[`${key} ${month}`] = "no file";
+        } else {
+          errors.push(`Play ${name}: ${(e && e.message) || e}`);
+        }
+      }
+    }
+  }
+
+  // App Store
+  let appleDays = 0;
+  const a = apple || {};
+  if (!a.keyP8 || !a.keyId || !a.issuerId || !a.vendor) {
+    errors.push("App Store: a APPSTORE_REPORTS_* secret is empty");
+  } else {
+    const days = appleDaysToRead(today, existing);
+    appleDays = days.length;
+    const ctx = {
+      http,
+      retryMs,
+      vendor: a.vendor,
+      appId: cfg.appleAppId,
+      versions: [...cfg.appleVersions],
+      token: appleReportsToken(a, now.getTime()),
+    };
+    const settled = storeAddDays(today, -cfg.appleSettledDays);
+    let next = 0;
+    let fatal = null;
+    const results = [];
+    const worker = async () => {
+      while (!fatal && next < days.length) {
+        const day = days[next++];
+        try {
+          results.push(await fetchAppleSalesDay(day, ctx));
+        } catch (e) {
+          if (e && e.fatal) fatal = e;
+          else results.push({ day, error: (e && e.message) || String(e) });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(cfg.appleConcurrency, days.length) }, worker));
+    if (fatal) {
+      errors.push(fatal.message);
+    } else {
+      for (const r of results) {
+        if (r.ios) put(r.day, "ios", r.ios);
+        else if (r.none && r.day <= settled) {
+          put(r.day, "ios", { firsttimedownloads: 0, redownloads: 0, updates: 0, bycountry: {}, noreport: true });
+        } else if (r.error) errors.push(`App Store ${r.day}: ${r.error}`);
+      }
+    }
+  }
+
+  // Write the days that changed.
+  let batch = db.batch();
+  let inBatch = 0;
+  let written = 0;
+  for (const day of [...parts.keys()].sort()) {
+    const p = parts.get(day);
+    const prev = existing.get(day) || {};
+    const android = p.android || prev.android;
+    const ios = p.ios || prev.ios;
+    const doc = { date: day, ...p };
+    if (android && ios) doc.installs = (Number(android.newusers) || 0) + (Number(ios.firsttimedownloads) || 0);
+    const changed = Object.keys(doc).some((k) => storeStableJson(doc[k]) !== storeStableJson(prev[k]));
+    if (!changed) continue;
+    doc.updatedat = FieldValue.serverTimestamp();
+    batch.set(col.doc(day), doc, { mergeFields: Object.keys(doc) });
+    written += 1;
+    inBatch += 1;
+    if (inBatch === 400) {
+      await batch.commit();
+      batch = db.batch();
+      inBatch = 0;
+    }
+  }
+  if (inBatch) await batch.commit();
+
+  const summary = { today, play, appleDays, written, errors };
+  console.log(`eiflixStoreInstalls: ${JSON.stringify(summary)}`);
+  if (errors.length) throw new Error(`eiflixStoreInstalls: ${errors.join(" | ")}`);
+  return summary;
+}
+
+exports.eiflixStoreInstalls = onSchedule(
+  {
+    schedule: "30 21 * * *",
+    region: "asia-south1",
+    timeZone: "Asia/Kolkata",
+    timeoutSeconds: 540,
+    memory: "512MiB",
+    secrets: [APPSTORE_REPORTS_KEY_P8, APPSTORE_REPORTS_KEY_ID, APPSTORE_REPORTS_ISSUER_ID, APPSTORE_REPORTS_VENDOR_NUMBER],
+  },
+  async () => {
+    await runStoreInstalls({
+      db: admin.firestore(),
+      bucket: admin.storage().bucket(STORE_INSTALLS.playBucket),
+      http: axios,
+      apple: {
+        keyP8: APPSTORE_REPORTS_KEY_P8.value(),
+        keyId: APPSTORE_REPORTS_KEY_ID.value().trim(),
+        issuerId: APPSTORE_REPORTS_ISSUER_ID.value().trim(),
+        vendor: APPSTORE_REPORTS_VENDOR_NUMBER.value().trim(),
+      },
+    });
+  }
+);
+exports.runStoreInstalls = runStoreInstalls;
+exports.parsePlayInstallsCsv = parsePlayInstallsCsv;
+exports.parseAppleSalesTsv = parseAppleSalesTsv;
+exports.appleReportsToken = appleReportsToken;
+exports.playMonthsToRead = playMonthsToRead;
+exports.appleDaysToRead = appleDaysToRead;

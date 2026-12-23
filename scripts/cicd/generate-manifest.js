@@ -68,8 +68,13 @@ function readComponentFiles(requires, indexDir) {
 function functionBody(content, functionName) {
   const patterns = [`exports.${functionName}`, `const ${functionName}`, `module.exports.${functionName}`];
   for (const p of patterns) {
-    const i = content.indexOf(p);
-    if (i !== -1) return content.substring(i, i + 5000);
+    // Whole name only: sendBatchEmail must not match sendBatchEmailTest.
+    const i = content.search(new RegExp(p.replace(/\./g, '\\.') + '\\b'));
+    if (i === -1) continue;
+    // Stop at the next export: a short function must not pick up its neighbour's trigger.
+    const rest = content.slice(i + p.length, i + 5000);
+    const next = rest.search(/\n[ \t]*exports\./);
+    return p + (next === -1 ? rest : rest.slice(0, next));
   }
   return '';
 }
@@ -90,7 +95,7 @@ function detectType(body) {
 function detectTrigger(body) {
   const patterns = [
     /onDocument(?:Written|Updated|Created|Deleted)\s*\(\s*["']([^"']+)["']/,       // v2 string arg
-    /onDocument(?:Written|Updated|Created|Deleted)\s*\(\s*\{[^}]*?document:\s*["']([^"']+)["']/, // v2 opts object
+    /onDocument(?:Written|Updated|Created|Deleted)\s*\(\s*\{[^}]*?document\s*:\s*["']([^"']+)["']/, // v2 opts object
     /\.document\s*\(\s*["']([^"']+)["']\s*\)/,                                     // v1 .document()
   ];
   let triggerPath;
@@ -99,7 +104,7 @@ function detectTrigger(body) {
     if (m) { triggerPath = m[1]; break; }
   }
   if (!triggerPath) return {};
-  const db = body.match(/database:\s*["']([^"']+)["']/);
+  const db = body.match(/database\s*:\s*["']([^"']+)["']/);
   return { triggerPath, ...(db ? { database: db[1] } : {}) };
 }
 

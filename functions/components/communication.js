@@ -1,5 +1,6 @@
 const admin = require('firebase-admin');
 const process = require("process");
+const { getContacts } = require('@starlabs/audience-engine');
 
 // const projectId = process.env.GCLOUD_PROJECT;
 // const PRODUCTION_PROJECTS = ['fir-sample-aae4a'];
@@ -18,6 +19,9 @@ const { defineSecret } = require("firebase-functions/params");
 //components imports
 const commonService = require('./service');
 const unreadBadge = require('./unreadbadge');
+const receivingApps = require('./receivingapps');
+const { readWatiAnswer, watiText } = require('./wati-answer');
+const { handleSchedule } = require('./whatsapp-schedule');
 const bucket = admin.storage().bucket();
 
 //slack
@@ -33,7 +37,6 @@ const { Buffer } = require('buffer');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { v4: uuidv4 } = require("uuid"); // To generate unique file names
 const XLSX = require('xlsx');
 
 // Apple APN
@@ -45,8 +48,9 @@ const APPLE_TEAMID = defineSecret("APPLE_TEAMID");
 const MYOPERATOR_TOKEN = defineSecret("MYOPERATOR_TOKEN");
 
 const postmark = require("postmark");
+const { onSchedule } = require('firebase-functions/scheduler');
 // Postmark server tokens come from Cloud Secret Manager, declared once in service.js. Functions that
-// pick a server by a doc's `servername` field bind all five (`secrets: POSTMARK_SECRETS`); the field
+// pick a server by a doc's `servername` field bind all six (`secrets: POSTMARK_SECRETS`); the field
 // must equal one of the secret names.
 const POSTMARK_SECRETS = Object.values(commonService.postmarkSecrets);
 function postmarkServersMap() {
@@ -107,12 +111,15 @@ exports.notifyMobileApp = onDocumentCreated({
   const metaData = notificationData["metadata"] || {};
   let profileID = notificationData["profileid"] || [];
 
-  // receivingapp routing. Absent → current (breakthroughs) behaviour for
-  // backward compatibility. "eiflixapp" → only EiFlix (EIFLIX_FCM_token, no
-  // FCM_token/AHCRM). "all" → both apps.
-  const receivingApp = notificationData["receivingapp"] || "breakthroughsapp";
-  const sendBreakthroughs = receivingApp === "all" || receivingApp === "breakthroughsapp";
-  const sendEiflix = receivingApp === "all" || receivingApp === "eiflixapp";
+  // receivingapp routing (receivingapps.js). Absent → Breakthroughs only, for
+  // backward compatibility. One app ("eiflixapp" → only EiFlix: EIFLIX_FCM_token,
+  // no FCM_token/AHCRM), "all", or a comma-joined list from StarLabs' app
+  // checkboxes (2026-12-18), e.g. "breakthroughsapp,eiflixapp".
+  const appsToNotify = receivingApps.parse(notificationData["receivingapp"]);
+  const receivingApp = receivingApps.logTag(appsToNotify) || notificationData["receivingapp"] || null;
+  const sendBreakthroughs = appsToNotify.includes("breakthroughsapp");
+  const sendEiflix = appsToNotify.includes("eiflixapp");
+  const sendSolarvoice = appsToNotify.includes("solarvoiceapp");
 
   if (profileID.length === 0) {
     console.log("No profiles to notify");
@@ -167,8 +174,9 @@ exports.notifyMobileApp = onDocumentCreated({
         foundProfileIds.push(profileId);
 
         // Held profiles get no FCM push and no in-app log. Collected in a Set and
-        // filtered once below — new_user_data docs come through this same loop and
-        // carry no deliveryonhold field, so they must not un-hold a profile.
+        // filtered once below — profile_data and new_user_data docs both come
+        // through this loop (either can carry deliveryonhold), and a doc without
+        // the field must not un-hold the same id held by the other collection.
         if (profileData["deliveryonhold"] === true) {
           heldProfileIds.add(profileId);
           continue;
@@ -240,6 +248,7 @@ exports.notifyMobileApp = onDocumentCreated({
         sticky: notificationData["sticky"],
         metaData,
         receivingapp: receivingApp,
+        receivingapps: appsToNotify,
         recordid: snapshot.data.id
       });
     }
@@ -295,6 +304,20 @@ exports.notifyMobileApp = onDocumentCreated({
       }
     }
 
+    if (sendSolarvoice) {
+      for (let a = 0; a < profileID.length; a += 30) {
+        const profileList = profileID.slice(a, a + 30).map(e =>
+          admin.firestore().collection("profile_data").doc(e)
+        );
+        fcmPromises.push(
+          admin.firestore().collection("solarvoice fcm token")
+            .where("profile_ref", "in", profileList).where("active", "==", true).get()
+            .catch(err => { console.error("Solar Voice FCM token fetch batch failed:", err);
+          return { docs: [] }; })
+        );
+      }
+    }
+    
     fcmPromises.push(...AHCRMPromises);
     console.log("ahcrm promises", AHCRMPromises.length);
     const fcmResults = await Promise.all(fcmPromises);
@@ -1324,6 +1347,8 @@ async function storeNotificationLogs(appUsers, data) {
         sticky: data.sticky,
         metadata: data.metaData,
         receivingapp: data.receivingapp || null,
+        // The exact apps (the text above is what the apps read today; see receivingapps.js).
+        ...(Array.isArray(data.receivingapps) ? { receivingapps: data.receivingapps } : {}),
         read: false,
         recordid: data.recordid
       });
@@ -1999,14 +2024,13 @@ async function sendBatchEmailArchive(emailArchiveId, serversMap) {
   const mapProfileEmail = {};
 
   // ── Delivery hold ────────────────────────────────────────────────────────
-  // This function loads `participant metadata` / `new_user_data`, neither of which
-  // carries deliveryonhold, so query the held profiles directly. Fail CLOSED: if the
-  // read throws we abort rather than send unfiltered — this is a retryable trigger.
-  const heldProfileIds = new Set();
+  // Held = deliveryonhold === true on the profile_data OR the new_user_data doc
+  // (commonService.getDeliveryHeldProfileIds). The metadata loaded below can't be
+  // used for this, so the held ids are queried directly. Fail CLOSED: if the read
+  // throws we abort rather than send unfiltered — this is a retryable trigger.
+  let heldProfileIds;
   try {
-    const heldSnap = await admin.firestore()
-      .collection("profile_data").where("deliveryonhold", "==", true).get();
-    heldSnap.docs.forEach(d => heldProfileIds.add(d.id));
+    heldProfileIds = await commonService.getDeliveryHeldProfileIds();
   } catch (err) {
     console.error("deliveryonhold check failed — aborting send so it can retry", err);
     throw err;
@@ -2858,22 +2882,21 @@ async function downloadAndUpload(recordingUrl,docRef) {
       writer.on('error', reject);
     });
     console.log('File downloaded successfully.');
-    const token = uuidv4();
     // Upload the file to Firebase Storage
     const firebaseFileName = `call_recordings/${Date.now()}-audio-file.mp3`; // Set the destination path in Firebase Storage
     console.log('Uploading to Firebase Storage...');
-    const bucketresponse = await bucket.upload(tempFilePath, {
+    // NO download token, and the stored value is the object PATH, not a URL (2026-11-18).
+    // A firebaseStorageDownloadTokens URL never expires and bypasses Storage Rules. The
+    // Calls tab resolves this path through getMediaUrls into a short-lived signed URL
+    // (duration + 20 min). Do not reintroduce getDownloadURL()/a token here.
+    await bucket.upload(tempFilePath, {
       destination: firebaseFileName,
       metadata: {
         contentType: 'audio/mpeg',
-        metadata: {
-          firebaseStorageDownloadTokens: token,
-        },
       },
     });
-    const bucketUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(firebaseFileName)}?alt=media&token=${token}`;
     await docRef.update({
-      recordingurl : bucketUrl
+      recordingurl : firebaseFileName
     }).then(()=>{
       console.log("Document Updated Successfully");
     }).catch((error)=>{
@@ -2887,6 +2910,15 @@ async function downloadAndUpload(recordingUrl,docRef) {
 }
 
 //harish
+// Approve on the Email templates screen (and its "Send again") turns `templatevalidated` from off to on with
+// `templatestatus` "created"; that is the only change this function acts on. It creates the template in Postmark (or
+// updates the copy Postmark already has) and marks it active/approved.
+// When Postmark refuses (or the server isn't connected) the reason is saved on the template (`postmarkerror`,
+// `postmarkerrorat`) and the approval is undone (status back to what it was), so the screen shows why and Approve can
+// be pressed again. Before 2026-12-18 refusals only reached the log and the template stayed "approved" without ever
+// existing in Postmark (77 such templates on production). An "update" approve for a template Postmark never created
+// now creates it, instead of editing Postmark template "undefined". The reverting write re-triggers this function but
+// is not an approval, so it stops there.
 exports.createPostMarkEmailTemplate = onDocumentUpdated({
   document:'email templates/{docid}',
   region: 'us-central1',
@@ -2895,83 +2927,101 @@ exports.createPostMarkEmailTemplate = onDocumentUpdated({
   ...commonService.postmarkEgress,
 },async (change) => {
 
-  let previousData = change.data?.before.data();
-  let currentData = change.data?.after.data();
+  const previousData = change.data?.before.data();
+  const currentData = change.data?.after.data();
+  if (!previousData || !currentData || currentData['type'] != "email") return;
 
-  const serversMap = postmarkServersMap();
+  const approvedNow = [null, false].includes(previousData['templatevalidated']) && currentData['templatevalidated'] == true && currentData['templatestatus'] == "created";
+  const fromCreated = approvedNow && previousData['templatestatus'] == "created";
+  const fromUpdated = approvedNow && previousData['templatestatus'] == "updated";
+  if (!fromCreated && !fromUpdated) return;
 
-    const selectedSecret = serversMap[currentData['servername']];
-
-    if (!selectedSecret) {
-      throw new Error(`Invalid server name: ${currentData['servername']}`);
-    }
-
-    const postmarkClient = new postmark.ServerClient(selectedSecret);
-    logPostmarkRawErrors(postmarkClient, { servername: currentData['servername'], templatedocid: currentData['docid'], templatename: currentData['templatename'] });
-
-  if(currentData['type'] == "email"){
-
-    if([null,false].includes(previousData['templatevalidated']) && currentData['templatevalidated'] == true && previousData['templatestatus'] == "created" && currentData['templatestatus'] == "created"){
-
-      console.log("TEMPLATE NAME",currentData['templatename']);
-  
-      await postmarkClient.createTemplate({
-        TextBody : currentData['textbody'],
-        Alias : currentData['templatealias'],
-        LayoutTemplate : currentData['templatelayout'],
-        HtmlBody : currentData['htmlbody'],
-        Name : currentData['templatename'],
-        Subject : currentData['subject'],
-        TemplateType : currentData['templatetype'],
-      }).then(async (res)=>{
-        console.log("RESPONSE",res);
-        await admin.firestore().collection("email templates").doc(currentData['docid']).update({
-          postmarktemplateid : res['TemplateId'],
-          active : res['Active'],
-          postmarkstatus : "approved",
-        }).then(()=>{
-          console.log("TEMPLATE ACTIVE",res['TemplateId']);
-        }).catch((error)=>{
-          console.log("OOPS ERROR WHILE ACTG TEMPLATE");
-        });
-      }).catch((error)=>{
-        console.log("ERROR",error);
+  const templateRef = change.data.after.ref;
+  const recordRefusal = async (reason) => {
+    console.error("POSTMARK_TEMPLATE_REFUSED", JSON.stringify({ templatedocid: templateRef.id, servername: currentData['servername'], templatename: currentData['templatename'], reason }));
+    try {
+      await templateRef.update({
+        templatevalidated: false,
+        templatestatus: previousData['templatestatus'],
+        postmarkerror: String(reason || "Postmark refused the template.").slice(0, 500),
+        postmarkerrorat: admin.firestore.FieldValue.serverTimestamp(),
       });
-  
+    } catch (error) {
+      console.error("Could not save the Postmark refusal on the template:", error);
     }
-  
-    if ([null, false].includes(previousData['templatevalidated']) && currentData['templatevalidated'] == true && previousData['templatestatus'] == "updated" && currentData['templatestatus'] == "created") {
+  };
+  // Success also stamps `postmarksyncedat`: the screen waits for a stamp newer than its own approval to say
+  // "In Postmark" (an update approve can't tell from the id alone, the id was already there).
+  const markSynced = {
+    postmarkerror: admin.firestore.FieldValue.delete(),
+    postmarkerrorat: admin.firestore.FieldValue.delete(),
+    postmarksyncedat: admin.firestore.FieldValue.serverTimestamp(),
+  };
 
-      console.log('Updating Template');
-      
-      let data = {
+  const selectedSecret = postmarkServersMap()[currentData['servername']];
+  if (!selectedSecret) {
+    await recordRefusal(`Invalid server name: ${currentData['servername']}`);
+    return;
+  }
+
+  const postmarkClient = new postmark.ServerClient(selectedSecret);
+  logPostmarkRawErrors(postmarkClient, { servername: currentData['servername'], templatedocid: templateRef.id, templatename: currentData['templatename'] });
+
+  const templateId = currentData['postmarktemplateid'];
+
+  if (fromUpdated && templateId) {
+    console.log('Updating Template');
+    try {
+      await postmarkClient.editTemplate(templateId, {
         Name: currentData['templatename'],
         Subject: currentData['subject'],
         HtmlBody: currentData['htmlbody'],
         TextBody: currentData['textbody'],
         Alias: currentData['templatealias'],
-      }
-
-      const templateId = currentData['postmarktemplateid']
-
-      try {
-
-        const response = await postmarkClient.editTemplate(templateId, data);
-
-        await admin.firestore().collection("email templates").doc(currentData['docid']).update({
-          active: true,
-          postmarkstatus: "approved",
-        }).then(() => {
-          console.log("TEMPLATE EDITED", response.data['TemplateId']);
-        }).catch((error) => {
-          console.log("OOPS ERROR WHILE EDITING TEMPLATE", error);
-        });
-
-      } catch (error) {
-        console.error("Error updating Postmark template:", error.response?.data || error.message);
-      }
-
+      });
+    } catch (error) {
+      console.error("Error updating Postmark template:", error.response?.data || error.message);
+      await recordRefusal(error?.message);
+      return;
     }
+    try {
+      await templateRef.update({ active: true, postmarkstatus: "approved", ...markSynced });
+      console.log("TEMPLATE EDITED", templateId);
+    } catch (error) {
+      console.log("OOPS ERROR WHILE EDITING TEMPLATE", error);
+    }
+    return;
+  }
+
+  // fromCreated, or an "update" approve for a template Postmark never created.
+  console.log("TEMPLATE NAME", currentData['templatename']);
+  let res;
+  try {
+    res = await postmarkClient.createTemplate({
+      TextBody : currentData['textbody'],
+      Alias : currentData['templatealias'],
+      LayoutTemplate : currentData['templatelayout'],
+      HtmlBody : currentData['htmlbody'],
+      Name : currentData['templatename'],
+      Subject : currentData['subject'],
+      TemplateType : currentData['templatetype'],
+    });
+  } catch (error) {
+    console.log("ERROR", error);
+    await recordRefusal(error?.message);
+    return;
+  }
+  console.log("RESPONSE", res);
+  try {
+    await templateRef.update({
+      postmarktemplateid : res['TemplateId'],
+      active : res['Active'],
+      postmarkstatus : "approved",
+      ...markSynced,
+    });
+    console.log("TEMPLATE ACTIVE", res['TemplateId']);
+  } catch (error) {
+    console.log("OOPS ERROR WHILE ACTG TEMPLATE", error);
   }
 });
 
@@ -4326,6 +4376,74 @@ exports.slackLoginEvent = onDocumentCreated("loginlog/{docid}",async (change) =>
   }
 });
 
+// Group chat push text. Longest body sent, in characters — keeps the push well
+// inside the 4 KB APNs payload limit (the OS truncates the display anyway).
+const CHAT_PUSH_MAX_CHARS = 240;
+const CHAT_IMAGE_EXTENSIONS = ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp"];
+const CHAT_VIDEO_EXTENSIONS = ["mp4", "mov", "m4v", "webm", "avi", "mkv", "3gp"];
+const CHAT_AUDIO_EXTENSIONS = ["m4a", "mp3", "aac", "wav", "ogg", "opus", "amr", "caf", "flac"];
+// Voice notes are named voice-note-<seconds>s.m4a by the apps that record them.
+const CHAT_VOICE_NOTE_NAME = /^voice-note-\d{1,4}s\.m4a$/;
+// A MIME type standing in for a message's text (image/png, audio/webm;codecs=opus).
+const CHAT_MIME_TEXT = /^[a-z]+\/[a-z0-9.+-]+(;.*)?$/i;
+// The label for each media type word (the part of a MIME type before "/").
+const CHAT_KIND_LABELS = { image: "📷 Photo", video: "🎥 Video", audio: "🎵 Audio", voice: "🎵 Audio" };
+
+// The push body for a chat message: its text clipped to CHAT_PUSH_MAX_CHARS
+// (by code point, so an emoji is never cut in half), or — for an attachment
+// sent without words — a label for what was sent.
+function chatPushText(text, messageData) {
+  const trimmed = String(text || "").trim();
+  const body = trimmed === "" || isAttachmentStandIn(trimmed, messageData)
+    ? chatAttachmentLabel(messageData)
+    : trimmed;
+  const chars = Array.from(body);
+  if (chars.length <= CHAT_PUSH_MAX_CHARS) return body;
+  return chars.slice(0, CHAT_PUSH_MAX_CHARS - 1).join("").trimEnd() + "…";
+}
+
+// Whether a message's text only stands in for its attachment: the file's own
+// name (EiFlix and the web send each file as a message whose text is its name)
+// or a MIME type. Typed words are never treated as one.
+function isAttachmentStandIn(text, messageData) {
+  const files = Array.isArray(messageData["files"]) ? messageData["files"] : [];
+  const names = files
+    .map(file => (file && typeof file === "object") ? String(file["filename"] || "") : "")
+    .concat(String(messageData["fileName"] || ""))
+    .filter(name => name !== "");
+  return names.includes(text) || CHAT_MIME_TEXT.test(text);
+}
+
+// "🎤 Voice message", "📷 Photo", … from the message's files (or the legacy
+// single-file fields). The media type decides first and the extension only when
+// the type names no media, as the apps do. Reads only; never throws on missing
+// or odd fields.
+function chatAttachmentLabel(messageData) {
+  const files = Array.isArray(messageData["files"]) ? messageData["files"] : [];
+  if (files.length > 1) return `📎 ${files.length} attachments`;
+  const file = (files[0] && typeof files[0] === "object") ? files[0] : {};
+  const name = String(file["filename"] || messageData["fileName"] || "");
+  if (CHAT_VOICE_NOTE_NAME.test(name)) return "🎤 Voice message";
+  const kind = String(file["mediatype"] || file["filetype"] || "").toLowerCase().split("/")[0];
+  if (CHAT_KIND_LABELS[kind]) return CHAT_KIND_LABELS[kind];
+  const extension = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+  if (CHAT_IMAGE_EXTENSIONS.includes(extension)) return "📷 Photo";
+  if (CHAT_VIDEO_EXTENSIONS.includes(extension)) return "🎥 Video";
+  if (CHAT_AUDIO_EXTENSIONS.includes(extension)) return "🎵 Audio";
+  if (name) return `📄 ${name}`;
+  return "📎 Attachment";
+}
+
+// Whether a new_user_data profile may be notified: not moved to profile_data
+// (its profile_data record is used instead), deleted, blocked, or anything but
+// approved (enable must be exactly true) — the rules the apps sign in by.
+function isNotifiableNewUser(profile) {
+  return profile["movedtoexist"] !== true &&
+    profile["accountdeleted"] !== true &&
+    profile["block"] !== true &&
+    profile["enable"] === true;
+}
+
 // Group Chat Notification
 exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{msgid}", async (snapshot)=>{
   console.log(snapshot.data.ref.path);
@@ -4383,100 +4501,143 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
 
   console.log("Message Data", messageData);
 
-  var sender_name = null;
-  
-  await admin.firestore().collection("profile_data").where("user_ref", "==", admin.firestore().collection("user_data").doc(sender_uid)).get().then(userData =>{
-    if(userData.docs.length != 0){
-      sender_name = userData.docs[0].data()["name"]
-    }
-  });
-  // var sender_name = await (await admin.firestore().collection("profile_data").where("user_ref", "==", admin.firestore().collection("user_data").doc(sender_uid)).get()).docs[0].data().name
-  console.log(sender_name)
-  console.log(sender_uid)
-  var message = messageData["message"]
-  var pending_user = messageData["pending"]
-  var readby_user = messageData["read_by"]
-  var time = messageData["time"].toDate()
+  // ── Group / support chat message ──────────────────────────────────────────
+  // SPEED (QA, Nov 2026: pushes arrived 2–5 s after sending). Everything this needs is read at once
+  // instead of one read after another (sender, chat doc, mentions, recipients), the chat doc is read
+  // once instead of three times, and the last_* update runs alongside the push instead of before it.
+  //
+  // NAMES: the app shows an A&H team member (role doc chatxadmin or ahmember) to participants as
+  // "A&H Team" — as the sender and in @mentions. The push now says the same thing: team recipients get
+  // the real names, participants get "A&H Team", so a group push may be written as two records.
+  const db = admin.firestore();
+  const TEAM_NAME = "A&H Team";
+  const chatRef = db.collection("supportchat").doc(chatid);
+  const chunk = (arr, n) => { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; };
+  // The profile ids among these profile docs that are A&H team — the app's rule, via each profile's role_ref.
+  const teamOf = async (profileDocs) => {
+    const refs = [...new Map(profileDocs.map(p => p.get("role_ref")).filter(r => r && r.path).map(r => [r.path, r])).values()];
+    const roles = refs.length ? await db.getAll(...refs) : [];
+    const byPath = new Map(roles.map(r => [r.ref.path, r.exists ? r.data() : null]));
+    return new Set(profileDocs.filter(p => {
+      const role = p.get("role_ref") && byPath.get(p.get("role_ref").path);
+      return !!role && (role.chatxadmin === true || role.ahmember === true);
+    }).map(p => p.id));
+  };
 
-  const mentions = message.match(/@\w+/g);
-  console.log("Mentions", mentions);
+  var rawMessage = messageData["message"] || "";
+  var pending_user = messageData["pending"] || [];
+  var readby_user = messageData["read_by"];
+  var time = messageData["time"].toDate();
+  const mentionIds = [...new Set((rawMessage.match(/@\w+/g) || []).map(m => m.slice(1)))];
 
-  if((mentions || []).length != 0){
-    var mentionMap = {}
-    var profileID = []
-    for (let i = 0; i < mentions.length; i++) {
-      const profilemention = mentions[i];
-      profileID.push(profilemention.slice(1))
-    }
-    console.log("Mentioned ProfileID", profileID);
-    for (let a = 0; a < profileID.length; a+=10) {
-      await admin.firestore().collection("profile_data").where("profileid", "in", profileID.slice(a, a+10)).get().then(list =>{
-        list.docs.forEach(doc =>{
-          var data = doc.data()
-          mentionMap["@"+doc.id] = "@"+data["name"]
-        })
-      })
-    }
-    console.log("Mention Map", mentionMap)
-    const replacedText = message.replace(/@\w+/g, match => {
-      return mentionMap[match] || match; // Replace if found, else keep original
-    });
-    message = replacedText
-  }
+  const [senderSnap, chatSnap, mentionSnaps, recipientSnaps, newUserSnaps] = await Promise.all([
+    db.collection("profile_data").where("user_ref", "==", db.collection("user_data").doc(sender_uid)).limit(1).get(),
+    chatRef.get(),
+    Promise.all(chunk(mentionIds, 30).map(ids => db.collection("profile_data").where("profileid", "in", ids).get())),
+    Promise.all(chunk(pending_user, 30).map(uids =>
+      db.collection("profile_data").where("user_ref", "in", uids.map(u => db.collection("user_data").doc(u))).get())),
+    // Members who signed up through EiFlix may only have a new_user_data
+    // profile (uid field; doc id = profile id, as notifyMobileApp looks it up).
+    // A failed batch only leaves out that batch's members.
+    Promise.all(chunk(pending_user, 30).map(uids => db.collection("new_user_data").where("uid", "in", uids).get()
+      .catch(e => {
+        console.log("new_user_data recipient lookup failed", e);
+        return { docs: [] };
+      }))),
+  ]);
+  const senderDoc = senderSnap.docs[0] || null;
+  var sender_name = senderDoc ? senderDoc.get("name") : null;
+  const mentionDocs = mentionSnaps.flatMap(s => s.docs);
+  const recipientDocs = [...new Map(recipientSnaps.flatMap(s => s.docs).map(d => [d.id, d])).values()];
+  // Moved, deleted, blocked or unapproved new_user_data accounts are left out, and so is anyone
+  // already found in profile_data.
+  const recipientIdSet = new Set(recipientDocs.map(d => d.id));
+  const newUserIds = [...new Set(newUserSnaps.flatMap(s => s.docs)
+    .filter(d => isNotifiableNewUser(d.data()) && !recipientIdSet.has(d.id))
+    .map(d => d.id))];
+  const chatData = chatSnap.exists ? (chatSnap.data() || {}) : {};
+  console.log(sender_name, sender_uid);
 
-  console.log("message", message)
+  // @<profileid> → @Name; ids in `asTeam` become "@A&H Team" (what participants see in the app).
+  const mentionName = {};
+  mentionDocs.forEach(d => { mentionName["@" + d.id] = "@" + d.get("name"); });
+  const withNames = (text, asTeam) => text.replace(/@\w+/g, m =>
+    asTeam && asTeam.has(m.slice(1)) ? "@" + TEAM_NAME : (mentionName[m] || m));
+  var message = withNames(rawMessage);
+  console.log("message", message);
 
   // Update Last Chat data
+  // A media-only message has no text, so the chat lists would show nothing. Use the first file's kind
+  // ("image") as both apps do. The web sends files with the message; the Flutter app's files land after
+  // this runs and set last_message to the kind themselves (AppService.uploadMedia).
+  var files = Array.isArray(messageData["files"]) ? messageData["files"] : [];
+  var last_message = message;
+  if (!String(message || "").trim() && files.length && files[0] && files[0]["mediatype"]) {
+    last_message = String(files[0]["mediatype"]);
+  }
   var chatMeta = {
-    last_message: message,
+    last_message: last_message,
     last_pending: pending_user,
     last_read_by: readby_user,
     last_sender_uid: sender_uid,
     last_modification: time,
   }
-
-  await admin.firestore().collection("supportchat").doc(chatid).update(chatMeta).catch(e =>{
+  // Not awaited here: the push does not depend on it, so it runs alongside (awaited before returning).
+  const metaWrite = chatRef.update(chatMeta).catch(e => {
     console.log("Chat meta Error", e)
   });
-  var chat_type = (await admin.firestore().collection("supportchat").doc(chatid).get()).data().type
 
-  if(chat_type == "group"){
-    var supportChatDocSnap = await admin.firestore().collection("supportchat").doc(chatid).get();
-    var supportChatData = supportChatDocSnap.data();
-    var group_name = supportChatData.group_name;
-    var profileToSend = []
-    for (let i = 0; i < pending_user.length; i+=10) {
-      var userRef = pending_user.slice(i, i+10).map(e => admin.firestore().collection("user_data").doc(e))
-      await admin.firestore().collection("profile_data").where("user_ref", "in", userRef).get().then(async (profile)=>{
-        profile.forEach(doc=>{
-          if(!profileToSend.includes(doc.id)) profileToSend.push(doc.id)
-        })
-      })
-    }
-
-    await commonService.saveNotificationRecord({
-      title: `New message in ${group_name}`,
-      message: `${sender_name}: ${message}`,
-      subtitle: null,
-      date: admin.firestore.FieldValue.serverTimestamp(),
-      landingpage: null,
-      logged: false,
-      profileid: profileToSend,
-      sticky: false,
-      notificationtype: "groupchat",
-      notificationimage: null,
-      metadata: {
-        "type" : "chatx",
-        "chatType": "group",
-        "groupname":group_name,
-        "groupprofile":supportChatData.group_profile,
-        "click_action": "FLUTTER_NOTIFICATION_CLICK",
-        "messageRef": supportChatData.id,
-        "groupref": supportChatData.id,
-        "messageid": snapshot.params.msgid, // badge timing guard (unreadbadge.js)
-      }
-    });
+  if (chatData.type != "group") {
+    await metaWrite;
+    return;
   }
+
+  var group_name = chatData.group_name;
+  const [senderTeam, recipientTeam, mentionTeam] = await Promise.all([
+    senderDoc ? teamOf([senderDoc]) : Promise.resolve(new Set()),
+    teamOf(recipientDocs),
+    teamOf(mentionDocs),
+  ]);
+  const senderIsTeam = !!senderDoc && senderTeam.has(senderDoc.id);
+  const teamIds = recipientDocs.filter(d => recipientTeam.has(d.id)).map(d => d.id);
+  // new_user_data members have no role_ref, so they're never A&H team.
+  const participantIds = [...recipientDocs.filter(d => !recipientTeam.has(d.id)).map(d => d.id), ...newUserIds];
+  // The sender's name as the message stores it when no profile_data name was found.
+  var pushSender = sender_name || messageData["sendername"] || "Someone";
+
+  const record = (text, profileid) => commonService.saveNotificationRecord({
+    title: `New message in ${group_name}`,
+    message: text,
+    subtitle: null,
+    date: admin.firestore.FieldValue.serverTimestamp(),
+    landingpage: null,
+    logged: false,
+    profileid: profileid,
+    sticky: false,
+    notificationtype: "groupchat",
+    notificationimage: null,
+    metadata: {
+      "type" : "chatx",
+      "chatType": "group",
+      "groupname":group_name,
+      "groupprofile":chatData.group_profile,
+      "click_action": "FLUTTER_NOTIFICATION_CLICK",
+      "messageRef": chatData.id,
+      "groupref": chatData.id,
+      "messageid": snapshot.params.msgid, // badge timing guard (unreadbadge.js)
+    },
+    // Group chats are shared by Breakthroughs and EiFlix — notify both apps.
+    receivingapp: "all",
+  });
+
+  const writes = [metaWrite];
+  // The A&H team sees real names, as in the app.
+  if (teamIds.length) writes.push(record(`${pushSender}: ${chatPushText(message, messageData)}`, teamIds));
+  // Participants see "A&H Team" for a team sender and for team members tagged in the message.
+  if (participantIds.length) {
+    writes.push(record(`${senderIsTeam ? TEAM_NAME : pushSender}: ${chatPushText(withNames(rawMessage, mentionTeam), messageData)}`, participantIds));
+  }
+  await Promise.all(writes);
 });
 
 // exports.createTwilioWhatsAppTemplate = onDocumentCreated('twilio_templates/{docid}',async (event) => {
@@ -4789,16 +4950,29 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
         // person, and everyone who replied in the thread — minus the author.
         const ids = new Set();
         const questionDoc = await admin.firestore().collection("workshopQA").doc(data["replyid"]).get();
-        if (questionDoc.exists && questionDoc.data()["profileid"]) {
-          ids.add(questionDoc.data()["profileid"]);
+        const questionData = questionDoc.exists ? (questionDoc.data() || {}) : {};
+        // "Admin Only" threads (CMS "Move to Admin Only" sets onetoone: true on
+        // the question and its replies) are private to the asker and the team:
+        // only the question's author is notified, never the tagged person or
+        // the other people who replied before the thread was moved.
+        const isPrivate = data["onetoone"] === true || questionData["onetoone"] === true;
+        if (questionData["profileid"]) {
+          ids.add(questionData["profileid"]);
         }
-        if (data["tag"]) {
-          ids.add(data["tag"]);
+        if (!isPrivate) {
+          if (data["tag"]) {
+            ids.add(data["tag"]);
+          }
+          const threadReplies = await admin.firestore().collection("workshopQA").where("replyid", "==", data["replyid"]).get();
+          threadReplies.docs.forEach(d => { const p = d.data()["profileid"]; if (p) ids.add(p); });
+        } else {
+          console.log("EiFlix Q&A push: private (Admin Only) thread, notifying the asker only");
         }
-        const threadReplies = await admin.firestore().collection("workshopQA").where("replyid", "==", data["replyid"]).get();
-        threadReplies.docs.forEach(d => { const p = d.data()["profileid"]; if (p) ids.add(p); });
         ids.delete(authorId);
         recipientIds = [...ids];
+      } else if (data["onetoone"] === true) {
+        // A question created as "Admin Only" is never announced to the workshop.
+        console.log("EiFlix Q&A push: private (Admin Only) question, no workshop push");
       } else {
         // A new question notifies every enrolled participant — minus the author.
         const enrolled = await admin.firestore().collection("workshop participant enrolled")
@@ -4829,6 +5003,10 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
               type: "workshop_qa",
               workshopId: `${data["workshopId"]}`,
               workshopTitle: `${workshopname}`,
+              // Which thread to open on tap: the question, and the new message
+              // in it (the question itself for a new question).
+              questionId: `${isReply ? data["replyid"] : snapshot.id}`,
+              messageId: `${snapshot.id}`,
               click_action: "FLUTTER_NOTIFICATION_CLICK",
             },
             android: { priority: "high", notification: { channelId: "eiflix_qa", sound: "default" } },
@@ -4850,9 +5028,77 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
     }
   });
 
-  exports.workshopFormsSubmission = onDocumentCreated({document: "formsByClient/{docid}", database: "firestore-forms"}, async (document) => {
+  // Forms sent to SalesCRM (POST /v1/forms, the CRM's "EiFlix-funnel" key). Production only: the key is the live CRM's.
+  //  1. A form whose formid is in classify/formstocrm `formsid`: sent for EVERY user, workshop form or not.
+  //  2. Any form of a user who signed up on EiFlix: profileid in new_user_data (2026-12-18; until then only workshop
+  //     forms of users who came through an A&H affiliate link).
+  const SALESCRM_EIFLIX_FORMS_KEY = defineSecret("SALESCRM_EIFLIX_FORMS_KEY");
+  const SALESCRM_FORMS_URL = "https://us-central1-salesleadcrm.cloudfunctions.net/crmApi/v1/forms";
+
+  // An answer as text. A date (Timestamp) is the day picked: the app stores local midnight, so +12 h in UTC is that day.
+  function crmAnswerText(value) {
+    if (value === undefined || value === null || value === "") return null;
+    if (typeof value.toDate === "function") return new Date(value.toDate().getTime() + 12 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    if (Array.isArray(value)) return value.map(crmAnswerText).filter((v) => v !== null).join(", ") || null;
+    if (typeof value === "object") return Object.entries(value).map(([k, v]) => `${k.trim()}: ${crmAnswerText(v) ?? ""}`).join(", ") || null;
+    return String(value);
+  }
+
+  async function sendFormToCrm(docid, data) {
+    if (!commonService.production) return;
+    const profileid = data["profileid"];
+    if (!profileid) return;
+    const db = admin.firestore();
+    let profile = null;
+    let why = null;
+    // 1. The formid is in classify/formstocrm `formsid`: every user (profile_data, else new_user_data).
+    const list = await db.collection("classify").doc("formstocrm").get();
+    const formsid = list.exists && Array.isArray(list.data()["formsid"]) ? list.data()["formsid"].map((id) => String(id).trim()) : [];
+    if (data["formid"] != null && formsid.includes(String(data["formid"]).trim())) {
+      profile = await getProfileData(profileid);
+      why = "formstocrm";
+    } else {
+      // 2. Any form of an EiFlix user: the profile id is in new_user_data (every EiFlix sign-up is a CRM lead).
+      const userSnap = await db.collection("new_user_data").doc(profileid).get();
+      if (userSnap.exists) {
+        profile = userSnap.data();
+        const affiliate = profile["affiliate"];
+        why = affiliate && typeof affiliate === "object" && affiliate["code"] ? affiliate["code"] : "eiflix user";
+      }
+    }
+    if (!profile) return;
+    // profile_data has `number` + `countrycode`, new_user_data `phonenumber` + `countryCode`.
+    const number = profile["number"] ?? profile["phonenumber"];
+    const code = String(profile["countrycode"] || profile["countryCode"] || "+91").trim();
+    const body = {
+      email: profile["email"] || null,
+      name: profile["name"] || null,
+      phone: number ? `${code.startsWith("+") ? code : `+${code}`} ${String(number).trim()}` : null,
+      formname: data["formname"] || null,
+      formid: data["formid"] != null ? String(data["formid"]) : null,
+      submissionid: docid,
+      answers: (Array.isArray(data["formarray"]) ? data["formarray"] : [])
+        .filter((f) => f && f["fieldname"])
+        .map((f) => ({ question: String(f["fieldname"]).trim(), answer: crmAnswerText(f["value"]) }))
+        .slice(0, 100), // the CRM takes at most 100 answers
+    };
+    const res = await axios.post(SALESCRM_FORMS_URL, body, {
+      headers: { "Authorization": `Bearer ${SALESCRM_EIFLIX_FORMS_KEY.value()}`, "Content-Type": "application/json" },
+      timeout: 15000,
+      validateStatus: () => true,
+    });
+    console.log(`sendFormToCrm: form ${docid} (${why}) -> SalesCRM ${res.status}`, JSON.stringify(res.data).slice(0, 500));
+  }
+
+  exports.workshopFormsSubmission = onDocumentCreated({document: "formsByClient/{docid}", database: "firestore-forms", secrets: [SALESCRM_EIFLIX_FORMS_KEY]}, async (document) => {
     var snapshot = document.data;
     var data = snapshot.data();
+    // SalesCRM first, for every form (listed in classify/formstocrm, or an EiFlix user's), workshop form or not.
+    try {
+      await sendFormToCrm(snapshot.id, data);
+    } catch (e) {
+      console.error("sendFormToCrm failed:", e.message);
+    }
     if (data["workshopref"] == null) {
       console.log("workshopref is null or doesn't exist, skipping function execution");
       return;
@@ -4955,425 +5201,63 @@ exports.ChatxNotification = onDocumentCreated("supportchat/{chatid}/messages/{ms
   }
 );
 
-exports.workshopprogressmessagev2 = onRequest({ 
-  cors: true,
-  timeoutSeconds: 300,
-  memory: '512MiB',
-  secrets: [commonService.postmarkSecrets.POSTMARK_STARLABS_V1],
-  ...commonService.postmarkEgress,
-}, async (req, res) => {
-  if (req.method !== 'POST') {
-    res.status(405).send('Method Not Allowed');
+// "Schedule" in the Send WhatsApp dialog (whatsapp-schedule.js): everything it needs from outside.
+// Signed-in people only: cancelling a message takes no more than its id.
+async function workshopWhatsappSchedule(req, res) {
+  let uid;
+  try {
+    uid = (await admin.auth().verifyIdToken((req.get('Authorization') || '').replace(/^Bearer /, ''))).uid;
+  } catch (error) {
+    console.warn('WhatsApp schedule without a valid sign-in:', error.code || error.message);
+    res.status(401).json({ ok: false, state: req.body.action === 'cancel' ? 'in' : 'out', reason: 'Sign in again, then try once more.' });
     return;
   }
-  const { type } = req.body;
-  console.log("Request type:", type);
-  if (type === 'mail') {
-    const { subject, message, recipients } = req.body;
-    console.log("Bulk email request:", { subject, recipientsCount: recipients?.length });
 
-    if (!subject || !message || !recipients || !Array.isArray(recipients) || recipients.length === 0) {
-      res.status(400).send("Missing required fields for bulk email send");
-      return;
-    }
-    
-    let successCount = 0;
-    let failureCount = 0;
-    const results = [];
-    const errors = [];
-    
-    const sendEmailBulk = recipients.map(async (recipient) => {
-      const { email, name } = recipient;
-
-      if (!email || !name) {
-        return { success: false, email, error: 'Missing required fields' };
-      }
-
-      try {
-
-        await commonService.postmarkClient.sendEmailWithTemplate({
-          From: "starlabs@excellenceinstallation.com",
-          To: email,
-          TemplateAlias: "workshopprogressmessage",
-          TemplateModel: {
-            name: name,
-            subject: subject,
-            message: message
-          }
-        });
-
-        // var dataModel = {
-        //   name: name,
-        //   subject: subject,
-        //   message: message
-        // }
-        // await commonService.createEmailArchiveDocument({
-        //   emailData : dataModel,
-        //   datamodel : dataModel,
-        //   attachments : [],
-        //   emailTo : [email],
-        //   emailMap : [{[email] : }],
-        //   fileURL : '',
-        //   from:'starlabs@excellenceinstallation.com',
-        //   notes : '',
-        //   profileId : [],
-        //   postmarkTemplateId: '42136886',
-        //   templateAlias:'workshopprogressmessage'
-        // });
-
-        console.log(`Email sent to ${name} (${email})`);
-        return { success: true, email, name };
-
-      } catch (error) {
-        console.error(`Failed to send email to ${email}:`, error);
-        return {
-          success: false,
-          email,
-          name,
-          error: error.message || 'Unknown error'
-        };
-      }
-    });
-    
-    const emailResult = await Promise.allSettled(sendEmailBulk);
-    emailResult.forEach((result) => {
-      if (result.status === 'fulfilled') {
-        const value = result.value;
-        results.push(value);
-        if (value.success) {
-          successCount++;
-        } else {
-          failureCount++;
-          if (value.error) {
-            errors.push(`${value.email}: ${value.error}`);
-          }
-        }
-      } else {
-        failureCount++;
-        results.push({ success: false, error: result.reason });
-        errors.push(`Unknown recipient: ${result.reason}`);
-      }
-    });
-
-    console.log(`Bulk email send completed: ${successCount} success, ${failureCount} failed`);
-    res.status(200).json({
-      message: "Bulk email send completed",
-      successCount,
-      failureCount,
-      totalProcessed: recipients.length,
-      results: results,
-      errors: errors
-    });
-  }
-  
-  else if (type === 'whatsapp') {
-    const { templateName, participants, chunkInfo } = req.body;
-    
-    console.log("WhatsApp bulk request:", { 
-      templateName, 
-      participantsCount: participants?.length,
-      chunkInfo 
-    });
-
-    if (!templateName || !participants || !Array.isArray(participants) || participants.length === 0) {
-      res.status(400).json({
-        message: "Missing required fields for WhatsApp bulk send",
-        successCount: 0,
-        failureCount: 0,
-        totalProcessed: 0,
-        errors: ["Missing templateName or participants"]
-      });
-      return;
-    }
-
-    var apikey = null;
-    var serverid = null;
-    await admin.firestore().collection("classify").doc("wati").get().then((wati) => {
-      if(wati.exists) {
-        const watiServerId = commonService.eventWatiServerId || '101723';
-        const watiData = wati.data()[watiServerId]
-        apikey = watiData['watitoken'];
-        serverid = watiServerId;
-      }
-    })
-
-    const WATI_BASE_URL = `https://live-mt-server.wati.io/${serverid}`;
-    const WATI_API_TOKEN = apikey;
-
-    const errors = [];
-    let successCount = 0;
-    let failureCount = 0;
-
+  const serverid = commonService.eventWatiServerId;
+  const callWati = async (method, path, data, timeout) => {
+    // Never throws: a message in several parts must be taken out again when one of them fails.
+    let config;
     try {
-      const validReceivers = [];
-      const invalidParticipants = [];
-      participants.forEach((participant, index) => {
-        const phone = participant.phonenumber?.toString().trim();
-        if (!phone || phone.length < 10) {
-          invalidParticipants.push({
-            index,
-            name: participant.name,
-            phone,
-            reason: 'Invalid phone number format'
-          });
-          return;
-        }
-
-        validReceivers.push({
-          whatsappNumber: phone,
-          customParams: participant.customParams.map(param => ({
-            name: param.name,
-            value: param.value
-          }))
-        });
-      });
-
-      if (invalidParticipants.length > 0) {
-        console.log('Invalid participants:', invalidParticipants);
-        invalidParticipants.forEach(p => {
-          errors.push(`Invalid phone for ${p.name}: ${p.phone || 'empty'}`);
-        });
-        failureCount += invalidParticipants.length;
-      }
-
-      if (validReceivers.length === 0) {
-        res.status(200).json({
-          message: "No valid recipients to send",
-          successCount: 0,
-          failureCount: participants.length,
-          totalProcessed: participants.length,
-          errors: errors
-        });
-        return;
-      }
-
-      const endpoint = `${WATI_BASE_URL}/api/v1/sendTemplateMessages`;
-      
-      const headers = {
-        'Authorization': `Bearer ${WATI_API_TOKEN}`,
-        'Content-Type': 'application/json-patch+json',
-      };
-
-      const broadcastName = chunkInfo 
-        ? `Workshop_${Date.now()}_chunk${chunkInfo.chunkIndex}`
-        : `Workshop_${Date.now()}`;
-
-      const broadcastData = {
-        template_name: templateName,
-        broadcast_name: broadcastName,
-        receivers: validReceivers
-      };
-
-      console.log('Sending broadcast:', {
-        template_name: broadcastData.template_name,
-        broadcast_name: broadcastData.broadcast_name,
-        receiversCount: validReceivers.length,
-        chunkInfo
-      });
-      let response;
-      let retryCount = 0;
-      const maxRetries = 2;
-
-      while (retryCount <= maxRetries) {
-        try {
-          response = await axios.post(endpoint, broadcastData, { 
-            headers,
-            timeout: 60000
-          });
-          break;
-        } catch (error) {
-          retryCount++;
-          if (error.response?.status === 429) {
-            if (retryCount <= maxRetries) {
-              console.log(`Rate limited, retrying in ${retryCount * 2} seconds...`);
-              await new Promise(resolve => setTimeout(resolve, retryCount * 2000));
-              continue;
-            }
-          }
-          if ((error.response?.status === 401 || error.response?.status === 404) && retryCount === 1) {
-            const endpointV2 = `${WATI_BASE_URL}/api/v2/sendTemplateMessages`;
-            console.log('Trying v2 endpoint...');
-            response = await axios.post(endpointV2, broadcastData, { 
-              headers,
-              timeout: 60000 
-            });
-            break;
-          }
-          
-          if (retryCount > maxRetries) {
-            throw error;
-          }
-        }
-      }
-      console.log('WATI Broadcast response:', JSON.stringify(response.data, null, 2));
-      const watiResult = response.data;
-      const watiErrors = [];
-      if (watiResult.result === true || watiResult.result === 'true') {
-        successCount += validReceivers.length;
-      } else if (watiResult.result === false) {
-        if (watiResult.invalidContacts && Array.isArray(watiResult.invalidContacts)) {
-          watiResult.invalidContacts.forEach(contact => {
-            failureCount++;
-            const errorInfo = {
-              phone: contact.whatsappNumber || contact.number || contact,
-              name: contact.name || contact.contactName,
-              reason: contact.reason || contact.error || 'Invalid contact'
-            };
-            watiErrors.push(errorInfo);
-            errors.push(`${errorInfo.phone}: ${errorInfo.reason}`);
-          });
-          successCount += (validReceivers.length - watiResult.invalidContacts.length);
-        }
-        if (watiResult.failedMessages && Array.isArray(watiResult.failedMessages)) {
-          watiResult.failedMessages.forEach(failed => {
-            failureCount++;
-            const errorInfo = {
-              phone: failed.whatsappNumber || failed.number,
-              name: failed.name || failed.contactName,
-              reason: failed.reason || failed.failureReason || failed.error || 'Message failed'
-            };
-            watiErrors.push(errorInfo);
-            errors.push(`${errorInfo.phone}: ${errorInfo.reason}`);
-          });
-        }
-        if (watiResult.contacts && Array.isArray(watiResult.contacts)) {
-          watiResult.contacts.forEach(contact => {
-            if (contact.status === 'failed' || contact.status === 'error') {
-              failureCount++;
-              const errorInfo = {
-                phone: contact.whatsappNumber || contact.number,
-                name: contact.name,
-                reason: contact.reason || contact.error || contact.statusMessage || 'Delivery failed'
-              };
-              watiErrors.push(errorInfo);
-              errors.push(`${errorInfo.phone}: ${errorInfo.reason}`);
-            } else {
-              successCount++;
-            }
-          });
-        }
-        if (watiResult.errors && Array.isArray(watiResult.errors)) {
-          watiResult.errors.forEach(err => {
-            const errorInfo = {
-              phone: err.whatsappNumber || err.number || err.phone,
-              name: err.name || err.contactName,
-              reason: err.message || err.reason || err.error || 'Unknown error'
-            };
-            watiErrors.push(errorInfo);
-            errors.push(`${errorInfo.phone || 'Unknown'}: ${errorInfo.reason}`);
-            failureCount++;
-          });
-        }
-        if (watiErrors.length === 0 && failureCount === 0) {
-          failureCount = validReceivers.length;
-          const errorReason = watiResult.info || watiResult.message || watiResult.error || 'Broadcast failed';
-          errors.push(`Broadcast failed: ${errorReason}`);
-          watiErrors.push({
-            phone: null,
-            name: null,
-            reason: errorReason
-          });
-        }
-      } else {
-        if (watiResult.data && watiResult.data.contacts) {
-          watiResult.data.contacts.forEach(contact => {
-            if (contact.status === 'failed' || contact.errorMessage) {
-              failureCount++;
-              const errorInfo = {
-                phone: contact.whatsappNumber,
-                name: contact.name,
-                reason: contact.errorMessage || contact.reason || 'Delivery failed'
-              };
-              watiErrors.push(errorInfo);
-              errors.push(`${errorInfo.phone}: ${errorInfo.reason}`);
-            } else {
-              successCount++;
-            }
-          });
-        } else {
-          successCount += validReceivers.length;
-        }
-      }
-      const categorizedWatiErrors = watiErrors.map(err => {
-        let errorType = 'unknown';
-        const reasonLower = (err.reason || '').toLowerCase();
-        
-        if (reasonLower.includes('missing customer attributes') || 
-            reasonLower.includes('custom attributes have not been set') ||
-            reasonLower.includes('check contact information')) {
-          errorType = 'attribute';
-        } else if (reasonLower.includes('undeliverable') || 
-                   reasonLower.includes('not on whatsapp') ||
-                   reasonLower.includes('delivery failed')) {
-          errorType = 'delivery';
-        } else if (reasonLower.includes('invalid') || 
-                   reasonLower.includes('phone number')) {
-          errorType = 'validation';
-        }
-        
-        return { ...err, errorType };
-      });
-
-      res.status(200).json({
-        message: "Broadcast processed",
-        broadcastName: broadcastName,
-        templateName: templateName,
-        successCount: successCount,
-        failureCount: failureCount,
-        totalProcessed: participants.length,
-        validReceivers: validReceivers.length,
-        invalidReceivers: invalidParticipants.length,
-        chunkInfo: chunkInfo,
-        errors: errors,
-        watiErrors: categorizedWatiErrors,
-        watiResponse: {
-          result: watiResult.result,
-          info: watiResult.info
-        }
-      });
-
+      config = (await admin.firestore().collection('classify').doc('wati').get()).data()?.[serverid];
     } catch (error) {
-      console.error('Failed to send broadcast:', {
-        status: error.response?.status,
-        statusText: error.response?.statusText,
-        data: error.response?.data,
-        message: error.message
-      });
-      let errorMessage = error.message;
-      if (error.response?.data) {
-        if (typeof error.response.data === 'string') {
-          errorMessage = error.response.data;
-        } else if (error.response.data.message) {
-          errorMessage = error.response.data.message;
-        } else if (error.response.data.info) {
-          errorMessage = error.response.data.info;
-        }
-      }
-
-      errors.push(`API Error: ${errorMessage}`);
-      
-      res.status(200).json({
-        message: "Broadcast failed",
-        broadcastName: null,
-        templateName: templateName,
-        successCount: 0,
-        failureCount: participants.length,
-        totalProcessed: participants.length,
-        chunkInfo: chunkInfo,
-        errors: errors,
-        errorDetails: {
-          status: error.response?.status,
-          message: errorMessage
-        }
-      });
+      console.error('Could not read the WhatsApp settings:', error);
+      return { status: 400, body: { description: 'The WhatsApp settings could not be read' } };
     }
-  }
-  else {
-    res.status(400).send("Invalid type");
-  }
-});
+    if (!config?.watitoken) return { status: 400, body: { description: 'WhatsApp is not set up here' } };
+    try {
+      const answer = await axios.request({
+        method, url: `https://live-mt-server.wati.io/${serverid}/api/v1/broadcast/${path}`, data, timeout, validateStatus: () => true,
+        headers: { Authorization: `Bearer ${config.watitoken.trim()}`, 'Content-Type': 'application/json', accept: 'application/json' },
+      });
+      return { status: answer.status, body: answer.data };
+    } catch (error) {
+      console.error(`WATI ${method}: no answer`, error.code || error.message);
+      const neverSent = ['ENOTFOUND', 'ECONNREFUSED', 'EAI_AGAIN'].includes(error.code);
+      return neverSent ? { status: 400, body: { description: 'WATI could not be reached' } } : { status: 0, body: null };
+    }
+  };
 
-exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonService.postmarkSecrets.POSTMARK_STARLABS_V1], ...commonService.postmarkEgress }, async (req, res) => {
+  try {
+    const answer = await handleSchedule(req.body, {
+      now: () => Date.now(),
+      heldIds: () => commonService.getDeliveryHeldProfileIds(),
+      // WATI took 20 to 60 s for 130 people
+      schedule: (data) => callWati('POST', 'scheduleBroadcast', data, 240000),
+      cancel: (id) => callWati('DELETE', `deleteScheduledBroadcast/${encodeURIComponent(id)}`, undefined, 60000),
+    });
+    // who and what: nothing is stored, so this log is the only record on our side
+    console.log('WhatsApp schedule:', {
+      action: req.body.action, uid, name: req.body.broadcastName, at: req.body.scheduledAt, id: req.body.id,
+      state: answer.state, people: answer.people, made: answer.made?.map((m) => m.id), reason: answer.reason,
+    });
+    res.json(answer);
+  } catch (error) {
+    console.error('WhatsApp schedule failed:', error);
+    res.status(500).json({ ok: false, state: 'unsure', reason: '' });
+  }
+}
+
+exports.workshopprogressmessage = onRequest({ cors: true, timeoutSeconds: 1800, secrets: [commonService.postmarkSecrets.POSTMARK_STARLABS_V1], ...commonService.postmarkEgress }, async (req, res) => {
   if (req.method !== 'POST') {
     res.status(405).send('Method Not Allowed');
     return;
@@ -5381,6 +5265,35 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
 
   const { type } = req.body;
   console.log("Request type:", type);
+
+  if (type === 'whatsapp-schedule') {
+    await workshopWhatsappSchedule(req, res);
+    return;
+  }
+
+  // Delivery on hold (operator 2026-10-13): nobody whose profile_data or
+  // new_user_data doc has deliveryonhold == true is sent this communication —
+  // mail or WhatsApp. false or no field means send as normal. The document id
+  // IS the profileid the screens send with each recipient (the New Users screen
+  // sends new_user_data people here). A recipient that arrives without a
+  // profileid (an older caller) cannot be checked and is sent as before.
+  // If the lookup itself fails, send NOTHING: messaging someone on hold is the
+  // worse mistake, and the screens already report a failed send.
+  let heldSet;
+  try {
+    heldSet = await commonService.getDeliveryHeldProfileIds();
+  } catch (error) {
+    console.error('Could not read delivery-on-hold profiles; nothing sent:', error);
+    res.status(500).json({
+      message: "Could not check delivery-on-hold profiles; nothing was sent",
+      error: error.message || 'Unknown error',
+      successCount: 0,
+      failureCount: 0
+    });
+    return;
+  }
+  const isHeld = (entry) => !!(entry && entry.profileid && heldSet.has(String(entry.profileid)));
+  console.log("Delivery-on-hold profiles:", heldSet.size);
 
   // Email - BULK 
   if (type === 'mail') {
@@ -5391,10 +5304,27 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
       res.status(400).send("Missing required fields for bulk email send");
       return;
     }
+    const heldRecipients = recipients.filter(isHeld);
+    const sendableRecipients = recipients.filter((r) => !isHeld(r));
+    if (heldRecipients.length) {
+      console.log(`Skipping ${heldRecipients.length} delivery-on-hold recipient(s):`, heldRecipients.map((r) => r.profileid));
+    }
+    if (sendableRecipients.length === 0) {
+      res.status(200).json({
+        message: "All recipients are on delivery hold — nothing sent",
+        successCount: 0,
+        failureCount: 0,
+        heldCount: heldRecipients.length,
+        heldProfileIds: heldRecipients.map((r) => r.profileid),
+        totalProcessed: recipients.length,
+        results: []
+      });
+      return;
+    }
     let successCount = 0;
     let failureCount = 0;
     const results = [];
-    const sendEmailBulk = recipients.map(async (recipient) => {
+    const sendEmailBulk = sendableRecipients.map(async (recipient) => {
       const { email, name } = recipient;
 
       if (!email || !name) {
@@ -5466,6 +5396,8 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
       message: "Bulk email send completed",
       successCount,
       failureCount,
+      heldCount: heldRecipients.length,
+      heldProfileIds: heldRecipients.map((r) => r.profileid),
       totalProcessed: recipients.length,
       results: results
     });
@@ -5476,6 +5408,25 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
 
     if (!templateName || !participants || !Array.isArray(participants) || participants.length === 0) {
       res.status(400).send("Missing required fields for WhatsApp bulk send");
+      return;
+    }
+
+    const heldParticipants = participants.filter(isHeld);
+    const sendableParticipants = participants.filter((p) => !isHeld(p));
+    if (heldParticipants.length) {
+      console.log(`Skipping ${heldParticipants.length} delivery-on-hold participant(s):`, heldParticipants.map((p) => p.profileid));
+    }
+    // Nobody left: return before fetching the WATI token or calling WATI with an empty broadcast.
+    if (sendableParticipants.length === 0) {
+      res.status(200).json({
+        message: "All participants are on delivery hold — nothing sent",
+        templateName: templateName,
+        successCount: 0,
+        failureCount: 0,
+        heldCount: heldParticipants.length,
+        heldProfileIds: heldParticipants.map((p) => p.profileid),
+        totalProcessed: participants.length
+      });
       return;
     }
 
@@ -5502,7 +5453,7 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
         'Content-Type': 'application/json-patch+json', 
       };
 
-      const receivers = participants.map(participant => ({
+      const receivers = sendableParticipants.map(participant => ({
         whatsappNumber: participant.phonenumber,
         customParams: participant.customParams.map(param => ({
           name: param.name,
@@ -5538,19 +5489,21 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
       
       console.log('Broadcast response:', response.data);
 
-      // res.status(200).json({
-      //   message: "Broadcast sent successfully",
-      //   successCount: receivers.length,
-      //   failureCount: 0,
-      //   totalProcessed: participants.length,
-      //   broadcastDetails: response.data
-      // });
+      // WATI answers 200 even when it refused people: the screens get who, and why.
+      const outcome = readWatiAnswer(response.data, sendableParticipants);
+      if (!outcome.recognised) {
+        console.warn('WATI answered in a shape we do not know; everyone is counted as sent');
+      }
+
       res.status(200).json({
-        message: "Broadcast sent successfully",
+        message: outcome.failedCount === 0 ? "Broadcast sent successfully" : "Broadcast processed",
         broadcastName: broadcastData.broadcast_name,
         templateName: templateName,
-        successCount: receivers.length,
-        failureCount: 0,
+        successCount: outcome.sentCount,
+        failureCount: outcome.failedCount,
+        watiErrors: outcome.watiErrors,
+        heldCount: heldParticipants.length,
+        heldProfileIds: heldParticipants.map((p) => p.profileid),
         totalProcessed: participants.length,
         broadcastDetails: response.data
       });
@@ -5566,9 +5519,11 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
       res.status(500).json({
         message: "Failed to send broadcast",
         error: error.response?.data || error.message,
+        reason: watiText(error.response?.data) || error.message,
         errorStatus: error.response?.status,
         successCount: 0,
-        failureCount: participants.length,
+        failureCount: sendableParticipants.length,
+        heldCount: heldParticipants.length,
         totalProcessed: participants.length
       });
     }
@@ -5687,3 +5642,210 @@ exports.workshopprogressmessage = onRequest({ cors: true, secrets: [commonServic
       }
     }
   );
+
+// communication scheudle
+
+// Sends each planner item at (or just after) its scheduledAt, never before. Rules (2026-12-23, starlabs-test run):
+//  - due      = status 'scheduled' and scheduledAt <= now. One-field query, so no composite index is needed.
+//  - catch-up = an item up to 2 hours overdue (a late or skipped run) is still sent; older ones become 'missed'.
+//  - runs every minute (operator, 2026-12-23), so a send lands within about a minute of its slot.
+//  - claim    = a transaction moves it scheduled -> 'sending' first, so overlapping runs never send it twice.
+//  - outcome  = 'send' (sentAt, resolvedcount) or 'failed' (error). Nothing is left 'scheduled' after its slot.
+// timeoutSeconds 300: getContacts reads participant metadata per item; a timeout mid-run would strand 'sending' items.
+const PLANNER_CATCH_UP_MS = 2 * 60 * 60 * 1000;
+
+exports.communicationPlannerSchedule = onSchedule({ schedule: "every 1 minutes", timeoutSeconds: 300 }, async () => {
+  const now = new Date();
+  const day = String(now.getDate()).padStart(2, '0');
+	const month = String(now.getMonth() + 1).padStart(2, '0');
+	const year = now.getFullYear();
+	const hours = String(now.getHours()).padStart(2, '0');
+	const minutes = String(now.getMinutes()).padStart(2, '0');
+	const seconds = String(now.getSeconds()).padStart(2, '0');
+
+  try {
+    // every scheduled item (a handful at most), then due / too-late / not-yet decided here
+    const scheduledSnap = await admin.firestore().collection('communication planner').where('status' , '==' , 'scheduled').get();
+    const dueDocs = [];
+    for (const d of scheduledSnap.docs) {
+      const at = d.data()?.scheduledAt?.toDate?.();
+      if (!at || at.getTime() > now.getTime()) continue;            // not due yet (never early)
+      if (now.getTime() - at.getTime() > PLANNER_CATCH_UP_MS) {     // more than 2 hours late: do not send
+        await d.ref.set({ status: 'missed', missedAt: now, error: 'Not sent: more than 2 hours past the scheduled time' }, { merge: true });
+        console.log('missed (over 2 hours late):', d.id, d.data()?.title);
+        continue;
+      }
+      dueDocs.push(d);
+    }
+    const allCommunication = [];
+
+    // fetching email templates 
+    const emailTemplateId = dueDocs.map((c)=> c.data()['emailtemplate']?.['templatealias']).filter((id)=>id);
+    const emailTemplateMap = {};
+
+    if (emailTemplateId.length > 0) {
+      const emailSnap = await admin.firestore().collection('email templates').where('templatealias','in',emailTemplateId).get();
+      for (const templateRef of emailSnap.docs) {
+        const template = templateRef.data();
+        const alias = template['templatealias'];
+        emailTemplateMap[alias] = template;
+      }
+    }
+
+    // loop through the communications
+    for (const communicationRef of dueDocs) {
+      // claim it: only the run that moves it scheduled -> sending sends it
+      const claimed = await admin.firestore().runTransaction(async (tx) => {
+        const fresh = await tx.get(communicationRef.ref);
+        if (fresh.data()?.status !== 'scheduled') return false;
+        tx.update(communicationRef.ref, { status: 'sending', claimedAt: new Date() });
+        return true;
+      }).catch((e) => { console.error('claim failed', communicationRef.id, e); return false; });
+      if (!claimed) continue;
+
+      const fail = (error) => communicationRef.ref.set({ status: 'failed', failedAt: new Date(), error }, { merge: true })
+        .catch((e) => console.error('could not mark failed', communicationRef.id, e));
+      try {
+        const batch = admin.firestore().batch();
+
+        const communication = communicationRef.data();
+        const emailTemplate = communication?.emailtemplate ?? null
+        const watitemplate = communication?.watitemplate ?? null;
+        const savedFilter = communication?.savedfilter ?? null;
+        
+        // check for saved filter
+        if ([null , undefined , ''].includes(savedFilter)) {
+          console.log('no saved filter : ' , communication?.title);
+          await fail('No saved filter on this communication');
+          continue
+        }
+        
+        const numbers = [];
+        const numbermap = {};
+        const emails = [];
+        const emailMap = {};
+        const profileIds = [];
+  
+        // query participant based on saved filter
+        const participants = await getContacts(admin.firestore(), savedFilter);
+        if(participants.length === 0) {
+          await fail('No one matched the saved filter at send time (delivery hold included)');
+          continue;
+        }
+  
+        
+        // communciation created by
+        const createdBy = (communication?.lastupated ?? [])?.reduce((recent , current )=> {
+          return recent?.date?.toDate() > current?.date?.toDate() ? recent : current 
+        }, null)
+        
+        for (const profile of participants) {
+          if (profile?.profileid) {
+            // for wati
+            if (profile?.number) {
+              numbers.push(profile?.number);
+              numbermap[profile.number] = profile.profileid;
+            }
+            
+            // for email
+            if (profile?.email) {
+              emails.push(profile?.email);
+              emailMap[profile.email] = profile?.profileid;
+            }
+            
+            profileIds.push(profile.profileid)
+          }
+        }
+        
+        // create broadcast name
+        const tag = `${day}_${month}_${year}_${hours}_${minutes}_${seconds}`;
+        const broadCastName = profileIds.length === 1 ? `Individual_${tag}` : `Broadcast_${tag}`;
+  
+        // email configuration
+  
+        if (emailTemplate) {
+          const templateAlias = emailTemplate['templatealias'];
+          const postMarkTemplate = emailTemplateMap[templateAlias];
+          
+          if (postMarkTemplate) {
+            const emailArchiveDocRef = admin.firestore().collection('email archive').doc()
+            // email archive document
+            var emailArchiveDoc = {
+              docid : emailArchiveDocRef.id,
+              body:postMarkTemplate['htmlbody'] ?? '',
+              broadcastname: broadCastName,
+              createdby: createdBy?.updatedby ?? 'automated',
+              datamodel: emailTemplate?.datamodel ?? null,
+              attachments: emailTemplate?.emailattachments ?? [],
+              postmarkAttachments: emailTemplate?.emailattachments ?? [],
+              date: new Date(),
+              emailid: emails,
+              emailmap: emailMap,
+              fileUrl:emailTemplate?.fileuploader ?? '',
+              from:emailTemplate?.from,
+              cc : emailTemplate?.cc ?? "",
+              bcc : emailTemplate?.bcc ?? "",
+              notes:emailTemplate?.notes ?? '',
+              postmarktemplateid: emailTemplate?.postmarktemplateid || null,
+              profileid: profileIds,
+              sent: [],
+              status:'send',
+              servername: postMarkTemplate['servername'] || null,
+              subject: postMarkTemplate['subject'] ?? '',
+              templatedocid:postMarkTemplate['docid'] ?? '',
+              templateid:postMarkTemplate['templateid'] || templateAlias || null,
+              communicationplannerid : communication?.docid ?? null,
+            }
+  
+            batch.set(emailArchiveDocRef , emailArchiveDoc);
+          }
+        }
+  
+        // for wati 
+        if (watitemplate) {
+          const watiArchiveDocRef = admin.firestore().collection('wati archive').doc();
+          const eventWatiServerId = commonService?.eventWatiServerId ?? '101723';
+          // wati arcive doc
+          var watiArchiveDoc = {
+              docid: watiArchiveDocRef.id,
+              body : null,
+              numbers: numbers,
+              createdby: createdBy?.updatedby ?? null,
+              date: new Date(),
+              numbermap: numbermap,
+              broadcastname: broadCastName,
+              paramFillMode: watitemplate?.paramFillMode ?? '',
+              parameterConfig: watitemplate?.parameterConfig ?? [],
+              params: watitemplate?.params ?? [],
+              profileid: profileIds,
+              sentAt : new Date(),
+              serverid: eventWatiServerId,
+              serverurl: `https://live-mt-server.wati.io/${eventWatiServerId}`,
+              status: 'sent',
+              templateid: watitemplate?.templateid ?? null,
+              templatevalidated: true,
+              validated: true,
+              watitemplateid: watitemplate?.watitemplateid ?? null,
+              communicationplannerid : communication?.docid ?? null,
+          };
+  
+          batch.set(watiArchiveDocRef , watiArchiveDoc);
+        }
+  
+        batch.set(communicationRef.ref , { status : 'send', sentAt: new Date(), resolvedcount: profileIds.length, error: null },{merge : true});
+        await batch.commit();
+        allCommunication.push(communication['title']);
+      } catch(error) {
+        console.error('Failed for', communicationRef.id, error);
+        await fail(error?.message || String(error));
+      }
+    }
+
+    if (allCommunication.length > 0) {
+      console.log('Successfuly send communication for : ' , allCommunication.toString())
+    }
+
+  } catch (error) {
+    console.log(error) 
+  }
+})

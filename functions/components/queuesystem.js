@@ -2,6 +2,7 @@ const admin = require('firebase-admin');
 const { getFirestore } = require("firebase-admin/firestore");
 //components imports
 const commonService = require('./service');
+const { buildFormSlackMessages } = require('./form-slack-message');
 const { alertAtc } = require('./queue-required-stage-aiatc-creation/atc_alerts');
 const { buildUpLifeAspirationReport, pickPreviousStage, crossedGenerateStages } = require("./queue-required-stage-aiatc-creation/atc_helpers");
 const { resolveStageData, resolveActiveStages } = require("./queue-required-stage-aiatc-creation/atc_generation_resolver");
@@ -61,45 +62,28 @@ exports.onQueueStageChange = onDocumentWritten({
     });
   }
 
-  // get slot title if variation id exists
-  let getSlotTitle = () => null;
-
-  if (afterData['variationid']) {
-    const queuePlanningSnap = await admin.firestore()
-      .collection('queue planning')
-      .where('queueref', '==', afterData['queueref'])
-      .where('variationlist', 'array-contains', afterData['variationid'])
-      .get();
-
-    const planDoc = queuePlanningSnap.docs[0];
-
-    if (planDoc) {
-      const planning = planDoc.data()['planning'] || [];
-      
-      const slots = planning.flatMap(plan =>
-        (plan['segments'] || []).flatMap(segment =>
-          (segment['slots'] || []).map(slot => ({
-            ...slot,
-            segmentid: segment['segmentid']  
-          }))
-        )
-      );
-
-      getSlotTitle = (slotValue, stageName) => {
-        const matchedSlot = slots.find(slot =>
-          slot['segmentid'] === slotValue['segmentid'] &&
-          slot['stagename'] === stageName &&
-          slot['startdate']?.seconds === slotValue['startdate']?.seconds &&
-          slot['enddate']?.seconds === slotValue['enddate']?.seconds
-        );
-        return matchedSlot?.['title'];
-      };
+  // get slot title from the queue availability doc 
+  const getSlotTitle = async (slotValue) => {
+    let title = slotValue ? slotValue['title'] : null;
+    try {
+      if (slotValue && slotValue['docid']) {
+        const slotSnap = await admin.firestore().collection('queue availability').doc(slotValue['docid']).get();
+        if (slotSnap.exists) title = slotSnap.data()['title'];
+      }
+    } catch (err) {
+      console.log('getSlotTitle error', err.toString());
     }
-  }
+    if (title && `${title}`.trim()) return title;
+
+    const start = slotValue?.['startdate'];
+    if (!start) return null;
+    const d = start.toDate ? start.toDate() : start._seconds ? new Date(start._seconds * 1000) : new Date(start);
+    return d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' });
+  };
 
   try {
-      let beforeSelectedSlots = Object.keys(beforeData['selectedstageslot'] || {});
-      let afterSelectedSlots = Object.keys(afterData['selectedstageslot'] || {});
+      let beforeSelectedSlots = Object.keys(beforeData['bookedslot'] || {});
+      let afterSelectedSlots = Object.keys(afterData['bookedslot'] || {});
 
       const addedKeys = afterSelectedSlots.filter(key => !beforeSelectedSlots.includes(key));
       const removedKeys = beforeSelectedSlots.filter(key => !afterSelectedSlots.includes(key));
@@ -108,7 +92,7 @@ exports.onQueueStageChange = onDocumentWritten({
 
       // Process added keys
       for (const key of addedKeys) {
-        const addedValue = afterData['selectedstageslot'][key];
+        const addedValue = afterData['bookedslot'][key];
 
         try {
           commonService.sendSlotConfirmationToSlackChannel(addedValue, 'Confirmed', afterData);
@@ -122,7 +106,7 @@ exports.onQueueStageChange = onDocumentWritten({
         const isScopeEnhancement = key === 'Scope Enhancement';
         const isGuidedOrientation = key === 'Guided Pre ATC Orientation' || key === 'Guided Self ATC Orientation';
         const isDiagnostics = key === 'Diagnostics';
-        const formattedTitle = getSlotTitle(addedValue, key);
+        const formattedTitle = await getSlotTitle(addedValue);
 
         try {
           await commonService.saveNotificationRecord({
@@ -143,8 +127,31 @@ exports.onQueueStageChange = onDocumentWritten({
           console.error(`Push notification failed for key ${key}:`, pushError.message);
         }
 
+        // Appointment slots have a specialist (hostref); queue slots do not
+        if (addedValue['slottype'] === 'appointment' && addedValue['hostref']) {
+          try {
+            await commonService.saveNotificationRecord({
+              title: 'Your slot is confirmed ✅',
+              message: `${profiledata['name']} has booked a slot with you for ${key} on ${formattedTitle}`,
+              subtitle: null,
+              date: admin.firestore.FieldValue.serverTimestamp(),
+              landingpage: null,
+              logged: true,
+              profileid: [addedValue['hostref'].id],
+              sticky: false,
+              notificationtype: 'appointment',
+              notificationimage: null,
+              metadata: { appointmentid: addedValue['appointmentref']?.id ?? null }
+            });
+            console.log(`Specialist notification sent | key: ${key}`);
+          } catch (hostPushError) {
+            console.error(`Specialist notification failed for key ${key}:`, hostPushError.message);
+          }
+        }
+
         // if (!isPrepStage && !isScopeEnhancement && !isGuidedOrientation && !isDiagnostics) {
-        if (!isPrepStage && !isGuidedOrientation) {
+        //if (!isPrepStage && !isGuidedOrientation) {
+        if (!isScopeEnhancement) {
           console.log(`Skipping WATI — key "${key}" is not a confirmable stage`);
           continue;
         }
@@ -193,8 +200,8 @@ exports.onQueueStageChange = onDocumentWritten({
           }));
           console.log('Triggered Wati Archive Creation');
 
-          const templateId = isPrepStage ? 'ep_slot_confirmed_msg_after2ndjuly' : isScopeEnhancement ? 'se_slot_confirmed_msg_until2ndjuly' : isGuidedOrientation ? 'guided_slot_confirmed_msg_after2ndjuly': 'diag_slot_confirmed_msg_until2ndjuly';
-
+          // const templateId = isPrepStage ? 'ep_slot_confirmed_msg_after2ndjuly' : isScopeEnhancement ? 'se_slot_confirmed_msg_until2ndjuly' : isGuidedOrientation ? 'guided_slot_confirmed_msg_after2ndjuly': 'diag_slot_confirmed_msg_until2ndjuly';
+          const templateId = 'se_slot_confirmed_msg_current_version';
           var map = {
             numbers: [parseInt(waticontent['phonenumber'])],
             numbermap: { [`${waticontent['phonenumber']}`]: profileid },
@@ -221,7 +228,7 @@ exports.onQueueStageChange = onDocumentWritten({
 
       // Process removed keys
       for (const key of removedKeys) {
-        const removedValue = beforeData['selectedstageslot'][key];
+        const removedValue = beforeData['bookedslot'][key];
         try {
           commonService.sendSlotConfirmationToSlackChannel(removedValue, 'Reverted', afterData);
         } catch (slackError) {
@@ -237,26 +244,28 @@ exports.onQueueStageChange = onDocumentWritten({
             timeZone: 'Asia/Kolkata'
           }) : startDate.toDate ? startDate.toDate().toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' }) : String(startDate);
 
-          const formattedTitle = getSlotTitle(removedValue, key);
+          const formattedTitle = await getSlotTitle(removedValue);
 
-          // push notification for revert slot
-          try {
-            await commonService.saveNotificationRecord({
-              title: 'Slot Reverted',
-              message: `Your ${key} slot has been reverted for ${formattedTitle}`,
-              subtitle: null,
-              date: admin.firestore.FieldValue.serverTimestamp(),
-              landingpage: null,
-              logged: true,
-              profileid: [profileid],
-              sticky: false,
-              notificationtype: 'queue',
-              notificationimage: null,
-              metadata: { ...afterData }
-            });
-            console.log(`Push notification sent for reverted slot | key: ${key}`);
-          } catch (pushError) {
-            console.error(`Push notification failed for key ${key}:`, pushError.message);
+          // push notification for revert slot (appointment slots already get "Appointment cancelled" from appointment.js)
+          if (removedValue['slottype'] !== 'appointment') {
+            try {
+              await commonService.saveNotificationRecord({
+                title: 'Slot Reverted',
+                message: `Your ${key} slot has been reverted for ${formattedTitle}`,
+                subtitle: null,
+                date: admin.firestore.FieldValue.serverTimestamp(),
+                landingpage: null,
+                logged: true,
+                profileid: [profileid],
+                sticky: false,
+                notificationtype: 'queue',
+                notificationimage: null,
+                metadata: { ...afterData }
+              });
+              console.log(`Push notification sent for reverted slot | key: ${key}`);
+            } catch (pushError) {
+              console.error(`Push notification failed for key ${key}:`, pushError.message);
+            }
           }
 
           const phoneNumber = `${profiledata['number']}`;
@@ -1955,29 +1964,26 @@ exports.particpantFormSubmit_SlackIntegration = onDocumentCreated({document: "fo
   }
 
 
-  //concantenating slack message
-  // let mapProfile = {}
-  let mapProfile = {}
-  await admin.firestore().collection("profile_data").where("profileid","==",data['profileid']).get().then(async snap => {
-    for (let i = 0; i < snap.docs.length; i++) {
-      const element = snap.docs[i].data();
-      mapProfile[element['profileid']] = element
-    }
-  })
+  // Participant name: profile_data first, then new_user_data (a new user has no profile_data yet).
+  let participantName = null
+  const profileSnap = await admin.firestore().collection("profile_data").where("profileid","==",data['profileid'] ?? null).select("name").limit(1).get()
+  if(!profileSnap.empty){
+    participantName = profileSnap.docs[0].data()['name']
+  }else if(data['profileid']){
+    const newUserSnap = await admin.firestore().collection("new_user_data").doc(data['profileid']).get()
+    participantName = newUserSnap.exists ? newUserSnap.data()['name'] : null
+  }
   //
-  let mapform = {}
-  await admin.firestore().collection('delivery forms').get().then(snap => {
-    for (let i = 0; i < snap.docs.length; i++) {
-      const element = snap.docs[i].data();
-      mapform[element['formname']] = element['docid']
-    }
-  })
-  if(mapform[data["formname"]] != data["formid"] && (mapform[data["formname"]] != undefined && mapform[data["formname"]] != null)){
-    console.log(mapform[data["formname"]], "/", data["formid"])
-    // let ref = admin.firestore().collection('formsByClient').doc(data['docid'])
-    console.log("docid",data['docid'],"formid", data['formid'], mapform[data["formname"]]);
+  // Correct a form id that does not match the form's name. Looks up only this form: reading every
+  // "delivery forms" doc on each submission costs memory that grows with the collection.
+  const formSnap = data["formname"]
+    ? await admin.firestore().collection('delivery forms').where("formname","==",data["formname"]).select("docid").get()
+    : null
+  const matchedFormId = formSnap?.docs.at(-1)?.data()['docid'] // same name on two forms: the last one wins, as before
+  if(matchedFormId && matchedFormId != data["formid"]){
+    console.log("docid",data['docid'],"formid", data['formid'], matchedFormId);
     await change.ref.update({
-      formid :  mapform[data["formname"]]
+      formid :  matchedFormId
     })
   }
 
@@ -1991,104 +1997,17 @@ exports.particpantFormSubmit_SlackIntegration = onDocumentCreated({document: "fo
   }
   //
   console.log("formname",data['formname']);
-  let message = {
-    "blocks":[
-      {
-        "type": "header",
-        "text": {
-          "type": "plain_text",
-          "text": `Participant Name : ${mapProfile[data['profileid']]['name']}`
-        }
-      },
-      {
-        "type": "section",
-        "text": {
-          "type": "plain_text",
-          "text": `Form : ${data['formname']}`
-        }
-      },
-      {
-        "type": "section",
-        "text": {
-          "type": "plain_text",
-          "text": `Submitted Date : ${new Date(data['date'].toDate()).toDateString()}`
-        }
-      },
-      {
-        "type": "section",
-        "text": {
-          "type": "mrkdwn",
-          "text":` `
-        }
-      }
-    ]
+  if(url != null){
+    const messages = buildFormSlackMessages({
+      participantName: participantName || "Name not found",
+      formName: data['formname'],
+      submittedOn: data['date'].toDate(),
+      formArray: data['formarray'],
+    })
+    for (const message of messages) {
+      await formSlackMessageV3(url,message)
+    }
   }
-  let index = message['blocks'][0]['type'] === 'header' ? 3 : 0
-  for (let i = 0; i < data['formarray'].length; i++) {
-    const element = data['formarray'][i];
-    let concateMessage = ` `
-    ///
-      if(!["video","audio","array","label"].includes(element['type'])){
-        if(![null,undefined].includes(element['fieldname'])){
-          // message['blocks'][index]["text"]["text"] = message['blocks'][index]["text"]["text"] + `*${element['fieldname'].replace(/\n/g," ")}*\n`
-          // message['blocks'][index]["text"]["text"] = message['blocks'][index]["text"]["text"] + `    ${(![null,undefined,""].includes(element['value']) ? (element['type'] === 'date' ? new Date(element['value'].toDate()).toDateString() : element['value']): " ")}\n`
-          concateMessage = concateMessage + `*${element['fieldname'].replace(/\n/g," ")}*\n`
-          concateMessage = concateMessage + `    ${(![null,undefined,""].includes(element['value']) ? (element['type'] === 'date' ? new Date(element['value'].toDate()).toDateString() : element['value']): " ")}\n`
-        }
-      }else if(element['type'] === "array"){
-        if(![null,undefined].includes(element['fieldname'])){
-          // message['blocks'][index]["text"]["text"] = message['blocks'][index]["text"]["text"] + `*${element['fieldname'].replace(/\n/g," ")}*\n`
-          concateMessage = concateMessage + `*${element['fieldname'].replace(/\n/g," ")}*\n`
-          for (let j = 0; j < element['value'].length; j++) {
-            const arrayelement = element['value'][j];
-            for (const key in arrayelement) {
-              // message['blocks'][index]["text"]["text"] = message['blocks'][index]["text"]["text"] + `    ${key.trim().replace(/\t/g,"")} : ${(![null,undefined,""].includes(arrayelement[key]) ? arrayelement[key]: " ")}\n`
-              concateMessage = concateMessage + `    ${key.trim().replace(/\t/g,"")} : ${(![null,undefined,""].includes(arrayelement[key]) ? arrayelement[key]: " ")}\n`
-            }
-          }
-        }
-      }
-    ////
-      console.log(JSON.stringify(message).length);
-      if((JSON.stringify(message).length + concateMessage.length) > 2900 ){
-        if((JSON.stringify(message).length + concateMessage.length) < 3000){
-          message['blocks'][index]['text']['text'] = message['blocks'][index]['text']['text'] + concateMessage
-          console.log(JSON.stringify(message).length);
-          // console.log(message['blocks'][index]['text']['text']);
-          if(url != null){
-            await formSlackMessageV3(url,message)
-          }
-          message['blocks'] = [{
-            "type": "section",
-            "text": {
-              "type": "mrkdwn",
-              "text":` `
-            }
-          }]
-          index = message['blocks'][0]['type'] === 'header' ? 3 : 0
-        }else{
-          console.log(JSON.stringify(message).length);
-          // console.log(message['blocks'][index]['text']['text']);
-          if(url != null){
-            await formSlackMessageV3(url,message)
-          }
-          message['blocks'] = [{
-            "type": "section",
-            "text": {
-              "type": "mrkdwn",
-              "text":` ` + concateMessage
-            }
-          }]
-          index = message['blocks'][0]['type'] === 'header' ? 3 : 0
-        }
-      }else{
-        message['blocks'][index]['text']['text'] = message['blocks'][index]['text']['text'] + concateMessage
-      }
-    /////
-  }
-  // console.log("last",message['blocks'][index]['text']['text']);
-  if(url != null) await formSlackMessageV3(url,message)
-  console.log(JSON.stringify(message).length);
 
   // Migrate AEL Form
   var aelFormID = ["KqHfM292QPXRLpv9RQNi", "xGhIkwZfSjhUC1sv1tlw"]
@@ -3587,8 +3506,8 @@ exports.queueParticipantTransfer = onDocumentCreated("queue participant transfer
             tags: mapQueueTokenNotesTagsInfo[tokenelement['docid']]?.tags ?? [],
           }
           if (participantProductData["requestedslot"]) {
-            queueData["selectedstageslot"] = {}
-            queueData["selectedstageslot"][participantProductData["requestedslot"]["stagename"]] = participantProductData["requestedslot"]
+            queueData["bookedslot"] = {}
+            queueData["bookedslot"][participantProductData["requestedslot"]["stagename"]] = participantProductData["requestedslot"]
           }
           batch.set(admin.firestore().collection("queue_token").doc(queuedocid),queueData)
           n++
