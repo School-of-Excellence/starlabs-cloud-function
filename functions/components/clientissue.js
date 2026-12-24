@@ -960,23 +960,23 @@ exports.dashboardcustomersupport = onDocumentWritten("clientissue/{id}", async (
           }
         });
 
-        const salescrmresponse = await axios({
-          method: 'post',
-          url: salescrmurl,
-          data: ticketdata,
-          timeout: 30000, // 30 second timeout
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-          },
-          validateStatus: function (status) {
-            return status < 600; // Don't throw on 4xx or 5xx, let us handle it
-          }
-        });
+        // const salescrmresponse = await axios({
+        //   method: 'post',
+        //   url: salescrmurl,
+        //   data: ticketdata,
+        //   timeout: 30000, // 30 second timeout
+        //   headers: {
+        //     'Content-Type': 'application/json',
+        //     'Accept': 'application/json'
+        //   },
+        //   validateStatus: function (status) {
+        //     return status < 600; // Don't throw on 4xx or 5xx, let us handle it
+        //   }
+        // });
 
-        if (salescrmresponse.status >= 400) {
-          throw new Error(`SalesCRM HTTP ${salescrmresponse.status}`);
-        }
+        // if (salescrmresponse.status >= 400) {
+        //   throw new Error(`SalesCRM HTTP ${salescrmresponse.status}`);
+        // }
 
         if (response.status >= 400) {
           console.error('HTTP Error Response Details:', {
@@ -1086,10 +1086,10 @@ exports.dashboardcustomersupport = onDocumentWritten("clientissue/{id}", async (
         console.log('CUSTOMER TICKETS COUNT:', ticketcount);
 
         try {
-          await admin.firestore().collection('participant metadata').doc(profileid).set({
+          await admin.firestore().collection('participant metadata').doc(profileid).update({
             customersupport: issueupdatestatus,
             customersupporttickets: ticketcount
-          }, { merge: true });
+          });
           
           console.log('Participant metadata updated successfully for profile:', profileid);
           
