@@ -36,6 +36,7 @@ const seAtcUsage = require("./queue-aiatc-generation-pipeline/se_atc_usage")
 const atcOnDemand = require("./components/queue-required-stage-aiatc-creation/atc_ondemand")
 const seLiveTranscribe = require("./components/se_live_transcribe")
 const mediaSignedUrl = require("./components/media_signed_url")
+const bigcohort = require("./components/bigcohorts")
 
 // Ticket System
 exports.TicketCreatedSlackNotification = ticketSystem.TicketCreatedSlackNotification; // w - "tickets/{ticketId}"
@@ -345,6 +346,8 @@ exports.getMediaUrls = mediaSignedUrl.getMediaUrls // onCall — {refs} → sign
 //Segment Board lists (segmentboardlist) that follow the participants by themselves
 exports.segmentListsOnParticipant = segmentLists.segmentListsOnParticipant // w - "participant metadata/{profileid}" — re-checks that one person
 exports.segmentListsNightly = segmentLists.segmentListsNightly // schedule "30 00 * * *" Asia/Kolkata — re-checks everyone (birthdays, anything missed)
+// big cohorts
+exports.updateTemporaryCohort = bigcohort.updateTemporaryCohort // onschedule every day 12:10 am
 
 // communication planner
 exports.communicationPlannerSchedule = communication.communicationPlannerSchedule // onSchedule every 1 minute — sends planner items when due (2-hour catch-up); needs @starlabs/audience-engine
